@@ -61,8 +61,11 @@ func main() {
 }
 
 func run(log *slog.Logger) error {
-	var listen, promURL, clustersPath, openCost string
-	flag.StringVar(&listen, "listen", ":8080", "Address to serve the dashboard on.")
+	var listen, healthListen, promURL, clustersPath, openCost string
+	flag.StringVar(&listen, "listen", "127.0.0.1:8080",
+		"Address to serve the dashboard on. Loopback, so kubectl port-forward reaches it and no other Pod does.")
+	flag.StringVar(&healthListen, "health-listen", ":8081",
+		"Address for /healthz alone, for the kubelet's probes, which arrive on the Pod IP. Empty disables it.")
 	flag.StringVar(&promURL, "prometheus-url", "",
 		"Prometheus that scrapes the Nebula manager, e.g. http://prometheus-operated.monitoring:9090. "+
 			"Empty disables the charts and provider auth state; the live views still work.")
@@ -122,14 +125,29 @@ func run(log *slog.Logger) error {
 	srv.Reader = reader
 
 	hs := &http.Server{Addr: listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	servers := []*http.Server{hs}
+	if healthListen != "" {
+		servers = append(servers, &http.Server{
+			Addr: healthListen, Handler: server.HealthHandler(), ReadHeaderTimeout: 10 * time.Second,
+		})
+	}
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = hs.Shutdown(shutdown)
+		for _, s := range servers {
+			_ = s.Shutdown(shutdown)
+		}
 	}()
-	log.Info("serving dashboard", "listen", listen, "prometheus", promURL != "", "clusters", len(clusters))
-	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	log.Info("serving dashboard", "listen", listen, "health", healthListen,
+		"prometheus", promURL != "", "clusters", len(clusters))
+	errs := make(chan error, len(servers))
+	for _, s := range servers {
+		go func() { errs <- s.ListenAndServe() }()
+	}
+	// The first to stop ends the process: a dashboard whose health listener died would pass no probe
+	// and be restarted anyway, and one whose data listener died would pass them while serving nothing.
+	if err := <-errs; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil

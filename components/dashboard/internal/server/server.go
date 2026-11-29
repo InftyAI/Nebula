@@ -73,6 +73,14 @@ type Server struct {
 	charts chartCache
 }
 
+// HealthHandler serves GET /healthz and nothing else, for a listener on the Pod IP: the probes
+// reach it there, and it must not hand the data the loopback-only Handler serves to other Pods.
+func HealthHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	return mux
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/config", gzipped(s.config))

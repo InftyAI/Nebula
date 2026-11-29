@@ -299,3 +299,19 @@ func TestChartIsSharedAcrossViewers(t *testing.T) {
 		t.Errorf("%d queries after a second range, want 2", n)
 	}
 }
+
+// The health listener sits on the Pod IP, where other Pods reach it, so it serves /healthz and
+// nothing the loopback-only API does.
+func TestHealthHandlerServesNoData(t *testing.T) {
+	h := HealthHandler()
+	for path, want := range map[string]int{
+		"/healthz": http.StatusOK, "/api/state": http.StatusNotFound, "/": http.StatusNotFound,
+		"/api/yaml/nodepools/p": http.StatusNotFound,
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != want {
+			t.Errorf("%s: code %d, want %d", path, rec.Code, want)
+		}
+	}
+}

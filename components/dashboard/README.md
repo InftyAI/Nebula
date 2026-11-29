@@ -39,9 +39,17 @@ that scrapes the manager; kubernetes cost needs `--opencost`.
 
 ## No auth, on purpose
 
-The Service is ClusterIP and the process authenticates nobody: access is whoever can
-`kubectl port-forward` in `nebula-system`, which the cluster's RBAC already decides. Do not put it
-behind an Ingress. It shows every tenant's Pod names, cost labels and spend.
+The process authenticates nobody. What keeps it private is where it listens: the dashboard serves
+on the Pod's loopback (`--listen=127.0.0.1:8080`), and `kubectl port-forward` is the only way in,
+since it connects from inside the Pod's network namespace. Another Pod, on the Pod IP or the
+Service's ClusterIP, is refused, whatever the cluster's network plugin enforces. So access is
+whoever holds `pods/portforward` in `nebula-system`.
+
+The kubelet's probes do arrive on the Pod IP, so `/healthz` alone has a listener there
+(`--health-listen=:8081`), serving nothing else.
+
+Do not widen `--listen` or put the dashboard behind an Ingress: it shows every tenant's Pod names,
+cost labels and spend.
 
 ## Layout
 

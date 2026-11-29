@@ -23,7 +23,10 @@ spec:
       - name: dashboard
         image: inftyai/nebula-dashboard:latest
         args:
-        - --listen=:8080
+        # Loopback only: kubectl port-forward connects inside the Pod and reaches it, while another
+        # Pod, on the Pod IP or the Service, is refused. That is the dashboard's whole access control.
+        - --listen=127.0.0.1:8080
+        - --health-listen=:8081
         - --kubernetes-clusters=/etc/nebula/kubernetes/clusters.yaml
         # The Prometheus scraping the manager, for the Metrics page and provider auth state. Without
         # it the live views still work.
@@ -32,12 +35,15 @@ spec:
         # the cluster table. Prices the instances Nebula's catalog does not; without it they read $0.
         # - --opencost=my-cluster=http://opencost.opencost.svc:9003
         ports:
+        # Named for the Service and port-forward, which connect over the Pod's loopback.
         - name: http
           containerPort: 8080
+        - name: health
+          containerPort: 8081
         readinessProbe:
           httpGet:
             path: /healthz
-            port: http
+            port: health
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
