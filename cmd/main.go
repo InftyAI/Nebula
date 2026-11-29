@@ -492,6 +492,10 @@ func setupControllers(mgr ctrl.Manager, blocklist *failover.Blocklist, kubeletSr
 		}
 	}
 
+	if err := nebulametrics.RegisterNodeClaims(controller.CountNodeClaims(mgr.GetCache())); err != nil {
+		return fmt.Errorf("unable to register the nodeclaims gauge: %w", err)
+	}
+
 	// Cost accrual is a clock-driven loop, not a reconciler, so it is added directly. It runs on
 	// the leader only (see CostAccrual.NeedLeaderElection).
 	if err := mgr.Add(controller.NewCostAccrual(mgr.GetClient())); err != nil {
