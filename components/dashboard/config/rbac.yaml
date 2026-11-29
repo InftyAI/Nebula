@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nebula-dashboard
+---
+# Read-only, and only what the page shows. Pods and Nodes are cluster-wide because Nebula Pods live
+# in every tenant namespace; the process narrows both with label selectors (cmd/main.go).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nebula-dashboard
+rules:
+# TEMPORARY: matches internal/names.Domain; revert both together.
+- apiGroups: ["nebula.inftyai.com"]
+  resources: ["nodeclaims", "nodepools"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["pods", "nodes"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nebula-dashboard
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nebula-dashboard
+subjects:
+- kind: ServiceAccount
+  name: nebula-dashboard
+  namespace: nebula-system

@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nebula-dashboard
+  labels:
+    app.kubernetes.io/name: nebula-dashboard
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nebula-dashboard
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nebula-dashboard
+    spec:
+      serviceAccountName: nebula-dashboard
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: dashboard
+        image: inftyai/nebula-dashboard:latest
+        args:
+        - --listen=:8080
+        - --kubernetes-clusters=/etc/nebula/kubernetes/clusters.yaml
+        # The Prometheus scraping the manager, for the Metrics page and provider auth state. Without
+        # it the live views still work.
+        # - --prometheus-url=http://prometheus-operated.monitoring.svc:9090
+        # Each kubernetes-provider cluster's OpenCost, as cluster=url pairs with the cluster names of
+        # the cluster table. Prices the instances Nebula's catalog does not; without it they read $0.
+        # - --opencost=my-cluster=http://opencost.opencost.svc:9003
+        ports:
+        - name: http
+          containerPort: 8080
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 64Mi
+          limits:
+            memory: 256Mi
+        volumeMounts:
+        - name: kubernetes-clusters
+          mountPath: /etc/nebula/kubernetes
+          readOnly: true
+      volumes:
+      # The manager's cluster table, only present when the kubernetes provider is configured.
+      - name: kubernetes-clusters
+        configMap:
+          # Same name the manager mounts. Use nebula-kubernetes-clusters if config/default
+          # includes ../kubernetes-provider.
+          name: kubernetes-clusters
+          optional: true
+---
+# ClusterIP only, deliberately: the dashboard has no auth, so reach it with `make port-forward`.
+# Putting it behind an Ingress publishes every tenant's Pod names and spend.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nebula-dashboard
+  labels:
+    app.kubernetes.io/name: nebula-dashboard
+spec:
+  selector:
+    app.kubernetes.io/name: nebula-dashboard
+  ports:
+  - name: http
+    port: 80
+    targetPort: http

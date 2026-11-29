@@ -1,0 +1,6 @@
+# The dashboard's install, kept inside the component (see components/README.md). Lands next to the
+# manager so it can mount the same kubernetes-clusters ConfigMap.
+namespace: nebula-system
+resources:
+- rbac.yaml
+- deployment.yaml
