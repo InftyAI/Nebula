@@ -35,7 +35,7 @@ func TestNodeClaimCollector(t *testing.T) {
 		`phase="Bound",provider="aws",region="eu-north-1"} 3` + "\n" +
 		`nebula_nodeclaims{accelerator="none",accelerator_count="none",capacity_type="none",` +
 		`phase="none",provider="modal",region="none"} 1` + "\n"
-	if err := testutil.CollectAndCompare(c, strings.NewReader(want)); err != nil {
+	if err := testutil.CollectAndCompare(c, strings.NewReader(want), "nebula_nodeclaims"); err != nil {
 		t.Error(err)
 	}
 
@@ -50,7 +50,25 @@ func TestNodeClaimCollector(t *testing.T) {
 	merged := "# HELP nebula_nodeclaims " + nodeClaimsHelp + "\n# TYPE nebula_nodeclaims gauge\n" +
 		`nebula_nodeclaims{accelerator="none",accelerator_count="none",capacity_type="none",` +
 		`phase="Bound",provider="modal",region="none"} 5` + "\n"
-	if err := testutil.CollectAndCompare(alike, strings.NewReader(merged)); err != nil {
+	if err := testutil.CollectAndCompare(alike, strings.NewReader(merged), "nebula_nodeclaims"); err != nil {
+		t.Error(err)
+	}
+
+	// The GPU count is claims times accelerator count, summed across claims that render alike; a
+	// CPU-only claim exports none.
+	gpus := nodeClaimCollector{count: func(context.Context) ([]NodeClaimCount, error) {
+		h100 := Labels{Provider: "aws", Accelerator: "H100", AcceleratorCount: 8}
+		return []NodeClaimCount{
+			{Labels: h100, Phase: "Bound", N: 2},
+			{Labels: Labels{Provider: "aws", Region: "none", Accelerator: "H100", AcceleratorCount: 8}, Phase: "Bound", N: 1},
+			{Labels: Labels{Provider: "modal"}, Phase: "Bound", N: 4},
+		}, nil
+	}}
+	wantGPUs := "# HELP nebula_nodeclaim_accelerators " + nodeClaimAcceleratorsHelp +
+		"\n# TYPE nebula_nodeclaim_accelerators gauge\n" +
+		`nebula_nodeclaim_accelerators{accelerator="H100",accelerator_count="8",capacity_type="none",` +
+		`phase="Bound",provider="aws",region="none"} 24` + "\n"
+	if err := testutil.CollectAndCompare(gpus, strings.NewReader(wantGPUs), "nebula_nodeclaim_accelerators"); err != nil {
 		t.Error(err)
 	}
 
