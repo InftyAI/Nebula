@@ -39,6 +39,21 @@ func TestNodeClaimCollector(t *testing.T) {
 		t.Error(err)
 	}
 
+	// Counts whose labels render alike (an omitted region and a literal "none") are one series,
+	// summed: two samples of one series would fail the whole scrape.
+	alike := nodeClaimCollector{count: func(context.Context) ([]NodeClaimCount, error) {
+		return []NodeClaimCount{
+			{Labels: Labels{Provider: "modal"}, Phase: "Bound", N: 2},
+			{Labels: Labels{Provider: "modal", Region: "none"}, Phase: "Bound", N: 3},
+		}, nil
+	}}
+	merged := "# HELP nebula_nodeclaims " + nodeClaimsHelp + "\n# TYPE nebula_nodeclaims gauge\n" +
+		`nebula_nodeclaims{accelerator="none",accelerator_count="none",capacity_type="none",` +
+		`phase="Bound",provider="modal",region="none"} 5` + "\n"
+	if err := testutil.CollectAndCompare(alike, strings.NewReader(merged)); err != nil {
+		t.Error(err)
+	}
+
 	// A failed count is no series at all, never an error that would fail the whole scrape.
 	failing := nodeClaimCollector{count: func(context.Context) ([]NodeClaimCount, error) {
 		return nil, errors.New("cache not synced")

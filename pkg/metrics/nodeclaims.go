@@ -18,6 +18,7 @@ package metrics
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -55,9 +56,23 @@ func (c nodeClaimCollector) Collect(ch chan<- prometheus.Metric) {
 	if err != nil {
 		return
 	}
+	// Merged by the rendered label values, not by Labels: rendering folds "" into "none", so two
+	// counts can land on one series, and a duplicate series fails the whole scrape.
+	type series struct {
+		labels []string
+		n      int
+	}
+	merged := map[string]*series{}
 	for _, s := range counts {
 		labels := s.Labels.values(orNone(s.Phase))
-		ch <- prometheus.MustNewConstMetric(nodeClaimsDesc, prometheus.GaugeValue, float64(s.N), labels...)
+		key := strings.Join(labels, "\xff")
+		if merged[key] == nil {
+			merged[key] = &series{labels: labels}
+		}
+		merged[key].n += s.N
+	}
+	for _, s := range merged {
+		ch <- prometheus.MustNewConstMetric(nodeClaimsDesc, prometheus.GaugeValue, float64(s.n), s.labels...)
 	}
 }
 
