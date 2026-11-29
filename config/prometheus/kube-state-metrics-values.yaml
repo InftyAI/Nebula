@@ -1,0 +1,42 @@
+# kube-prometheus-stack values that make kube-state-metrics export NodeClaims: the instance count,
+# which Nebula deliberately leaves to it (see docs/metrics.md). The host cluster only; target
+# clusters hold no NodeClaims.
+#
+# Add the NodeClaim entry to your release's values; do not apply this file over them with -f. Helm
+# replaces lists rather than merging them, so a release that already lists custom resources (Flux's
+# Kustomizations, say) would silently lose them.
+#
+# Yields one kube_customresource_nodeclaim_info series per claim. Live instances are
+# phase=~"Provisioning|Bound|Terminating"; a Terminated claim no longer holds one. If you build
+# Nebula under another API group, change group and the RBAC rule to match.
+kube-state-metrics:
+  rbac:
+    extraRules:
+      - apiGroups: ["nebula.inftyai.com"]
+        resources: ["nodeclaims"]
+        verbs: ["list", "watch"]
+  customResourceState:
+    enabled: true
+    config:
+      kind: CustomResourceStateMetrics
+      spec:
+        resources:
+          - groupVersionKind:
+              group: nebula.inftyai.com
+              version: v1alpha1
+              kind: NodeClaim
+            labelsFromPath:
+              nodeclaim: [metadata, name]
+            metrics:
+              - name: nodeclaim_info
+                help: "One series per NodeClaim, labelled with its candidate and phase."
+                each:
+                  type: Info
+                  info:
+                    labelsFromPath:
+                      provider: [spec, provider]
+                      region: [spec, region]
+                      capacity_type: [spec, capacityType]
+                      # The pool key ("L4:1"), as the claim records it.
+                      accelerator: [spec, accelerator]
+                      phase: [status, phase]

@@ -29,6 +29,8 @@ the instance it produces keeps charging whether or not anything is using it.
 Everything else is already covered elsewhere and deliberately not duplicated here —
 reconcile counts, queue depth and API latency by controller-runtime's own collectors, and
 Pod-population questions ("how many Pods are gated right now?") by kube-state-metrics.
+That includes how many instances exist: kube-state-metrics exports NodeClaims by phase once given
+the custom-resource config in `config/prometheus/kube-state-metrics-values.yaml`.
 
 - [Where they are served](#where-they-are-served)
 - [Placement](#placement)
@@ -452,6 +454,11 @@ sum by (provider) (rate(nebula_provision_failures_total{reason="other"}[6h]))
 
 # Requests nobody is retrying their way out of: a human has to fix these.
 sum by (reason) (rate(nebula_placement_deferrals_total{reason=~"no_pool|invalid_request"}[1h]))
+
+# Live instances by provider, from kube-state-metrics (see config/prometheus). Counted within each
+# kube-state-metrics replica, then the largest: each replica exports every claim.
+max by (provider) (count by (provider, instance) (
+  kube_customresource_nodeclaim_info{phase=~"Provisioning|Bound|Terminating"}))
 
 # What the Spot fallback actually cost over the last week: the same candidate labels, so this
 # joins the placement decision to the bill.
