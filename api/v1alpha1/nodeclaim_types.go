@@ -179,10 +179,10 @@ type NodeClaimStatus struct {
 	// +optional
 	ProvisionedAt *metav1.Time `json:"provisionedAt,omitempty"`
 
-	// TerminatingAt is when teardown began: the served Pod's deletionTimestamp, copied as the
-	// claim first sees the Pod deleting and never rewritten. It is the start of
-	// nebula_teardown_duration_seconds; the Pod's own timestamp goes with the Pod, so the
-	// claim must hold it. Unset for an instance that ended on its own (Terminated without a
+	// TerminatingAt is when teardown began: the served Pod's deletion request (its
+	// deletionTimestamp, a deadline, minus the grace period), recorded as the claim first sees
+	// the Pod deleting and never rewritten. It is the start of nebula_teardown_duration_seconds;
+	// the Pod's own timestamp goes with the Pod, so the claim must hold it. Unset for an instance that ended on its own (Terminated without a
 	// delete), and for a Pod gone before the claim saw it deleting: neither is timed.
 	// +optional
 	TerminatingAt *metav1.Time `json:"terminatingAt,omitempty"`

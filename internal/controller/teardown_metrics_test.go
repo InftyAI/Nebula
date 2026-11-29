@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
@@ -35,13 +36,16 @@ var teardownLabels = prometheus.Labels{
 	"provider": "fake", "region": "none", "capacity_type": "none", "accelerator": "none", "accelerator_count": "none",
 }
 
-// Teardown is timed from the Pod's own deletionTimestamp, which goes with the Pod, so the claim
-// must copy it the first time it sees the Pod deleting, and never move it after.
+// Teardown is timed from the Pod's deletion request, which goes with the Pod, so the claim must
+// record it the first time it sees the Pod deleting, and never move it after. The Pod's
+// deletionTimestamp is the graceful deadline, so the request is that minus the grace period.
 func TestMarkPhase_RecordsWhenTeardownBegan(t *testing.T) {
 	deleted := metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
+	deadline := metav1.NewTime(deleted.Add(30 * time.Second))
 	pod := newPod("p1", "default", "uid-1", corev1.PodRunning)
 	pod.Finalizers = []string{"test.nebula.inftyai.com/hold"} // lets the fake client hold a deleting Pod
-	pod.DeletionTimestamp = &deleted
+	pod.DeletionTimestamp = &deadline
+	pod.DeletionGracePeriodSeconds = ptr.To[int64](30)
 	nc := newClaim("c1", "p1", "default", "uid-1", "fake")
 	nc.Status.Phase = nebulav1alpha1.NodeClaimBound
 	r, c := newClaimReconciler(t, []client.Object{pod, nc})
