@@ -45,3 +45,6 @@ build the list from `components/*/Makefile`, so adding a component needs no edit
   CloudWatch Logs, so a run can still be explained after the provider's own retention window
   closes. Modal is the first backend, behind a port. [How to run it](logship/README.md);
   [why it is shaped this way](logship/design.md).
+- [`dashboard/`](dashboard/) — a read-only web dashboard: instances, pools, providers, clusters and
+  waiting Pods live from the API server, plus the manager's metrics charted from Prometheus.
+  [How to run it](dashboard/README.md).

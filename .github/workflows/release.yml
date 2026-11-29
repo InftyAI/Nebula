@@ -19,7 +19,7 @@ env:
   VERSION: ${{ github.ref_name }}
 
 jobs:
-  # Both images ship under the same tag. Their names are repeated here rather than taken from env
+  # Every image ships under the same tag. Their names are repeated here rather than taken from env
   # because the matrix is evaluated before env exists.
   images:
     name: Push ${{ matrix.image }}
@@ -33,6 +33,9 @@ jobs:
             target: docker-buildx
           - image: inftyai/nebula-logship
             dir: components/logship
+            target: docker-push
+          - image: inftyai/nebula-dashboard
+            dir: components/dashboard
             target: docker-push
     steps:
       - name: Clone the code
