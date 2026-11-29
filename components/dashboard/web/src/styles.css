@@ -750,12 +750,16 @@ pre.yaml .y-key { color: var(--accent); }
 .tabs { display: flex; gap: 22px; padding: 0 20px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
 .tabs::-webkit-scrollbar { display: none; }
 .tab {
-  display: inline-flex; align-items: center; gap: 7px; border: 0; background: none; padding: 13px 0 11px;
-  border-bottom: 2px solid transparent; margin-bottom: -1px; color: var(--text-2); font-size: var(--fs-table);
-  font-weight: 550; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 7px; border: 0; background: none; padding: 13px 0 12px;
+  margin-bottom: -1px; color: var(--text-2); font-size: var(--fs-table); font-weight: 550; white-space: nowrap;
+}
+/* The underline marks the chosen tab's word alone, not its dot or count, so it is as long as the name. */
+.tab-label { position: relative; }
+.tab.active .tab-label::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: -11px; height: 2px; border-radius: 2px 2px 0 0; background: var(--accent);
 }
 .tab:hover { color: var(--text); }
-.tab.active { color: var(--text); border-bottom-color: var(--accent); }
+.tab.active { color: var(--text); }
 .tab > * { flex: none; }
 .tab-n {
   font-size: var(--fs-caps); font-weight: 600; color: var(--text-2); font-variant-numeric: tabular-nums;
@@ -788,6 +792,7 @@ tbody tr.selected:hover td { background: var(--accent-soft); }
 .sheet-tags .tag .faint { margin-left: 2px; }
 .sheet .tabs { padding: 0 24px; gap: 22px; }
 .sheet .tab { font-size: var(--fs-sub); padding: 10px 0 9px; }
+.sheet .tab.active .tab-label::after { bottom: -8px; }
 .sheet-body { flex: 1; overflow: auto; padding: 16px 24px 28px; display: flex; flex-direction: column; gap: 0; line-height: 1.45; }
 .sheet-note { font-size: var(--fs-label); color: var(--text-3); margin: 8px 0 0; }
 

@@ -415,7 +415,7 @@ export function Tabs<T extends string>({ options, value, onChange }: {
           <button role="tab" aria-selected={o.value === value}
             className={`tab ${o.value === value ? "active" : ""} ${o.n === 0 ? "is-empty" : ""}`} onClick={() => onChange(o.value)}>
             {o.dot && <span className="tab-dot" style={{ background: o.dot }} />}
-            {o.label}
+            <span className="tab-label">{o.label}</span>
             {o.n !== undefined && <span className="tab-n">{o.n}</span>}
           </button>
         </Fragment>
