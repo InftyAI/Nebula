@@ -29,6 +29,8 @@ the instance it produces keeps charging whether or not anything is using it.
 Everything else is already covered elsewhere and deliberately not duplicated here —
 reconcile counts, queue depth and API latency by controller-runtime's own collectors, and
 Pod-population questions ("how many Pods are gated right now?") by kube-state-metrics.
+The one population Nebula reports is its own: `nebula_nodeclaims`, since kube-state-metrics
+exports no custom resource without per-cluster config, and its labels must match the rest here.
 
 - [Where they are served](#where-they-are-served)
 - [Placement](#placement)
@@ -90,6 +92,7 @@ What the external call cost, and how it failed.
 | `nebula_provision_duration_seconds{result}` | histogram | Latency of the `Provision` call alone. What lands here is provider-specific: AWS sweeps a region's availability zones inside the call, so a capacity shortage shows up as latency *here*; Modal builds the image inside it, so a build-cache miss does. Bucketed to 600s, the largest `ProvisionTimeout` — so `+Inf` means a call outran its own deadline. |
 | `nebula_instance_ready_duration_seconds` | histogram | The whole user-visible wait, from `CreatePod` to the first poll tick reporting `Running` — including provider-side queueing, image pull, GPU attach and up to one poll interval of detection lag. |
 | `nebula_teardown_duration_seconds` | histogram | The other end of an instance's life: from its Pod's deletion to its NodeClaim's release, so graceful termination through the virtual kubelet, the provider's `Terminate` and the backstop together. The same interval as the perf test's "NodeClaims gone" curve, measured on every teardown. Not observed for an instance that ended on its own, and skipped for a Pod gone before its claim saw it deleting, so the very fastest teardowns are under-sampled. A growing tail is a stuck finalizer. |
+| `nebula_nodeclaims{phase}` | gauge | The claims in each phase, by candidate, counted from the manager's cache at scrape time. `Bound` claims hold an instance. `phase=~"Provisioning\|Bound\|Terminating"` counts active claims, an upper bound on instances: a `Provisioning` claim may not have one yet and a `Terminating` one may have released it. A `Terminated` claim has none. Every replica exports the same counts, so aggregate across scrape targets with `max`, not `sum`. |
 
 `nebula_provision_failures_total` deliberately overlaps
 `nebula_provision_attempts_total{result="failure"}` rather than adding a `reason` label
