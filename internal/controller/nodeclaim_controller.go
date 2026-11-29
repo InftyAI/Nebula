@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
+	"github.com/InftyAI/Nebula/pkg/metrics"
 	"github.com/InftyAI/Nebula/pkg/provider"
 	"github.com/InftyAI/Nebula/pkg/util"
 )
@@ -272,8 +273,12 @@ func (r *NodeClaimReconciler) releaseFinalizer(ctx context.Context, nc *nebulav1
 			return ctrl.Result{}, err
 		}
 		// Strictly after the update, which is what makes the cost booking inside exactly-once:
-		// this branch is unreachable on a retry, since the finalizer is already gone.
+		// this branch is unreachable on a retry, since the finalizer is already gone. The
+		// teardown observation rides on the same guarantee.
 		settleFinalCost(ctx, nc)
+		if nc.Status.TerminatingAt != nil {
+			metrics.ObserveTeardown(claimLabels(nc), time.Since(nc.Status.TerminatingAt.Time))
+		}
 	}
 	return ctrl.Result{}, nil
 }
@@ -337,6 +342,10 @@ func (r *NodeClaimReconciler) markPhase(ctx context.Context, nc *nebulav1alpha1.
 		changed = true
 	}
 	if recordInstanceID(nc, pod) {
+		changed = true
+	}
+	if nc.Status.TerminatingAt == nil && !pod.DeletionTimestamp.IsZero() {
+		nc.Status.TerminatingAt = pod.DeletionTimestamp.DeepCopy()
 		changed = true
 	}
 	if r.recordPrice(ctx, nc, pod) {
