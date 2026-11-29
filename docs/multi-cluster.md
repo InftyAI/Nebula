@@ -143,6 +143,11 @@ any keys listed in `--kubernetes-propagate-labels` (empty by default), e.g. `app
 that selects workloads by it. Values are copied unchanged, and Nebula's own labels
 (`nebula.inftyai.com/*`, `app.kubernetes.io/managed-by`) cannot be listed.
 
+Nebula also sets two of its own, so a cost tool that sees only Pod labels (OpenCost on a target
+cluster) can split cost by what the instance runs on: `nebula.inftyai.com/accelerator-type` (the
+placeholder's, absent for a CPU-only Pod) and `nebula.inftyai.com/capacity-type` (`Spot` or
+`OnDemand`, the tier placement chose).
+
 It is an allowlist because, in the host cluster, the real pod shares the placeholder's namespace:
 a controller label such as `pod-template-hash` would let the placeholder's owner adopt it, and
 anything selecting on labels (a Service, a PodDisruptionBudget, an operator) would count the
