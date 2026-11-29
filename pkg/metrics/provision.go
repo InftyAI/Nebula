@@ -109,6 +109,22 @@ var (
 			"by provider, region, capacity type, accelerator type and accelerator count.",
 		Buckets: []float64{5, 10, 20, 30, 45, 60, 90, 120, 180, 300, 600, 900, 1800},
 	}, candidateLabels)
+
+	// TeardownDuration is the user-visible teardown: from the served Pod's deletion to the
+	// claim's terminate finalizer being released, so it spans graceful termination through the
+	// virtual kubelet, the provider's Terminate and the backstop. The same interval as the perf
+	// test's "NodeClaims gone" curve.
+	//
+	// Observed once per claim, and only for one that saw its Pod deleting (see
+	// NodeClaimStatus.TerminatingAt): a Pod gone between two reconciles is skipped rather than
+	// timed from a later start, so the fastest teardowns are slightly under-sampled. Buckets
+	// run to 30min because a stuck teardown is the thing worth seeing.
+	TeardownDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "nebula_teardown_duration_seconds",
+		Help: "Time from the served Pod's deletion to its NodeClaim's release, " +
+			"by provider, region, capacity type, accelerator type and accelerator count.",
+		Buckets: []float64{1, 2.5, 5, 10, 20, 30, 60, 90, 120, 180, 300, 600, 900, 1800},
+	}, candidateLabels)
 )
 
 func init() {
@@ -117,6 +133,7 @@ func init() {
 		ProvisionFailures,
 		ProvisionDuration,
 		InstanceReadyDuration,
+		TeardownDuration,
 	)
 }
 
@@ -141,6 +158,11 @@ func ObserveProvision(l Labels, d time.Duration, err error) {
 // ObserveReady records the end-to-end wait for an instance to reach Running.
 func ObserveReady(l Labels, d time.Duration) {
 	InstanceReadyDuration.WithLabelValues(l.values()...).Observe(d.Seconds())
+}
+
+// ObserveTeardown records one claim's teardown, from its Pod's deletion to its release.
+func ObserveTeardown(l Labels, d time.Duration) {
+	TeardownDuration.WithLabelValues(l.values()...).Observe(d.Seconds())
 }
 
 // FailureReason maps a Provision error onto the closed reason set.

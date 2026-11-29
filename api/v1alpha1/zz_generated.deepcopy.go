@@ -143,6 +143,10 @@ func (in *NodeClaimStatus) DeepCopyInto(out *NodeClaimStatus) {
 		in, out := &in.ProvisionedAt, &out.ProvisionedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.TerminatingAt != nil {
+		in, out := &in.TerminatingAt, &out.TerminatingAt
+		*out = (*in).DeepCopy()
+	}
 	if in.LastAccruedAt != nil {
 		in, out := &in.LastAccruedAt, &out.LastAccruedAt
 		*out = (*in).DeepCopy()
