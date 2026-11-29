@@ -88,6 +88,8 @@ type podSpec struct {
 	selection nodeSelection
 	// env is ProvisionRequest.Env, with every value set inline (see envVars).
 	env map[string]string
+	// capacityType is the claim's tier, labelled on the real pod (see buildPod).
+	capacityType nebulav1alpha1.CapacityType
 	// labels are the placeholder's label keys the real pod carries: --kubernetes-propagate-labels
 	// and --cost-labels. An allowlist on purpose: in the host cluster the real pod shares the
 	// placeholder's namespace, where a controller label (pod-template-hash,
@@ -117,6 +119,15 @@ func buildPod(local *corev1.Pod, s podSpec) *corev1.Pod {
 		if v, ok := local.Labels[k]; ok {
 			labels[k] = v
 		}
+	}
+	// What the instance runs on, for cost tools that read only Pod labels (OpenCost on a target
+	// cluster, which cannot see the node's): Nebula's keys, so set here rather than copied. Neither
+	// is the opt-in label, so the host's webhook still leaves the real pod alone.
+	if v := local.Labels[nebulav1alpha1.AcceleratorTypeLabel]; v != "" {
+		labels[nebulav1alpha1.AcceleratorTypeLabel] = v
+	}
+	if s.capacityType != "" {
+		labels[nebulav1alpha1.CapacityTypeLabel] = string(s.capacityType)
 	}
 	maps.Copy(labels, ownerLabels()) // last, so a copied key cannot overwrite them
 

@@ -179,8 +179,7 @@ func TestBuildPod(t *testing.T) {
 		t.Fatalf("labels = %v", got.Labels)
 	}
 	notCopied := []string{
-		nebulav1alpha1.EnabledLabel, "batch.kubernetes.io/controller-uid", nebulav1alpha1.AcceleratorTypeLabel,
-		"pod-template-hash",
+		nebulav1alpha1.EnabledLabel, "batch.kubernetes.io/controller-uid", "pod-template-hash",
 	}
 	for _, k := range notCopied {
 		if _, ok := got.Labels[k]; ok {
@@ -527,14 +526,33 @@ func TestEnvVarsEscapeDollar(t *testing.T) {
 func TestBuildPodNeverCopiesNebulaLabels(t *testing.T) {
 	got := buildPod(placeholder(), podSpec{
 		claim:  "org-1-work-1",
-		labels: []string{"org-id", nebulav1alpha1.EnabledLabel, nebulav1alpha1.AcceleratorTypeLabel},
+		labels: []string{"org-id", nebulav1alpha1.EnabledLabel, nebulav1alpha1.PoolLabel},
 	})
 	if got.Labels["org-id"] != "o1" {
 		t.Errorf("labels = %v, want the cost label org-id", got.Labels)
 	}
-	for _, k := range []string{nebulav1alpha1.EnabledLabel, nebulav1alpha1.AcceleratorTypeLabel} {
+	for _, k := range []string{nebulav1alpha1.EnabledLabel, nebulav1alpha1.PoolLabel} {
 		if _, ok := got.Labels[k]; ok {
 			t.Errorf("label %q was copied though --cost-labels named it", k)
+		}
+	}
+}
+
+// The real pod says what it runs on, whatever --cost-labels lists: a target cluster's OpenCost
+// sees only Pod labels.
+func TestBuildPodLabelsWhatItRunsOn(t *testing.T) {
+	local := placeholder()
+	local.Labels[nebulav1alpha1.AcceleratorTypeLabel] = "l4"
+	got := buildPod(local, podSpec{claim: "org-1-work-1", capacityType: nebulav1alpha1.CapacitySpot})
+	if got.Labels[nebulav1alpha1.AcceleratorTypeLabel] != "l4" || got.Labels[nebulav1alpha1.CapacityTypeLabel] != "Spot" {
+		t.Errorf("labels = %v, want accelerator-type l4 and capacity-type Spot", got.Labels)
+	}
+	cpuOnly := placeholder()
+	delete(cpuOnly.Labels, nebulav1alpha1.AcceleratorTypeLabel)
+	cpu := buildPod(cpuOnly, podSpec{claim: "org-1-work-1"})
+	for _, k := range []string{nebulav1alpha1.AcceleratorTypeLabel, nebulav1alpha1.CapacityTypeLabel} {
+		if _, ok := cpu.Labels[k]; ok {
+			t.Errorf("CPU-only pod with no tier got label %q", k)
 		}
 	}
 }

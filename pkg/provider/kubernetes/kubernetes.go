@@ -252,10 +252,11 @@ func (p *Provider) Provision(
 		return provider.ProvisionResult{}, err
 	}
 	real := buildPod(pod, podSpec{
-		claim:     req.ClaimName,
-		selection: cl.nodeAutoscaler.selection(families, req.CapacityType),
-		env:       req.Env.All(),
-		labels:    p.labels,
+		claim:        req.ClaimName,
+		selection:    cl.nodeAutoscaler.selection(families, req.CapacityType),
+		env:          req.Env.All(),
+		capacityType: req.CapacityType,
+		labels:       p.labels,
 	})
 	kube := cl.clients.kube
 

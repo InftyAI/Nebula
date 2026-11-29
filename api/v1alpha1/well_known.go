@@ -68,6 +68,11 @@ const (
 	// via util.AcceleratorRequest.
 	AcceleratorTypeLabel = "nebula.inftyai.com/accelerator-type"
 
+	// CapacityTypeLabel is the tier (Spot/OnDemand) placement chose, set by a provider on the
+	// instance it creates when that instance is a Pod (kubernetes). Like AcceleratorTypeLabel there,
+	// it is for cost tools that read Pod labels (OpenCost); Nebula itself reads the NodeClaim.
+	CapacityTypeLabel = "nebula.inftyai.com/capacity-type"
+
 	// RegionsAnnotation narrows ONE workload to a comma-separated list of broad
 	// geographies ("eu", or "eu,uk"), which is how a Pod expresses data residency without
 	// an operator carving out a NodePool per jurisdiction. Case and spacing are free.
