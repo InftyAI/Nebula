@@ -32,7 +32,7 @@ per-cloud glue. The API follows a Karpenter-style split:
 - **Multi-provider support.** Modal, RunPod, AWS, and your own Kubernetes clusters, with more providers coming soon.
 - **Policy-driven placement.** Flexible NodePool spec to pick providers by cost, availability, and region, with failover and network egress policy.
 - **Cost tracking.** Out-of-the-box per-instance cost tracking.
-- **Observability.** Rich metrics and logs for placement, provisioning, and instance lifecycle.
+- **Observability.** A built-in [dashboard](docs/dashboard.md), backed by [metrics](docs/metrics.md) and logs from placement to teardown.
 
 ## Providers
 
