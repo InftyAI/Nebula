@@ -524,7 +524,9 @@ func TestEnvVarsEscapeDollar(t *testing.T) {
 // Nebula's own labels never reach the real pod, even when --cost-labels names them: with the host
 // as target, the opt-in label would send the real pod back through Nebula's webhook.
 func TestBuildPodNeverCopiesNebulaLabels(t *testing.T) {
-	got := buildPod(placeholder(), podSpec{
+	local := placeholder()
+	local.Labels[nebulav1alpha1.PoolLabel] = "pool-1"
+	got := buildPod(local, podSpec{
 		claim:  "org-1-work-1",
 		labels: []string{"org-id", nebulav1alpha1.EnabledLabel, nebulav1alpha1.PoolLabel},
 	})
