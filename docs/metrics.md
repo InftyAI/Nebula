@@ -460,6 +460,11 @@ sum by (reason) (rate(nebula_placement_deferrals_total{reason=~"no_pool|invalid_
 max by (provider) (count by (provider, instance) (
   kube_customresource_nodeclaim_info{phase=~"Provisioning|Bound|Terminating"}))
 
+# ...by accelerator type, on the same labels as nebula_* (the sample config splits the claim's
+# "h100:1" pool key at scrape time).
+max by (accelerator) (count by (accelerator, instance) (
+  kube_customresource_nodeclaim_info{phase=~"Provisioning|Bound|Terminating"}))
+
 # What the Spot fallback actually cost over the last week: the same candidate labels, so this
 # joins the placement decision to the bill.
 sum by (capacity_type) (increase(nebula_cost_usd_total[7d]))

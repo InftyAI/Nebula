@@ -2,14 +2,36 @@
 # which Nebula deliberately leaves to it (see docs/metrics.md). The host cluster only; target
 # clusters hold no NodeClaims.
 #
-# Add the NodeClaim entry to your release's values; do not apply this file over them with -f. Helm
+# Add these entries to your release's values; do not apply this file over them with -f. Helm
 # replaces lists rather than merging them, so a release that already lists custom resources (Flux's
-# Kustomizations, say) would silently lose them.
+# Kustomizations, say) or relabelings would silently lose them.
 #
 # Yields one kube_customresource_nodeclaim_info series per claim. Live instances are
 # phase=~"Provisioning|Bound|Terminating"; a Terminated claim no longer holds one. If you build
 # Nebula under another API group, change group and the RBAC rule to match.
 kube-state-metrics:
+  prometheus:
+    monitor:
+      http:
+        # The claim records its accelerator as one pool key ("h100:1"), and kube-state-metrics can
+        # only copy a field whole. These split it at scrape time into the accelerator and
+        # accelerator_count labels the nebula_* metrics carry ("none" for a CPU-only claim), so the
+        # two join. Count first: the rule after it overwrites the key.
+        metricRelabelings:
+          - sourceLabels: [__name__, accelerator]
+            regex: kube_customresource_nodeclaim_info;[^:]+:(.+)
+            targetLabel: accelerator_count
+          - sourceLabels: [__name__, accelerator]
+            regex: kube_customresource_nodeclaim_info;([^:]+):.+
+            targetLabel: accelerator
+          - sourceLabels: [__name__, accelerator]
+            regex: kube_customresource_nodeclaim_info;
+            targetLabel: accelerator_count
+            replacement: none
+          - sourceLabels: [__name__, accelerator]
+            regex: kube_customresource_nodeclaim_info;
+            targetLabel: accelerator
+            replacement: none
   rbac:
     extraRules:
       - apiGroups: ["nebula.inftyai.com"]
@@ -37,6 +59,6 @@ kube-state-metrics:
                       provider: [spec, provider]
                       region: [spec, region]
                       capacity_type: [spec, capacityType]
-                      # The pool key ("L4:1"), as the claim records it.
+                      # The pool key ("h100:1"); split by the relabelings above.
                       accelerator: [spec, accelerator]
                       phase: [status, phase]
