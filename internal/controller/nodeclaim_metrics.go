@@ -26,11 +26,12 @@ import (
 )
 
 // CountNodeClaims counts the claims r holds by candidate and phase, for nebula_nodeclaims. Given
-// the manager's cache, a scrape costs one in-memory list.
+// the manager's cache, a scrape costs one in-memory list: read without copying, since counting
+// never writes to what the cache returns.
 func CountNodeClaims(r client.Reader) func(context.Context) ([]metrics.NodeClaimCount, error) {
 	return func(ctx context.Context) ([]metrics.NodeClaimCount, error) {
 		var claims nebulav1alpha1.NodeClaimList
-		if err := r.List(ctx, &claims); err != nil {
+		if err := r.List(ctx, &claims, client.UnsafeDisableDeepCopy); err != nil {
 			return nil, err
 		}
 		type key struct {

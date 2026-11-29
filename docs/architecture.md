@@ -580,7 +580,9 @@ failure modes are otherwise invisible — placement can silently leave a Pod gat
 and provisioning runs against a third party, takes seconds to minutes, bills money, and
 fails for reasons the Pod status flattens away. Everything else is covered elsewhere and
 deliberately not duplicated: reconcile counts, queue depth and API latency by
-controller-runtime's own collectors, Pod-population questions by kube-state-metrics.
+controller-runtime's own collectors, Pod-population questions by kube-state-metrics. The one
+population Nebula reports is its own NodeClaims (`nebula_nodeclaims`), which kube-state-metrics
+does not export without per-cluster config.
 
 Two design rules are worth knowing here, because they constrain the code above:
 

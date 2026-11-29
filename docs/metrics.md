@@ -29,6 +29,8 @@ the instance it produces keeps charging whether or not anything is using it.
 Everything else is already covered elsewhere and deliberately not duplicated here —
 reconcile counts, queue depth and API latency by controller-runtime's own collectors, and
 Pod-population questions ("how many Pods are gated right now?") by kube-state-metrics.
+The one population Nebula reports is its own: `nebula_nodeclaims`, since kube-state-metrics
+exports no custom resource without per-cluster config, and its labels must match the rest here.
 
 - [Where they are served](#where-they-are-served)
 - [Placement](#placement)
