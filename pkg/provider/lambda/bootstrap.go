@@ -75,14 +75,16 @@ func validateWorkload(pod *corev1.Pod, req provider.ProvisionRequest, port int) 
 		return fmt.Errorf("lambda: cloud-init requires a public image and non-secret environment: %w",
 			provider.ErrSpec)
 	}
-	if pod == nil || len(pod.Spec.Containers) == 0 {
+	if pod == nil {
 		return fmt.Errorf("lambda: Pod requires a workload container: %w", provider.ErrRequestRejected)
 	}
-	if len(pod.Spec.Containers) != 1 ||
-		len(pod.Spec.InitContainers)+len(pod.Spec.EphemeralContainers)+len(pod.Spec.Volumes) != 0 ||
-		pod.Spec.HostNetwork || pod.Spec.HostPID || pod.Spec.HostIPC ||
+	if err := util.ValidateExternalPodShape(&pod.Spec); err != nil {
+		return fmt.Errorf("lambda: %w: %w", err, provider.ErrSpec)
+	}
+	if len(pod.Spec.EphemeralContainers)+len(pod.Spec.Volumes) != 0 ||
+		pod.Spec.HostPID || pod.Spec.HostIPC ||
 		pod.Spec.SecurityContext != nil && !reflect.DeepEqual(*pod.Spec.SecurityContext, corev1.PodSecurityContext{}) {
-		return fmt.Errorf("lambda: expected one container without volumes or host namespaces: %w",
+		return fmt.Errorf("lambda: expected a workload without volumes, ephemeral containers or host namespaces: %w",
 			provider.ErrSpec)
 	}
 	if pod.Spec.RestartPolicy != "" && pod.Spec.RestartPolicy != corev1.RestartPolicyAlways {
