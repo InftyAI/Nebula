@@ -1,0 +1,4 @@
+node_modules/
+*.tsbuildinfo
+# The Vite entry page is source; the root .gitignore ignores *.html.
+!index.html

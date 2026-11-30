@@ -113,6 +113,7 @@ func main() {
 	var providers string
 	var kubernetesClusters string
 	var kubernetesPropagateLabels string
+	var regionTables string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -159,6 +160,10 @@ func main() {
 		"Path to the kubernetes provider's cluster table in the container, normally "+
 			"/etc/nebula/kubernetes/clusters.yaml mounted from the kubernetes-clusters ConfigMap. "+
 			"Empty leaves the kubernetes provider unregistered.")
+	flag.StringVar(&regionTables, "regions", "",
+		"Path to the region tables in the container, normally /etc/nebula/regions/regions.yaml "+
+			"mounted from the regions ConfigMap. A provider it lists uses that table in place of "+
+			"its built-in one; empty, or no such file, keeps the built-in tables. Only aws today.")
 	flag.StringVar(&kubernetesPropagateLabels, "kubernetes-propagate-labels", "",
 		"Comma-separated label keys copied from each placeholder Pod onto its real pod in the "+
 			"target cluster, values unchanged. A key the placeholder does not carry is skipped, and the "+
@@ -192,6 +197,13 @@ func main() {
 	enabledProviders, err := parseProviders(providers)
 	if err != nil {
 		setupLog.Error(err, "invalid --providers")
+		os.Exit(1)
+	}
+	// Fatal rather than skipping the providers it names: an unregistered provider's NodeClaims
+	// release their finalizers on delete without terminating anything (see reconcileDelete).
+	tables, err := provider.LoadRegionTables(regionTables)
+	if err != nil {
+		setupLog.Error(err, "invalid --regions")
 		os.Exit(1)
 	}
 	if err := nebulametrics.InitCost(attribution); err != nil {
@@ -346,7 +358,7 @@ func main() {
 	// startup already sees its provider. The manager's client backs the AWS region
 	// source (regions are read from NodePools at call time, not env), so it is
 	// threaded in; the client is only queried at runtime, after the cache has synced.
-	registerProviders(context.Background(), mgr.GetClient(), mgr.GetAPIReader(), enabledProviders, kubernetesClusters,
+	registerProviders(context.Background(), mgr.GetClient(), mgr.GetAPIReader(), enabledProviders, tables, kubernetesClusters,
 		append(slices.Clone(attribution), propagated...))
 
 	// One shared failover blocklist, written by the virtual kubelet handlers on a
@@ -479,6 +491,10 @@ func setupControllers(mgr ctrl.Manager, blocklist *failover.Blocklist, kubeletSr
 		if err := webhookv1.SetupNodePoolWebhookWithManager(mgr); err != nil {
 			return fmt.Errorf("unable to create NodePool webhook: %w", err)
 		}
+	}
+
+	if err := nebulametrics.RegisterNodeClaims(controller.CountNodeClaims(mgr.GetCache())); err != nil {
+		return fmt.Errorf("unable to register the nodeclaims gauge: %w", err)
 	}
 
 	// Cost accrual is a clock-driven loop, not a reconciler, so it is added directly. It runs on
@@ -629,7 +645,7 @@ func setupVirtualNodes(mgr ctrl.Manager, blocklist vnode.Blocklister, kubeletSrv
 //
 // Only providers in enabled are attempted (see parseProviders).
 func registerProviders(ctx context.Context, c client.Client, reader client.Reader, enabled map[string]bool,
-	kubernetesClusters string, kubernetesLabels []string) {
+	tables provider.RegionTables, kubernetesClusters string, kubernetesLabels []string) {
 	register := func(name string, build func() (provider.Provider, error)) {
 		if !enabled[name] {
 			setupLog.Info("provider disabled by --providers", "provider", name)
@@ -653,7 +669,7 @@ func registerProviders(ctx context.Context, c client.Client, reader client.Reade
 	})
 
 	register(provider.ProviderAWS, func() (provider.Provider, error) {
-		return awsprovider.NewSDKClient(ctx, awsRegionSource(c))
+		return awsprovider.NewSDKClient(ctx, awsRegionSource(c), tables[provider.ProviderAWS])
 	})
 
 	register(provider.ProviderRunPod, func() (provider.Provider, error) {
@@ -664,7 +680,7 @@ func registerProviders(ctx context.Context, c client.Client, reader client.Reade
 		if kubernetesClusters == "" {
 			return nil, errors.New("no --kubernetes-clusters file")
 		}
-		return kubeprovider.NewFromFile(ctx, kubernetesClusters, kubernetesLabels, vnode.PodIPFromEnv())
+		return kubeprovider.NewFromFile(ctx, kubernetesClusters, kubernetesLabels)
 	})
 
 	register(provider.ProviderLambda, func() (provider.Provider, error) {

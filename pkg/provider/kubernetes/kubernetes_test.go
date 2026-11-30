@@ -20,8 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -31,11 +29,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/util/validation"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
 	"github.com/InftyAI/Nebula/pkg/provider"
+	"github.com/InftyAI/Nebula/pkg/provider/catalog"
 	"github.com/InftyAI/Nebula/pkg/util"
 )
 
@@ -128,21 +126,6 @@ func TestConfigValidate(t *testing.T) {
 			}},
 			wantErr: "unsupported node autoscaler",
 		},
-		"cidrs": {clusters: []ClusterConfig{
-			withHost(withCIDRs(ok, "10.20.0.0/16")),
-			withCIDRs(ClusterConfig{Name: "b", Provider: "eks", Region: "us-west-1", Geography: "us"},
-				"10.21.0.0/16", "100.64.0.0/16"),
-		}},
-		"cidr malformed":   {clusters: []ClusterConfig{withCIDRs(ok, "10.20.0.0")}, wantErr: "cidr"},
-		"cidr host bits":   {clusters: []ClusterConfig{withCIDRs(ok, "10.20.0.5/16")}, wantErr: "host bits"},
-		"cidr overlap own": {clusters: []ClusterConfig{withCIDRs(ok, "10.0.0.0/8", "10.20.0.0/16")}, wantErr: "overlaps"},
-		"cidr overlap other": {
-			clusters: []ClusterConfig{
-				withCIDRs(ok, "10.20.0.0/16"),
-				withCIDRs(ClusterConfig{Name: "b", Provider: "eks", Region: "us-west-1", Geography: "us"}, "10.20.128.0/17"),
-			},
-			wantErr: "overlaps",
-		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -151,71 +134,6 @@ func TestConfigValidate(t *testing.T) {
 				t.Fatalf("Validate() = %v, want error containing %q", err, tc.wantErr)
 			}
 		})
-	}
-}
-
-func withCIDRs(c ClusterConfig, cidrs ...string) ClusterConfig {
-	c.CIDRs = cidrs
-	return c
-}
-
-// The table is parsed strictly, so a field the struct lacks fails the whole provider: this is
-// the shape chart/templates/kubernetes-clusters.yaml renders, every field IaC sets included.
-func TestLoadConfigCIDRs(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "clusters.yaml")
-	raw := `clusters:
-- cidrs:
-  - 10.20.0.0/16
-  geography: eu
-  host: true
-  name: host
-  provider: eks
-  region: eu-north-1
-- cidrs:
-  - 10.21.0.0/16
-  geography: us
-  name: target
-  provider: eks
-  region: us-east-1
-`
-	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := LoadConfig(path)
-	if err != nil {
-		t.Fatalf("LoadConfig: %v", err)
-	}
-	if got := cfg.Clusters[1].CIDRs; len(got) != 1 || got[0] != "10.21.0.0/16" {
-		t.Fatalf("target cidrs = %v", got)
-	}
-	if iso := cfg.isolation(); iso == nil || iso.host.Name != "host" {
-		t.Fatalf("isolation = %+v", iso)
-	}
-}
-
-func TestEnvSecretName(t *testing.T) {
-	if got := envSecretName("org-1-work-1"); got != "org-1-work-1-env" {
-		t.Fatalf("envSecretName = %q", got)
-	}
-	long := strings.Repeat("a", maxNameLen)
-	a, b := envSecretName(long), envSecretName(long[:maxNameLen-1]+"b")
-	if len(a) > maxNameLen || !strings.HasSuffix(a, envSecretSuffix) {
-		t.Fatalf("envSecretName = %q (%d chars)", a, len(a))
-	}
-	if a == b {
-		t.Fatal("two long names collided")
-	}
-
-	// A valid name whose cut falls on a "." (or "-") still yields a valid Secret name.
-	keep := maxNameLen - len(envSecretSuffix) - nameHashLen - 1
-	for _, sep := range []string{".", "-"} {
-		name := strings.Repeat("a", keep-1) + sep + strings.Repeat("b", maxNameLen-keep)
-		if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
-			t.Fatalf("test name %q is itself invalid: %v", sep, errs)
-		}
-		if got := envSecretName(name); len(validation.IsDNS1123Subdomain(got)) > 0 || len(got) > maxNameLen {
-			t.Errorf("cut at %q: envSecretName = %q, invalid: %v", sep, got, validation.IsDNS1123Subdomain(got))
-		}
 	}
 }
 
@@ -244,12 +162,14 @@ func TestBuildPod(t *testing.T) {
 	local.Labels["app"] = "trainer"
 	local.Labels["pod-template-hash"] = "5d9f"
 	local.Labels[nebulav1alpha1.ManagedByLabel] = "hive-operator"
+	// As virtual-kubelet hands it over: every reference already resolved to a literal.
+	local.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "STALE", Value: "from-the-placeholder"}}
+	local.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "aws-role"}, {Name: "tok"}}
 	got := buildPod(local, podSpec{
-		claim:      "org-1-work-1",
-		selection:  karpenter{}.selection([]string{"p5"}, nebulav1alpha1.CapacitySpot),
-		labels:     []string{"org-id", "app"},
-		env:        map[string]string{"B": "2", "A": "1"},
-		hasSecrets: true,
+		claim:     "org-1-work-1",
+		selection: karpenter{}.selection([]string{"p5"}, nebulav1alpha1.CapacitySpot),
+		labels:    []string{"org-id", "app"},
+		env:       map[string]string{"B": "2", "A": "1"},
 	})
 	if got.Name != "org-1-work-1" || got.Namespace != "org-1" {
 		t.Fatalf("got %s/%s", got.Namespace, got.Name)
@@ -259,8 +179,7 @@ func TestBuildPod(t *testing.T) {
 		t.Fatalf("labels = %v", got.Labels)
 	}
 	notCopied := []string{
-		nebulav1alpha1.EnabledLabel, "batch.kubernetes.io/controller-uid", nebulav1alpha1.AcceleratorTypeLabel,
-		"pod-template-hash",
+		nebulav1alpha1.EnabledLabel, "batch.kubernetes.io/controller-uid", "pod-template-hash",
 	}
 	for _, k := range notCopied {
 		if _, ok := got.Labels[k]; ok {
@@ -273,16 +192,13 @@ func TestBuildPod(t *testing.T) {
 	if got.Annotations[doNotDisruptAnnotation] != "true" {
 		t.Errorf("annotations = %v", got.Annotations)
 	}
+	// The real pod's env is the request's, inline and sorted, not the placeholder's own.
 	c := got.Spec.Containers[0]
-	if len(c.EnvFrom) != 1 || c.EnvFrom[0].SecretRef.Name != "org-1-work-1-env" {
-		t.Errorf("envFrom = %+v, want the env Secret", c.EnvFrom)
-	}
 	if want := []corev1.EnvVar{{Name: "A", Value: "1"}, {Name: "B", Value: "2"}}; !slices.Equal(c.Env, want) {
-		t.Errorf("env = %+v, want plain values inline and sorted", c.Env)
+		t.Errorf("env = %+v, want the resolved values inline and sorted", c.Env)
 	}
-	noSecrets := buildPod(placeholder(), podSpec{claim: "org-1-work-1"})
-	if len(noSecrets.Spec.Containers[0].EnvFrom) != 0 {
-		t.Error("with no Secrets there is no env Secret to load")
+	if want := local.Spec.ImagePullSecrets; !slices.Equal(got.Spec.ImagePullSecrets, want) {
+		t.Errorf("imagePullSecrets = %v, want them as written %v", got.Spec.ImagePullSecrets, want)
 	}
 	terms := got.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
 	reqs := terms[0].MatchExpressions
@@ -608,16 +524,37 @@ func TestEnvVarsEscapeDollar(t *testing.T) {
 // Nebula's own labels never reach the real pod, even when --cost-labels names them: with the host
 // as target, the opt-in label would send the real pod back through Nebula's webhook.
 func TestBuildPodNeverCopiesNebulaLabels(t *testing.T) {
-	got := buildPod(placeholder(), podSpec{
+	local := placeholder()
+	local.Labels[nebulav1alpha1.PoolLabel] = "pool-1"
+	got := buildPod(local, podSpec{
 		claim:  "org-1-work-1",
-		labels: []string{"org-id", nebulav1alpha1.EnabledLabel, nebulav1alpha1.AcceleratorTypeLabel},
+		labels: []string{"org-id", nebulav1alpha1.EnabledLabel, nebulav1alpha1.PoolLabel},
 	})
 	if got.Labels["org-id"] != "o1" {
 		t.Errorf("labels = %v, want the cost label org-id", got.Labels)
 	}
-	for _, k := range []string{nebulav1alpha1.EnabledLabel, nebulav1alpha1.AcceleratorTypeLabel} {
+	for _, k := range []string{nebulav1alpha1.EnabledLabel, nebulav1alpha1.PoolLabel} {
 		if _, ok := got.Labels[k]; ok {
 			t.Errorf("label %q was copied though --cost-labels named it", k)
+		}
+	}
+}
+
+// The real pod says what it runs on, whatever --cost-labels lists: a target cluster's OpenCost
+// sees only Pod labels.
+func TestBuildPodLabelsWhatItRunsOn(t *testing.T) {
+	local := placeholder()
+	local.Labels[nebulav1alpha1.AcceleratorTypeLabel] = "l4"
+	got := buildPod(local, podSpec{claim: "org-1-work-1", capacityType: nebulav1alpha1.CapacitySpot})
+	if got.Labels[nebulav1alpha1.AcceleratorTypeLabel] != "l4" || got.Labels[nebulav1alpha1.CapacityTypeLabel] != "Spot" {
+		t.Errorf("labels = %v, want accelerator-type l4 and capacity-type Spot", got.Labels)
+	}
+	cpuOnly := placeholder()
+	delete(cpuOnly.Labels, nebulav1alpha1.AcceleratorTypeLabel)
+	cpu := buildPod(cpuOnly, podSpec{claim: "org-1-work-1"})
+	for _, k := range []string{nebulav1alpha1.AcceleratorTypeLabel, nebulav1alpha1.CapacityTypeLabel} {
+		if _, ok := cpu.Labels[k]; ok {
+			t.Errorf("CPU-only pod with no tier got label %q", k)
 		}
 	}
 }
@@ -639,5 +576,24 @@ func TestParsePropagateLabels(t *testing.T) {
 		if _, err := ParsePropagateLabels(bad); err == nil {
 			t.Errorf("ParsePropagateLabels(%q) accepted it", bad)
 		}
+	}
+}
+
+// H200, B200 and B300 reach a target cluster through the AWS catalog's instance types: a Pod
+// asking for one gets a node from p5e/p5en, p6-b200 or p6-b300, which its Karpenter NodePool must allow.
+func TestFamiliesByAccelerator_HopperAndBlackwellFromAWSCatalog(t *testing.T) {
+	cat, err := catalog.Load()
+	if err != nil {
+		t.Fatalf("load catalog: %v", err)
+	}
+	families := familiesByAccelerator(cat.Offerings(provider.ProviderAWS))
+	if got := families["H200"]; !slices.Equal(got, []string{"p5e", "p5en"}) {
+		t.Fatalf("H200 families = %v, want [p5e p5en]", got)
+	}
+	if got := families["B200"]; !slices.Equal(got, []string{"p6-b200"}) {
+		t.Fatalf("B200 families = %v, want [p6-b200]", got)
+	}
+	if got := families["B300"]; !slices.Equal(got, []string{"p6-b300"}) {
+		t.Fatalf("B300 families = %v, want [p6-b300]", got)
 	}
 }

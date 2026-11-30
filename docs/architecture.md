@@ -155,6 +155,16 @@ Follow one GPU Pod from creation to teardown:
    geography or a provider its NodePool left out, and the pool's order stands, and
    neither can change once the Pod is placed: placement read them into its NodeClaim.
 
+   A required `nodeAffinity` is refused by the validating webhook: it is checked against
+   the provider's virtual node, which carries no region, zone or instance labels, so it
+   could never match. Use `nebula.inftyai.com/regions` to choose where the Pod runs.
+   Pod (anti-)affinity is admitted and left to the host scheduler, which binds the Pod
+   to the virtual node or marks it unschedulable, as for any Pod. Nebula's placement
+   ignores it, so for Modal, RunPod and AWS it changes nothing about where instances
+   run. The Kubernetes provider keeps it on the real pod, so the target cluster's
+   scheduler applies it there, matching on the labels real pods carry (see
+   `--kubernetes-propagate-labels`).
+
 2. **Gate at admission.** The mutating webhook adds the scheduling gate
    `nebula.inftyai.com/provider-selection` and a key-only `Exists` toleration for
    the virtual-node taint `nebula.inftyai.com/provider:NoSchedule`. The webhook
@@ -208,8 +218,13 @@ Follow one GPU Pod from creation to teardown:
    - writes `nebula.inftyai.com/blocklist-ttl` when the pool sets one;
    - removes only Nebula's scheduling gate.
 
-   If no candidate can serve the Pod, the Pod is left gated. If candidates are
-   only blocked by failover TTLs, the controller requeues for the soonest expiry.
+   If no candidate can serve the Pod, the Pod is left gated, and the message of
+   its `PodScheduled` condition (reason `SchedulingGated`) says why: no NodePool,
+   an invalid request, or what ruled out each provider. If candidates are only
+   blocked by failover TTLs, the message says so and the controller requeues for
+   the soonest expiry. Read it with
+   `kubectl get pod <pod> -o jsonpath='{.status.conditions[?(@.type=="PodScheduled")].message}'`;
+   `kubectl describe pod` lists conditions without their messages.
 
 6. **Bind through Kubernetes.** Once the gate is gone, the native scheduler sees
    the provider nodeSelector and binds the Pod to `nebula-<provider>`.
@@ -565,7 +580,9 @@ failure modes are otherwise invisible — placement can silently leave a Pod gat
 and provisioning runs against a third party, takes seconds to minutes, bills money, and
 fails for reasons the Pod status flattens away. Everything else is covered elsewhere and
 deliberately not duplicated: reconcile counts, queue depth and API latency by
-controller-runtime's own collectors, Pod-population questions by kube-state-metrics.
+controller-runtime's own collectors, Pod-population questions by kube-state-metrics. The one
+population Nebula reports is its own NodeClaims (`nebula_nodeclaims`), which kube-state-metrics
+does not export without per-cluster config.
 
 Two design rules are worth knowing here, because they constrain the code above:
 
