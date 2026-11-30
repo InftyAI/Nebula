@@ -183,12 +183,19 @@ func startProcess(ctx context.Context, ex remotecommand.Executor, tty bool) (*pr
 	case <-up.ch:
 		return p, nil
 	case <-p.done:
-		// Ended before it was ever connected: the connection failed. A command that ran and
-		// exited without touching its streams is the one case where err is nil.
-		if p.err != nil {
-			return nil, p.err
+		// It may have connected and run already, a quick silent command (`sh -c 'exit 3'`) beating
+		// this select, and then Wait reports its result. Only an end with no command behind it
+		// is a failure to start.
+		var exit utilexec.CodeExitError
+		select {
+		case <-up.ch:
+			return p, nil
+		default:
 		}
-		return p, nil
+		if p.err == nil || errors.As(p.err, &exit) {
+			return p, nil
+		}
+		return nil, p.err
 	case <-ctx.Done():
 		_ = p.Close()
 		return nil, fmt.Errorf("connect: %w", ctx.Err())

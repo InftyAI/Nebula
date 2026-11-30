@@ -56,7 +56,10 @@ type fakeExecutor struct {
 	opts  *corev1.PodExecOptions
 	block bool
 	stall bool
-	err   error
+	// quickExit, when set, ends at once with that exit code, touching no stream: a command that
+	// ran and exited before Exec looked.
+	quickExit int
+	err       error
 }
 
 func (f *fakeExecutor) Stream(remotecommand.StreamOptions) error { return nil }
@@ -65,6 +68,9 @@ func (f *fakeExecutor) StreamWithContext(ctx context.Context, so remotecommand.S
 	if f.stall {
 		<-ctx.Done()
 		return ctx.Err()
+	}
+	if f.quickExit != 0 {
+		return utilexec.CodeExitError{Err: io.EOF, Code: f.quickExit}
 	}
 	if f.block {
 		go func() { _, _ = io.Copy(io.Discard, so.Stdin) }()
@@ -229,5 +235,20 @@ func TestExec_ShellOutlivesTheStartBudget(t *testing.T) {
 	defer waitCancel()
 	if _, err := proc.Wait(waitCtx); err == nil {
 		t.Fatal("the stream ended with the start budget")
+	}
+}
+
+// A quick, silent command can finish before Exec returns: its non-zero exit is still the
+// command's answer, reported by Wait, not a failure to start.
+func TestExec_SilentQuickExitReachesWait(t *testing.T) {
+	ex := &fakeExecutor{quickExit: 3}
+	p := execProvider(t, realPodIn(corev1.PodRunning, true), ex)
+	proc, err := p.Exec(context.Background(), eun1Instance, []string{"sh", "-c", "exit 3"}, provider.ExecOptions{})
+	if err != nil {
+		t.Fatalf("Exec failed on a command that ran: %v", err)
+	}
+	defer func() { _ = proc.Close() }()
+	if code, err := proc.Wait(context.Background()); code != 3 || err != nil {
+		t.Errorf("code %d, err %v; want 3", code, err)
 	}
 }

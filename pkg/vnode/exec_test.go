@@ -273,6 +273,31 @@ func TestRunExec_DrainsUnattachedOutput(t *testing.T) {
 	}
 }
 
+// failingReader is a provider stream whose transport has died.
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("transport died") }
+
+// An unattached stream that fails ends the exec like an attached one: with the command still
+// running, nothing else would release it.
+func TestRunExec_FailingUnattachedOutputEndsTheExec(t *testing.T) {
+	proc := newExecProcess("", "", 0)
+	proc.stdout = failingReader{}
+	proc.wait = make(chan struct{}) // the command never exits on its own
+	done := make(chan error, 1)
+	go func() { done <- runExec(context.Background(), proc, &fakeAttach{}) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runExec stayed blocked after an unattached stream failed")
+	}
+	select {
+	case <-proc.closed:
+	default:
+		t.Error("the process was not released")
+	}
+}
+
 func TestRunExec_TTYWithoutStderr(t *testing.T) {
 	proc := newExecProcess("prompt$ ", "", 0)
 	out := newSyncBuffer()

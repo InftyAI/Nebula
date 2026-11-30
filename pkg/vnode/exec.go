@@ -129,10 +129,10 @@ func copyOutput(attach vkapi.AttachIO, proc provider.Process, broken func()) <-c
 			return
 		}
 		// One the client did not ask for is still read, and dropped: a provider's stream may
-		// be an unbuffered pipe, and a command writing to it unread would never finish.
+		// be an unbuffered pipe, and a command writing to it unread would never finish. It
+		// goes through the same copy, so a failure on it ends the exec as on any other.
 		if dst == nil {
-			go func() { _, _ = io.Copy(io.Discard, src) }()
-			return
+			dst = io.Discard
 		}
 		wg.Add(1)
 		go func() {
