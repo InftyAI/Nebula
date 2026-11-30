@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -84,10 +85,10 @@ func (p *Provider) Logs(ctx context.Context, instanceID string) (io.ReadCloser, 
 	return rc, nil
 }
 
-// Exec implements provider.Executor, through the real pod's cluster. The stream outlives ctx,
-// which bounds the start only, so it runs on a context of its own that Close cancels; and as the
-// executor reports nothing until the command ends, the pod is checked to be running first, so a
-// command that cannot start fails here rather than as an exit code.
+// Exec implements provider.Executor, through the real pod's cluster. ctx bounds connecting, and
+// only that: the stream then runs on a context of its own that Close cancels, so a shell outlives
+// it (see startProcess). The pod is checked to be running first, so an exec into one that cannot
+// take a command fails at once rather than as a stalled connection.
 func (p *Provider) Exec(
 	ctx context.Context, instanceID string, cmd []string, opts provider.ExecOptions,
 ) (provider.Process, error) {
@@ -108,7 +109,11 @@ func (p *Provider) Exec(
 	if err != nil {
 		return nil, fmt.Errorf("kubernetes: exec in pod %s/%s: %w", pod.Namespace, pod.Name, err)
 	}
-	return startProcess(ex, opts.TTY), nil
+	proc, err := startProcess(ctx, ex, opts.TTY)
+	if err != nil {
+		return nil, fmt.Errorf("kubernetes: exec in pod %s/%s: %w", pod.Namespace, pod.Name, err)
+	}
+	return proc, nil
 }
 
 // realPod reads the pod behind instanceID, refusing one Nebula did not create: the id names any
@@ -146,21 +151,26 @@ type process struct {
 	cancel         context.CancelFunc
 }
 
-func startProcess(ex remotecommand.Executor, tty bool) *process {
-	ctx, cancel := context.WithCancel(context.Background())
+// startProcess opens the stream and returns once it is connected, or fails within ctx. The
+// executor has no "connected" callback, but it first reads the command's stdin, or writes its
+// output, only once the connection is up, so the first of those marks it. The stream itself runs
+// on a context ctx does not cancel: a shell must outlive the start budget.
+func startProcess(ctx context.Context, ex remotecommand.Executor, tty bool) (*process, error) {
+	streamCtx, cancel := context.WithCancel(context.Background())
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	p := &process{stdin: inW, stdout: outR, done: make(chan struct{}), cancel: cancel}
-	so := remotecommand.StreamOptions{Stdin: inR, Stdout: outW, Tty: tty}
+	up := &connected{ch: make(chan struct{})}
+	so := remotecommand.StreamOptions{Stdin: up.reader(inR), Stdout: up.writer(outW), Tty: tty}
 	var errW *io.PipeWriter
 	if !tty {
 		var errR *io.PipeReader
 		errR, errW = io.Pipe()
 		p.stderr = errR
-		so.Stderr = errW
+		so.Stderr = up.writer(errW)
 	}
 	go func() {
-		p.err = ex.StreamWithContext(ctx, so)
+		p.err = ex.StreamWithContext(streamCtx, so)
 		// EOF on the output tells the caller the command is done; Wait then has the result.
 		_ = outW.Close()
 		if errW != nil {
@@ -169,7 +179,52 @@ func startProcess(ex remotecommand.Executor, tty bool) *process {
 		_ = inR.Close()
 		close(p.done)
 	}()
-	return p
+	select {
+	case <-up.ch:
+		return p, nil
+	case <-p.done:
+		// Ended before it was ever connected: the connection failed. A command that ran and
+		// exited without touching its streams is the one case where err is nil.
+		if p.err != nil {
+			return nil, p.err
+		}
+		return p, nil
+	case <-ctx.Done():
+		_ = p.Close()
+		return nil, fmt.Errorf("connect: %w", ctx.Err())
+	}
+}
+
+// connected closes ch the first time the executor touches a stream, which it does only once the
+// connection is up.
+type connected struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (c *connected) mark() { c.once.Do(func() { close(c.ch) }) }
+
+func (c *connected) reader(r io.Reader) io.Reader { return markingReader{r, c} }
+func (c *connected) writer(w io.Writer) io.Writer { return markingWriter{w, c} }
+
+type markingReader struct {
+	r io.Reader
+	c *connected
+}
+
+func (m markingReader) Read(b []byte) (int, error) {
+	m.c.mark()
+	return m.r.Read(b)
+}
+
+type markingWriter struct {
+	w io.Writer
+	c *connected
+}
+
+func (m markingWriter) Write(b []byte) (int, error) {
+	m.c.mark()
+	return m.w.Write(b)
 }
 
 func (p *process) Stdin() io.WriteCloser { return p.stdin }

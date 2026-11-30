@@ -50,17 +50,24 @@ func realPodIn(phase corev1.PodPhase, owned bool) *corev1.Pod {
 const eun1Instance = "eu-north-1:org-1:org-1-work-1"
 
 // fakeExecutor stands in for the remote-command stream: it records what it was asked for,
-// writes fixed output, and ends with err, or blocks until cancelled when block is set.
+// writes fixed output, and ends with err. block makes it connect (read stdin, as the real one does
+// once its connection is up) and then run until cancelled; stall makes it never connect at all.
 type fakeExecutor struct {
 	opts  *corev1.PodExecOptions
 	block bool
+	stall bool
 	err   error
 }
 
 func (f *fakeExecutor) Stream(remotecommand.StreamOptions) error { return nil }
 
 func (f *fakeExecutor) StreamWithContext(ctx context.Context, so remotecommand.StreamOptions) error {
+	if f.stall {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	if f.block {
+		go func() { _, _ = io.Copy(io.Discard, so.Stdin) }()
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -182,5 +189,45 @@ func TestExec_CloseEndsAStreamNobodyReads(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not return")
+	}
+}
+
+// Connecting is bounded by the start context: an exec whose upgrade never completes fails within
+// that budget instead of leaving kubectl at a blank terminal.
+func TestExec_StartBudgetBoundsConnecting(t *testing.T) {
+	p := execProvider(t, realPodIn(corev1.PodRunning, true), &fakeExecutor{stall: true})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Exec(ctx, eun1Instance, []string{"sh"}, provider.ExecOptions{})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Exec over a connection that never came up succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Exec outlived its start budget")
+	}
+}
+
+// Once connected the stream is the command's: it keeps running after the start budget ends, as a
+// shell must, until Close.
+func TestExec_ShellOutlivesTheStartBudget(t *testing.T) {
+	p := execProvider(t, realPodIn(corev1.PodRunning, true), &fakeExecutor{block: true})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	proc, err := p.Exec(ctx, eun1Instance, []string{"sh"}, provider.ExecOptions{})
+	cancel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proc.Close() }()
+	time.Sleep(100 * time.Millisecond) // well past the start budget
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer waitCancel()
+	if _, err := proc.Wait(waitCtx); err == nil {
+		t.Fatal("the stream ended with the start budget")
 	}
 }
