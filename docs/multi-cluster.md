@@ -192,9 +192,8 @@ don't add some to them.
 the real pod, in whichever cluster it runs: the manager reads its log, and opens the exec, through
 that cluster's API, as it reads its status. Which cluster is in the instance id.
 
-- **One container.** Both use the container kubectl would pick in the real pod, the one named by
-  `kubectl.kubernetes.io/default-container` or else the first; `-c` is ignored, as for every
-  provider ([kubelet-api.md](kubelet-api.md)).
+- **One container.** A Nebula Pod runs one container, and both use it; `-c` is ignored, as for
+  every provider ([kubelet-api.md](kubelet-api.md)).
 - **The real pod must be Nebula's and running.** A pod without Nebula's labels is refused, and exec
   into one not yet running fails at once rather than as a stalled shell.
 - **The target grants it.** `remote-rbac.yaml` allows `pods/log` and `pods/exec` for group

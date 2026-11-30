@@ -33,14 +33,13 @@ import (
 	"github.com/InftyAI/Nebula/pkg/provider"
 )
 
-// realPodIn is a real pod as Provision leaves it in a target cluster: Nebula's labels, two
-// containers, the second the annotated default.
+// realPodIn is a real pod as Provision leaves it in a target cluster: Nebula's labels and its one
+// container.
 func realPodIn(phase corev1.PodPhase, owned bool) *corev1.Pod {
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "org-1-work-1", Namespace: "org-1",
-			Annotations: map[string]string{defaultContainerAnnotation: "main"}},
-		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "sidecar"}, {Name: "main"}}},
-		Status: corev1.PodStatus{Phase: phase},
+		ObjectMeta: metav1.ObjectMeta{Name: "org-1-work-1", Namespace: "org-1"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}},
+		Status:     corev1.PodStatus{Phase: phase},
 	}
 	if owned {
 		pod.Labels = maps.Clone(ownerLabels())
@@ -120,9 +119,9 @@ func TestLogsAndExec_RefuseWhatIsNotNebulas(t *testing.T) {
 	}
 }
 
-// Exec runs in the default container, passes stdin through, keeps stderr apart, and reports the
+// Exec runs in the pod's container, passes stdin through, keeps stderr apart, and reports the
 // command's non-zero exit as its code, not as a failure.
-func TestExec_RunsInTheDefaultContainer(t *testing.T) {
+func TestExec_RunsInThePodsContainer(t *testing.T) {
 	ex := &fakeExecutor{err: utilexec.CodeExitError{Err: io.EOF, Code: 3}}
 	p := execProvider(t, realPodIn(corev1.PodRunning, true), ex)
 	proc, err := p.Exec(context.Background(), eun1Instance, []string{"sh", "-c", "cat"}, provider.ExecOptions{})

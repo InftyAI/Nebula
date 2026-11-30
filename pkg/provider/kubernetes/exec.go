@@ -40,10 +40,6 @@ var (
 	_ provider.Executor    = (*Provider)(nil)
 )
 
-// defaultContainerAnnotation names the container kubectl picks when given none; the real pod
-// carries the placeholder's annotations, so it means the same there.
-const defaultContainerAnnotation = "kubectl.kubernetes.io/default-container"
-
 // podExecutor opens the remote-command stream for one command in a real pod: the target API
 // server's pods/exec, which it proxies to the node's kubelet.
 type podExecutor func(namespace, pod string, opts *corev1.PodExecOptions) (remotecommand.Executor, error)
@@ -80,7 +76,7 @@ func (p *Provider) Logs(ctx context.Context, instanceID string) (io.ReadCloser, 
 		logs = cl.clients.kube
 	}
 	rc, err := logs.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name,
-		&corev1.PodLogOptions{Container: defaultContainer(pod), Follow: true}).Stream(ctx)
+		&corev1.PodLogOptions{Container: container(pod), Follow: true}).Stream(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("kubernetes: logs of pod %s/%s in cluster %q: %w",
 			pod.Namespace, pod.Name, cl.cfg.Name, classifyAPI(err))
@@ -107,7 +103,7 @@ func (p *Provider) Exec(
 		return nil, fmt.Errorf("kubernetes: cluster %q cannot exec", cl.cfg.Name)
 	}
 	ex, err := cl.clients.execute(pod.Namespace, pod.Name, &corev1.PodExecOptions{
-		Container: defaultContainer(pod), Command: cmd, Stdin: true, Stdout: true, Stderr: !opts.TTY, TTY: opts.TTY,
+		Container: container(pod), Command: cmd, Stdin: true, Stdout: true, Stderr: !opts.TTY, TTY: opts.TTY,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("kubernetes: exec in pod %s/%s: %w", pod.Namespace, pod.Name, err)
@@ -133,15 +129,12 @@ func (p *Provider) realPod(ctx context.Context, instanceID string) (cluster, *co
 	return cl, pod, nil
 }
 
-// defaultContainer is the container kubectl would pick: the annotated one, else the first.
-func defaultContainer(pod *corev1.Pod) string {
-	if c := pod.Annotations[defaultContainerAnnotation]; c != "" {
-		return c
+// container is the real pod's one container: a Nebula Pod runs exactly one.
+func container(pod *corev1.Pod) string {
+	if len(pod.Spec.Containers) == 0 {
+		return ""
 	}
-	if len(pod.Spec.Containers) > 0 {
-		return pod.Spec.Containers[0].Name
-	}
-	return ""
+	return pod.Spec.Containers[0].Name
 }
 
 // process is one remote command, its streams joined to the executor's through pipes.
