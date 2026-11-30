@@ -146,8 +146,8 @@ type trackedPod struct {
 	claimName string
 	instance  string
 	storeSeq  uint64 // see Handler.storeSeq
-	// A cold lookup can fail for this claim alone. VK calls UpdatePod with the
-	// real Pod after receiving a stub; keep it for retry in the poll loop.
+	// An unresolved create or cold lookup waits for a confirmed observation.
+	// A cold lookup uses a stub until VK supplies the Pod through UpdatePod.
 	lookupErr   error
 	placeholder bool
 
@@ -189,9 +189,8 @@ type trackedPod struct {
 // degrade rather than guess: no ready sample is filed, and teardown falls back to reading
 // the claim. Losing it on a restart is fine for the same reason.
 type placement struct {
-	region           string
-	tier             nebulav1alpha1.CapacityType
-	awaitingInstance bool
+	region string
+	tier   nebulav1alpha1.CapacityType
 
 	// provisioningAt is when THIS process began provisioning. It arms the one
 	// metrics.InstanceReadyDuration observation the poll loop makes on the first
@@ -395,8 +394,7 @@ func (h *Handler) CreatePod(ctx context.Context, pod *corev1.Pod) error {
 		if errors.Is(err, provider.ErrProvisionUnresolved) {
 			log.Info("waiting to recover unresolved provision", "reason", err.Error())
 			h.markStatus(pod, corev1.PodPending, reasonProvisioning, "waiting for the provider to confirm the instance")
-			place.awaitingInstance = true
-			h.store(pod, claim, "", place)
+			h.store(pod, claim, "", place, err)
 			h.emit(pod)
 			return nil
 		}
@@ -409,7 +407,7 @@ func (h *Handler) CreatePod(ctx context.Context, pod *corev1.Pod) error {
 		// update branch instead of provisioning again.
 		//
 		// Safe only because Pod with empty instanceID will be terminated on the next poll tick.
-		h.store(pod, claim, "", nil)
+		h.store(pod, claim, "", nil, nil)
 		h.emit(pod)
 		return err
 	}
@@ -433,7 +431,7 @@ func (h *Handler) CreatePod(ctx context.Context, pod *corev1.Pod) error {
 	// tracked copy carries it, published by the emit below, re-offered every tick until a
 	// write lands. Its reader is the NodeClaim controller (see InstanceIDAnnotation).
 	setInstanceID(pod, res.InstanceID)
-	h.store(pod, claim, res.InstanceID, place)
+	h.store(pod, claim, res.InstanceID, place, nil)
 
 	// The TOKEN cannot ride the Pod (readable with `get pod`, unencrypted in etcd), so it
 	// gets its own write — the only place it exists, since the provider mints it once and
@@ -525,7 +523,7 @@ func (h *Handler) DeletePod(ctx context.Context, pod *corev1.Pod) error {
 	tp, ok := h.tracked[key(pod.Namespace, pod.Name)]
 	instance, region := "", ""
 	if ok {
-		if tp.lookupErr != nil {
+		if errors.Is(tp.lookupErr, provider.ErrObservationUnavailable) {
 			err := tp.lookupErr
 			h.mu.Unlock()
 			return fmt.Errorf("cannot delete Pod while instance ownership is unknown: %w", err)
@@ -597,7 +595,10 @@ func (h *Handler) GetPod(ctx context.Context, namespace, name string) (*corev1.P
 	if tp, ok := h.tracked[podKey]; ok {
 		pod, err := tp.pod.DeepCopy(), tp.lookupErr
 		h.mu.Unlock()
-		return pod, err
+		if errors.Is(err, provider.ErrObservationUnavailable) {
+			return pod, err
+		}
+		return pod, nil
 	}
 	h.mu.Unlock()
 
@@ -614,7 +615,7 @@ func (h *Handler) GetPod(ctx context.Context, namespace, name string) (*corev1.P
 		log.Error(err, "cannot determine whether an instance exists for this Pod; "+
 			"holding off create and delete until the provider answers", "claim", claim)
 		stub := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
-		if inst.State == provider.InstanceUnknown {
+		if errors.Is(err, provider.ErrObservationUnavailable) {
 			h.mu.Lock()
 			if _, tracked := h.tracked[podKey]; !tracked {
 				h.storeSeq++
@@ -634,7 +635,7 @@ func (h *Handler) GetPod(ctx context.Context, namespace, name string) (*corev1.P
 	applyState(pod, inst.State, inst.Endpoint, h.nowFn())
 	// No placement: this process never provisioned it, so the real start time is gone and
 	// the ready-duration is not observable (see placement.provisioningAt).
-	h.store(pod, claim, inst.ID, nil)
+	h.store(pod, claim, inst.ID, nil, nil)
 	log.Info("re-adopted live instance after cold tracking map (VK restart)",
 		"claim", claim, "instanceID", inst.ID, "state", inst.State)
 	return pod.DeepCopy(), nil
@@ -656,11 +657,8 @@ func (h *Handler) instanceByClaim(ctx context.Context, claim string) (provider.I
 		if inst.ClaimName != claim {
 			continue
 		}
-		if inst.State == provider.InstanceUnknown {
-			if inst.Err != nil {
-				return inst, false, inst.Err
-			}
-			return inst, false, fmt.Errorf("instance state is unknown for claim %s", claim)
+		if errors.Is(inst.Err, provider.ErrObservationUnavailable) {
+			return inst, false, inst.Err
 		}
 		return inst, true, nil
 	}
@@ -763,7 +761,7 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 			continue
 		}
 		inst, present := byClaim[tp.claimName]
-		if present && inst.State == provider.InstanceUnknown {
+		if present && errors.Is(inst.Err, provider.ErrObservationUnavailable) {
 			log.Info("could not observe instance; retaining Pod status",
 				"claim", tp.claimName, "error", inst.Err)
 			if !tp.placeholder {
@@ -780,7 +778,7 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 		// No reverse for a terminal or deleting pod.
 		case util.Finished(tp.pod.Status.Phase) || !tp.pod.DeletionTimestamp.IsZero():
 			finished++
-		case !present && tp.placement != nil && tp.placement.awaitingInstance:
+		case !present && tp.lookupErr != nil:
 			// The provider's durable claim still owns the unresolved create.
 		case !present:
 			gone++
@@ -868,18 +866,16 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 
 // resolveInstanceLookup runs under h.mu after the poll confirms ownership or absence.
 func (tp *trackedPod) resolveInstanceLookup(inst provider.Instance, present bool) {
-	if !present {
-		tp.lookupErr = nil
+	if tp.lookupErr == nil {
 		return
 	}
-	awaitingLaunch := tp.placement != nil && tp.placement.awaitingInstance && inst.ID != ""
-	if tp.lookupErr == nil && !awaitingLaunch {
+	if !present {
+		if errors.Is(tp.lookupErr, provider.ErrObservationUnavailable) {
+			tp.lookupErr = nil
+		}
 		return
 	}
 	tp.lookupErr = nil
-	if awaitingLaunch {
-		tp.placement.awaitingInstance = false
-	}
 	tp.instance = inst.ID
 	setInstanceID(tp.pod, inst.ID)
 }
@@ -1015,7 +1011,7 @@ func statusSignature(pod *corev1.Pod) string {
 // store records/updates the tracked pod under lock. place arms the ready-duration
 // observation (see placement.provisioningAt); pass nil from any path that cannot know it —
 // a re-adoption, or an already-terminal pod.
-func (h *Handler) store(pod *corev1.Pod, claim, instance string, place *placement) {
+func (h *Handler) store(pod *corev1.Pod, claim, instance string, place *placement, lookupErr error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.storeSeq++
@@ -1025,6 +1021,7 @@ func (h *Handler) store(pod *corev1.Pod, claim, instance string, place *placemen
 		instance:  instance,
 		storeSeq:  h.storeSeq,
 		placement: place,
+		lookupErr: lookupErr,
 	}
 }
 

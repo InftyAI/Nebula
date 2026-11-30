@@ -2241,10 +2241,10 @@ func TestUnknownInstanceObservationDoesNotBlockUnrelatedPods(t *testing.T) {
 	second := testPod("default", "second")
 	applyState(first, provider.InstanceRunning, "", h.nowFn())
 	applyState(second, provider.InstancePending, "", h.nowFn())
-	h.store(first, "default-first", "one", nil)
-	h.store(second, "default-second", "two", nil)
+	h.store(first, "default-first", "one", nil, nil)
+	h.store(second, "default-second", "two", nil, nil)
 	fp.list = []provider.Instance{
-		{ClaimName: "default-first", State: provider.InstanceUnknown, Err: errors.New("instance ownership uncertain")},
+		{ClaimName: "default-first", Err: fmt.Errorf("instance ownership uncertain: %w", provider.ErrObservationUnavailable)},
 		{ClaimName: "default-second", State: provider.InstanceRunning, ID: "two"},
 	}
 	h.reconcileOnce(ctx)
@@ -2288,7 +2288,7 @@ func TestReconcileOnce_StaleTerminalObservationKeepsNewTracking(t *testing.T) {
 				fp.listHook = nil
 				if mode == "cold lookup" {
 					fp.list = []provider.Instance{{
-						ClaimName: "default-p1", State: provider.InstanceUnknown, Err: errors.New("uncertain ownership"),
+						ClaimName: "default-p1", Err: provider.ErrObservationUnavailable,
 					}}
 					if _, err := h.GetPod(ctx, pod.Namespace, pod.Name); err == nil {
 						t.Fatal("cold lookup should report uncertain ownership")

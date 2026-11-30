@@ -133,7 +133,7 @@ func TestListIsolatesInvalidLaunchRecord(t *testing.T) {
 	if good < 0 || got[good].State != provider.InstanceRunning {
 		t.Fatalf("valid claim did not advance: %+v", got)
 	}
-	if unknown < 0 || got[unknown].State != provider.InstanceUnknown || got[unknown].Err == nil || got[unknown].ID != "" {
+	if unknown < 0 || !errors.Is(got[unknown].Err, provider.ErrObservationUnavailable) || got[unknown].ID != "" {
 		t.Fatalf("failed claim must be reported as uncertain: %+v", got)
 	}
 }
@@ -230,9 +230,10 @@ func TestListReportsConfirmedAbsenceForPreviouslyObservedVM(t *testing.T) {
 		status int
 		want   provider.InstanceState
 		wantID string
+		err    error
 	}{
 		{name: "instance is gone", status: http.StatusNotFound, want: provider.InstanceTerminated, wantID: "observed-vm"},
-		{name: "lookup unavailable", status: http.StatusServiceUnavailable, want: provider.InstanceUnknown},
+		{name: "lookup unavailable", status: http.StatusServiceUnavailable, err: provider.ErrObservationUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, claim := workload()
@@ -261,7 +262,8 @@ func TestListReportsConfirmedAbsenceForPreviouslyObservedVM(t *testing.T) {
 			p.api = &cloudClient{baseURL: "http://test.invalid", http: &http.Client{Transport: transport}}
 
 			seen, err := p.List(context.Background())
-			if err != nil || !queriedVM || len(seen) != 1 || seen[0].State != tc.want || seen[0].ID != tc.wantID {
+			if err != nil || !queriedVM || len(seen) != 1 || seen[0].State != tc.want ||
+				seen[0].ID != tc.wantID || !errors.Is(seen[0].Err, tc.err) {
 				t.Fatalf("List = %+v, %v; queried saved ID: %v", seen, err, queriedVM)
 			}
 		})

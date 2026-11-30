@@ -63,6 +63,9 @@ var (
 	ErrSpec = errors.New("provider: pod spec refused")
 )
 
+// ErrObservationUnavailable means List could not observe a single claim this tick.
+var ErrObservationUnavailable = errors.New("provider: claim observation unavailable")
+
 // ClassifyError maps a provision error to the BlockScope it should be blocklisted at,
 // checking the shared sentinels first and falling back to string heuristics for raw API
 // messages. The rule it encodes: a narrow failure must not disqualify other accelerators, or

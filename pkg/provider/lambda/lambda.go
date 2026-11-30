@@ -537,7 +537,7 @@ func (p *Provider) List(ctx context.Context) ([]provider.Instance, error) {
 		checks.Go(func() error {
 			inst, err := p.observeClaim(ctx, nc, candidates[nc.Name])
 			if err != nil {
-				inst = &provider.Instance{ClaimName: nc.Name, State: provider.InstanceUnknown, Err: err}
+				inst = &provider.Instance{ClaimName: nc.Name, Err: errors.Join(provider.ErrObservationUnavailable, err)}
 			}
 			observations[i] = inst
 			return nil
