@@ -10,7 +10,7 @@ kind: ClusterRole
 metadata:
   name: nebula-dashboard
 rules:
-# TEMPORARY: matches internal/names.Domain; revert both together.
+# Nebula's API group: internal/names.Domain, which a build under another group changes with it.
 - apiGroups: ["nebula.inftyai.com"]
   resources: ["nodeclaims", "nodepools"]
   verbs: ["get", "list", "watch"]

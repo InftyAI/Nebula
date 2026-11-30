@@ -152,8 +152,8 @@ func TestPerIntervalAndNodeExprs(t *testing.T) {
 		t.Errorf("want the increase over exactly the 600s interval: %s", got)
 	}
 	n, _ := ChartByID("instances_live")
-	if got := n.Expr("modal", time.Minute); !strings.Contains(got, `nebula_nodeclaims{provider="modal",phase=~`) {
-		t.Errorf("want the modal claims: %s", got)
+	if got := n.Expr("modal", time.Minute); !strings.Contains(got, `nebula_nodeclaims{provider="modal",phase="Bound"}`) {
+		t.Errorf("want the modal Bound claims: %s", got)
 	}
 	if got := n.Expr("", 6*time.Hour); !strings.Contains(got, "[21600s:360s]") {
 		t.Errorf("want the peak over each 6h interval at a 6m resolution: %s", got)
