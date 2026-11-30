@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 
 	nebula "github.com/InftyAI/Nebula/api/v1alpha1"
 	"github.com/InftyAI/Nebula/pkg/provider"
@@ -50,9 +52,18 @@ const (
 )
 
 type settings struct {
-	workspace, region, sshKey, firewall, cluster string
-	port                                         int
+	workspace, sshKey, cluster string
+	port                       int
+	regions                    []launchRegion
 }
+
+type launchRegion struct {
+	Name              string `json:"region"`
+	Geography         string `json:"geography"`
+	FirewallRulesetID string `json:"firewallRulesetID"`
+}
+
+var regionCode = regexp.MustCompile(`^[a-z]+(-[a-z0-9]+){2,}$`)
 
 type Provider struct {
 	catalog.Base
@@ -82,9 +93,7 @@ func NewFromEnv(reader client.Reader, writer client.Writer) (*Provider, error) {
 	}{
 		{"LAMBDA_API_KEY", &key},
 		{"LAMBDA_WORKSPACE_ID", &config.workspace},
-		{"LAMBDA_REGION", &config.region},
 		{"LAMBDA_SSH_KEY_NAME", &config.sshKey},
-		{"LAMBDA_FIREWALL_RULESET_ID", &config.firewall},
 		{"LAMBDA_CLUSTER_ID", &config.cluster},
 	} {
 		*field.dest = strings.TrimSpace(os.Getenv(field.name))
@@ -95,9 +104,11 @@ func NewFromEnv(reader client.Reader, writer client.Writer) (*Provider, error) {
 	if len(config.cluster) > 128 {
 		return nil, errors.New("lambda: LAMBDA_CLUSTER_ID exceeds the 128-character tag limit")
 	}
-	if geography(config.region) == "" {
-		return nil, errors.New("lambda: LAMBDA_REGION must be a concrete Lambda region")
+	regions, err := loadLaunchRegions()
+	if err != nil {
+		return nil, err
 	}
+	config.regions = regions
 	if raw := os.Getenv("LAMBDA_SERVICE_PORT"); raw != "" {
 		port, err := strconv.Atoi(raw)
 		if err != nil || port < 1024 || port > 65535 {
@@ -141,49 +152,91 @@ func (*Provider) Capabilities() provider.Capabilities {
 	return provider.Capabilities{NativeTags: true, ProvisionTimeout: 60 * time.Second}
 }
 
-func geography(region string) string {
-	prefix, suffix, found := strings.Cut(region, "-")
-	if !found || !strings.Contains(suffix, "-") {
-		return ""
+func loadLaunchRegions() ([]launchRegion, error) {
+	raw := strings.TrimSpace(os.Getenv("LAMBDA_REGIONS"))
+	if raw == "" {
+		name := strings.TrimSpace(os.Getenv("LAMBDA_REGION"))
+		firewall := strings.TrimSpace(os.Getenv("LAMBDA_FIREWALL_RULESET_ID"))
+		if !regionCode.MatchString(name) || firewall == "" {
+			return nil, errors.New(
+				"lambda: set LAMBDA_REGIONS or a concrete LAMBDA_REGION with LAMBDA_FIREWALL_RULESET_ID",
+			)
+		}
+		return []launchRegion{{Name: name, Geography: legacyGeography(name), FirewallRulesetID: firewall}}, nil
 	}
-	switch prefix {
-	case "asia":
+	var regions []launchRegion
+	if err := yaml.UnmarshalStrict([]byte(raw), &regions); err != nil {
+		return nil, fmt.Errorf("lambda: invalid LAMBDA_REGIONS: %w", err)
+	}
+	if len(regions) == 0 {
+		return nil, errors.New("lambda: LAMBDA_REGIONS must contain at least one region")
+	}
+	seen := make(map[string]bool, len(regions))
+	for _, r := range regions {
+		if !regionCode.MatchString(r.Name) || !provider.IsGeography(r.Geography) ||
+			r.FirewallRulesetID == "" || strings.TrimSpace(r.FirewallRulesetID) != r.FirewallRulesetID {
+			return nil, fmt.Errorf(
+				"lambda: LAMBDA_REGIONS entry %q needs a region, geography and firewallRulesetID", r.Name,
+			)
+		}
+		if seen[r.Name] {
+			return nil, fmt.Errorf("lambda: duplicate LAMBDA_REGIONS entry for %q", r.Name)
+		}
+		seen[r.Name] = true
+	}
+	return regions, nil
+}
+
+// legacyGeography maps the regions in Lambda's On-Demand Cloud documentation.
+// An unlisted legacy region can still be selected by its exact code.
+func legacyGeography(name string) string {
+	switch name {
+	case "asia-northeast-1", "asia-northeast-2", "asia-south-1":
 		return "ap"
-	case "europe":
+	case "europe-central-1":
 		return "eu"
-	case "us", "me":
-		return prefix
+	case "me-west-1":
+		return "me"
+	case "us-east-1", "us-east-2", "us-midwest-1", "us-south-1", "us-south-2", "us-south-3",
+		"us-west-1", "us-west-2", "us-west-3":
+		return "us"
 	default:
 		return ""
 	}
 }
 
 func (p *Provider) ResolveRegions(declared, narrowTo []string) []string {
-	region := p.config.region
-	geo := geography(region)
-	if len(narrowTo) != 0 && !slices.Contains(narrowTo, geo) {
-		return nil
+	tokens := declared
+	if len(tokens) == 0 {
+		tokens = []string{""}
 	}
-	if len(declared) == 0 || slices.Contains(declared, region) || slices.Contains(declared, geo) {
-		return []string{region}
+	var regions []string
+	for _, token := range tokens {
+		for _, r := range p.config.regions {
+			if len(declared) != 0 && (token == "" || token != r.Name && token != r.Geography) {
+				continue
+			}
+			if (len(narrowTo) == 0 || slices.Contains(narrowTo, r.Geography)) && !slices.Contains(regions, r.Name) {
+				regions = append(regions, r.Name)
+			}
+		}
 	}
-	return nil
+	return regions
 }
 
 func (p *Provider) Provision(
 	ctx context.Context, pod *corev1.Pod, req provider.ProvisionRequest,
 ) (provider.ProvisionResult, error) {
-	if req.Region != p.config.region ||
-		(req.CapacityType != "" && req.CapacityType != nebula.CapacityOnDemand) ||
+	if (req.CapacityType != "" && req.CapacityType != nebula.CapacityOnDemand) ||
 		(req.Egress != nil && req.Egress.ModeOrOpen() != nebula.EgressOpen) {
 		return provider.ProvisionResult{}, fmt.Errorf(
-			"lambda: expected the configured region, OnDemand and Open egress: %w", provider.ErrRequestRejected,
+			"lambda: expected OnDemand and Open egress: %w", provider.ErrRequestRejected,
 		)
 	}
 	if err := validateWorkload(pod, req, p.config.port); err != nil {
 		return provider.ProvisionResult{}, err
 	}
-	nc, err := p.provisionClaim(ctx, pod, req.ClaimName)
+	nc, err := p.provisionClaim(ctx, pod, req.ClaimName, req.Region)
 	if err != nil {
 		return provider.ProvisionResult{}, err
 	}
@@ -205,6 +258,11 @@ func (p *Provider) Provision(
 	if recorded != nil {
 		return provider.ProvisionResult{}, launchEnded(recorded)
 	}
+	regionIndex := slices.IndexFunc(p.config.regions, func(r launchRegion) bool { return r.Name == req.Region })
+	if regionIndex < 0 {
+		return provider.ProvisionResult{}, fmt.Errorf("lambda: region %q is not configured: %w",
+			req.Region, provider.ErrRequestRejected)
+	}
 	if err := p.validateSourceEnv(ctx, pod); err != nil {
 		return provider.ProvisionResult{}, err
 	}
@@ -221,7 +279,7 @@ func (p *Provider) Provision(
 		return provider.ProvisionResult{}, fmt.Errorf("lambda: %w", provider.ErrUnsupportedAccelerator)
 	}
 	sku := ids[0]
-	if err := p.validateSKU(ctx, pod, sku, count); err != nil {
+	if err := p.validateSKU(ctx, pod, sku, req.Region, count); err != nil {
 		return provider.ProvisionResult{}, err
 	}
 
@@ -252,7 +310,7 @@ func (p *Provider) Provision(
 		Region: req.Region, InstanceType: sku, Name: instanceName(nc), UserData: script,
 		Workspace: p.config.workspace, SSHKeyNames: []string{p.config.sshKey},
 		Image: map[string]string{"family": "lambda-stack-24-04"}, Tags: claimTags(p.config.cluster, nc),
-		FirewallRulesets: []map[string]string{{"id": p.config.firewall}},
+		FirewallRulesets: []map[string]string{{"id": p.config.regions[regionIndex].FirewallRulesetID}},
 	})
 	if err != nil {
 		if !definitelyRejected(err) {
@@ -286,7 +344,7 @@ func (p *Provider) reserveAttempt(
 ) (*attempt, error) {
 	var concurrent *attempt
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		current, err := p.provisionClaim(ctx, pod, nc.Name)
+		current, err := p.provisionClaim(ctx, pod, nc.Name, nc.Spec.Region)
 		if err != nil {
 			return err
 		}
@@ -303,12 +361,15 @@ func (p *Provider) reserveAttempt(
 	return concurrent, err
 }
 
-func (p *Provider) provisionClaim(ctx context.Context, pod *corev1.Pod, name string) (*nebula.NodeClaim, error) {
+func (p *Provider) provisionClaim(
+	ctx context.Context, pod *corev1.Pod, name, region string,
+) (*nebula.NodeClaim, error) {
 	nc, err := p.claim(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	if nc == nil || !nc.DeletionTimestamp.IsZero() || nc.Spec.Provider != p.Name() || nc.Spec.Region != p.config.region ||
+	if nc == nil || !nc.DeletionTimestamp.IsZero() || nc.Spec.Provider != p.Name() ||
+		region == "" || nc.Spec.Region != region ||
 		nc.Spec.PodRef.UID != string(pod.UID) || nc.Spec.PodRef.Name != pod.Name ||
 		nc.Spec.PodRef.Namespace != pod.Namespace {
 		return nil, fmt.Errorf("lambda: no current NodeClaim for workload: %w", provider.ErrRequestRejected)
@@ -340,7 +401,7 @@ func (p *Provider) validateSourceEnv(ctx context.Context, pod *corev1.Pod) error
 	return nil
 }
 
-func (p *Provider) validateSKU(ctx context.Context, pod *corev1.Pod, sku string, count int32) error {
+func (p *Provider) validateSKU(ctx context.Context, pod *corev1.Pod, sku, regionName string, count int32) error {
 	p.skuMu.Lock()
 	defer p.skuMu.Unlock()
 	if time.Now().After(p.skuExpires) {
@@ -360,8 +421,8 @@ func (p *Provider) validateSKU(ctx context.Context, pod *corev1.Pod, sku string,
 		max(request.MemoryMiB, limit.MemoryMiB) > entry.Type.Specs.MemoryGiB*1024 {
 		return fmt.Errorf("lambda: CPU or memory exceeds the capacity of %q: %w", sku, provider.ErrSpec)
 	}
-	if !slices.ContainsFunc(entry.Regions, func(r region) bool { return r.Name == p.config.region }) {
-		return fmt.Errorf("lambda: SKU %q unavailable in %s: %w", sku, p.config.region, provider.ErrNoCapacity)
+	if !slices.ContainsFunc(entry.Regions, func(r region) bool { return r.Name == regionName }) {
+		return fmt.Errorf("lambda: SKU %q unavailable in %s: %w", sku, regionName, provider.ErrNoCapacity)
 	}
 	return nil
 }
@@ -448,8 +509,8 @@ func (p *Provider) FindByClaim(ctx context.Context, name, region string) (*provi
 	if err != nil || nc == nil {
 		return nil, err
 	}
-	if nc.Spec.Provider != p.Name() || nc.Spec.Region != p.config.region || region != "" && region != nc.Spec.Region {
-		return nil, errors.New("lambda: NodeClaim is outside the configured provider region")
+	if nc.Spec.Provider != p.Name() || nc.Spec.Region == "" || region != "" && region != nc.Spec.Region {
+		return nil, errors.New("lambda: NodeClaim belongs to a different provider or region")
 	}
 	recorded, err := p.currentAttempt(ctx, nc)
 	if err != nil {

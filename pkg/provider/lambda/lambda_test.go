@@ -62,6 +62,7 @@ func TestProvisionRecoversLostLaunchResponse(t *testing.T) {
 	}
 
 	p = testProvider(t, cloud, kube)
+	p.config.regions = []launchRegion{{Name: "us-east-1", Geography: "us", FirewallRulesetID: "east-firewall"}}
 	if _, err := p.FindByClaim(ctx, claim.Name, req.Region); !errors.Is(err, errLaunchUnresolved) {
 		t.Fatalf("an empty List during an ambiguous launch must retain the finalizer, got %v", err)
 	}
@@ -79,8 +80,17 @@ func TestProvisionRecoversLostLaunchResponse(t *testing.T) {
 	if err != nil || len(listed) != 1 || listed[0].ClaimName != claim.Name || listed[0].State != provider.InstancePending {
 		t.Fatalf("instance List = %+v, %v", listed, err)
 	}
+	if _, err := p.FindByClaim(ctx, claim.Name, "us-east-1"); err == nil {
+		t.Fatal("claim lookup accepted a mismatched region")
+	}
 	if err := p.Terminate(ctx, "vm-1", req.Region); err == nil {
 		t.Fatal("terminate reported release before the VM was gone")
+	}
+	fixture.mu.Lock()
+	terminations := fixture.terminations
+	fixture.mu.Unlock()
+	if terminations != 1 {
+		t.Fatal("the instance in the removed region was not terminated")
 	}
 	fixture.mu.Lock()
 	fixture.visible = false
@@ -106,10 +116,11 @@ func TestProvisionRecoversLostLaunchResponse(t *testing.T) {
 }
 
 type lostReplyCloud struct {
-	mu       sync.Mutex
-	vm       *instance
-	visible  bool
-	launches int
+	mu           sync.Mutex
+	vm           *instance
+	visible      bool
+	launches     int
+	terminations int
 }
 
 func (f *lostReplyCloud) server(t *testing.T) *httptest.Server {
@@ -145,6 +156,7 @@ func (f *lostReplyCloud) server(t *testing.T) *httptest.Server {
 			}
 			w.WriteHeader(502)
 		case "/instance-operations/terminate":
+			f.terminations++
 			f.vm.Status = "terminating"
 			reply := map[string]any{"data": map[string]any{"terminated_instances": []instance{*f.vm}}}
 			if err := json.NewEncoder(w).Encode(reply); err != nil {
@@ -170,6 +182,11 @@ func TestOwnershipAndReadiness(t *testing.T) {
 	}
 	old := claim.DeepCopy()
 	old.UID = "old-claim"
+	otherRegion := claim.DeepCopy()
+	otherRegion.Spec.Region = "us-east-1"
+	if p.owns(vm, otherRegion) {
+		t.Fatal("accepted tags from a VM in a different region")
+	}
 	if p.owns(vm, old) || p.owns(instance{Tags: claimTags("other-cluster", claim)}, claim) {
 		t.Fatal("accepted a foreign claim or cluster")
 	}
@@ -323,7 +340,8 @@ func testProvider(t *testing.T, cloud *httptest.Server, kube client.Client) *Pro
 		api = testClient(cloud)
 	}
 	return newProvider(api, kube, kube, cat, settings{
-		workspace: "workspace", region: "us-west-1", sshKey: "test-key", firewall: "firewall", cluster: "cluster", port: 8080,
+		workspace: "workspace", sshKey: "test-key", cluster: "cluster", port: 8080,
+		regions: []launchRegion{{Name: "us-west-1", Geography: "us", FirewallRulesetID: "firewall"}},
 	})
 }
 

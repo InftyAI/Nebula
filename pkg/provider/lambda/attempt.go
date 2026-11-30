@@ -236,8 +236,8 @@ func scopedClaim(vm instance, cluster string) (name, uid string) {
 }
 
 func (p *Provider) owns(vm instance, nc *nebula.NodeClaim) bool {
-	if nc == nil || nc.Spec.Provider != provider.ProviderLambda || nc.Spec.Region != p.config.region ||
-		vm.Workspace != p.config.workspace || vm.Region.Name != p.config.region {
+	if nc == nil || nc.Spec.Provider != provider.ProviderLambda || nc.Spec.Region == "" ||
+		vm.Workspace != p.config.workspace || vm.Region.Name != nc.Spec.Region {
 		return false
 	}
 	name, uid := scopedClaim(vm, p.config.cluster)
