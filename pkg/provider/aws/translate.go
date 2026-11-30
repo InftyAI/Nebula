@@ -26,6 +26,7 @@ import (
 	smithy "github.com/aws/smithy-go"
 
 	"github.com/InftyAI/Nebula/pkg/provider"
+	"github.com/InftyAI/Nebula/pkg/util"
 )
 
 // These are the pure (AWS-SDK-free) translations the SDK client relies on:
@@ -54,7 +55,7 @@ func buildUserData(spec InstanceSpec) (string, error) {
 	b.WriteString("set -euo pipefail\n")
 
 	// Pull first so an image error surfaces before we try to run.
-	fmt.Fprintf(&b, "docker pull %s\n", shellQuote(spec.Image))
+	fmt.Fprintf(&b, "docker pull %s\n", util.ShellQuote(spec.Image))
 
 	// docker run --rm --gpus all, with env, then the image, then the workload's
 	// command/args. Kubernetes container semantics are preserved by mapping the two
@@ -69,7 +70,7 @@ func buildUserData(spec InstanceSpec) (string, error) {
 	// rendered script is deterministic (stable across reconciles and easy to assert in tests).
 	b.WriteString("docker run --rm --gpus all")
 	for _, k := range sortedKeys(spec.Env) {
-		fmt.Fprintf(&b, " -e %s", shellQuote(k+"="+spec.Env[k]))
+		fmt.Fprintf(&b, " -e %s", util.ShellQuote(k+"="+spec.Env[k]))
 	}
 
 	// Map Command/Args straight onto Docker's --entrypoint/CMD. runArgs are everything
@@ -77,14 +78,14 @@ func buildUserData(spec InstanceSpec) (string, error) {
 	// arguments (Args), in that order.
 	var runArgs []string
 	if len(spec.Command) > 0 {
-		fmt.Fprintf(&b, " --entrypoint %s", shellQuote(spec.Command[0]))
+		fmt.Fprintf(&b, " --entrypoint %s", util.ShellQuote(spec.Command[0]))
 		runArgs = append(runArgs, spec.Command[1:]...)
 	}
 	runArgs = append(runArgs, spec.Args...)
 
-	b.WriteString(" " + shellQuote(spec.Image))
+	b.WriteString(" " + util.ShellQuote(spec.Image))
 	for _, arg := range runArgs {
-		b.WriteString(" " + shellQuote(arg))
+		b.WriteString(" " + util.ShellQuote(arg))
 	}
 	b.WriteString("\n")
 
@@ -99,13 +100,6 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
-}
-
-// shellQuote wraps s in single quotes, escaping any embedded single quote, so an
-// image/env/command value with spaces or shell metacharacters cannot break out of
-// its argument or inject commands into the bootstrap script.
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // errZoneLocal is an INTERNAL marker wrapped onto a capacity failure that is

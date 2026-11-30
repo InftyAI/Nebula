@@ -38,7 +38,7 @@ func bootstrap(pod *corev1.Pod, req provider.ProvisionRequest, port int) (string
 
 	var script strings.Builder
 	script.WriteString("#!/bin/bash\nset -euo pipefail\n")
-	fmt.Fprintf(&script, "docker pull -- %s\n", shellQuote(c.Image))
+	fmt.Fprintf(&script, "docker pull -- %s\n", util.ShellQuote(c.Image))
 	script.WriteString("docker run --detach --name nebula-workload --restart always --pull never --gpus all")
 	fmt.Fprintf(&script, " --publish %d:%d", port, port)
 	_, limits := util.PodResources(pod)
@@ -49,22 +49,22 @@ func bootstrap(pod *corev1.Pod, req provider.ProvisionRequest, port int) (string
 		fmt.Fprintf(&script, " --memory %dm", limits.MemoryMiB)
 	}
 	if c.WorkingDir != "" {
-		fmt.Fprintf(&script, " --workdir %s", shellQuote(c.WorkingDir))
+		fmt.Fprintf(&script, " --workdir %s", util.ShellQuote(c.WorkingDir))
 	}
 	for _, k := range slices.Sorted(maps.Keys(req.Env.Config)) {
-		fmt.Fprintf(&script, " --env %s", shellQuote(k+"="+req.Env.Config[k]))
+		fmt.Fprintf(&script, " --env %s", util.ShellQuote(k+"="+req.Env.Config[k]))
 	}
 	if len(c.Command) > 0 {
-		fmt.Fprintf(&script, " --entrypoint %s", shellQuote(c.Command[0]))
+		fmt.Fprintf(&script, " --entrypoint %s", util.ShellQuote(c.Command[0]))
 	}
-	fmt.Fprintf(&script, " -- %s", shellQuote(c.Image))
+	fmt.Fprintf(&script, " -- %s", util.ShellQuote(c.Image))
 	if len(c.Command) > 1 {
 		for _, arg := range c.Command[1:] {
-			fmt.Fprintf(&script, " %s", shellQuote(arg))
+			fmt.Fprintf(&script, " %s", util.ShellQuote(arg))
 		}
 	}
 	for _, arg := range c.Args {
-		fmt.Fprintf(&script, " %s", shellQuote(arg))
+		fmt.Fprintf(&script, " %s", util.ShellQuote(arg))
 	}
 	script.WriteByte('\n')
 	if script.Len() > 1_000_000 {
@@ -121,8 +121,4 @@ func validateContainer(c corev1.Container, port int) error {
 	}
 
 	return nil
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }

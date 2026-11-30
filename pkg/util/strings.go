@@ -27,3 +27,10 @@ func ContainsAny(s string, subs ...string) bool {
 	}
 	return false
 }
+
+// ShellQuote wraps s in single quotes, escaping any embedded single quote, so an
+// image/env/command value with spaces or shell metacharacters cannot break out of
+// its argument or inject commands into the bootstrap script.
+func ShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
