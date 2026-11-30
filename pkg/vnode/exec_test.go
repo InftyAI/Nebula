@@ -291,9 +291,10 @@ func TestRunExec_FailingUnattachedOutputEndsTheExec(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("runExec stayed blocked after an unattached stream failed")
 	}
+	// Released from runExec's own goroutine on cancel, which may run just after runExec returns.
 	select {
 	case <-proc.closed:
-	default:
+	case <-time.After(5 * time.Second):
 		t.Error("the process was not released")
 	}
 }
