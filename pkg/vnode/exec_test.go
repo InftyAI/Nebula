@@ -234,6 +234,71 @@ func TestRunExec_ForwardsStdinAndClosesIt(t *testing.T) {
 
 // `kubectl exec -it`: the terminal carries one stream, so the provider reports no stderr
 // and the client asked for none. Neither may be treated as a missing stream to copy.
+// Exec without -i attaches no stdin: the command's input closes at once, so a command reading it
+// (`kubectl exec pod -- cat`) sees EOF instead of waiting forever.
+func TestRunExec_NoStdinClosesTheCommandsInput(t *testing.T) {
+	proc := newExecProcess("", "", 0)
+	proc.wait = proc.stdin.closed // the command ends when its input does
+	attach := &fakeAttach{stdout: newSyncBuffer()}
+	done := make(chan error, 1)
+	go func() { done <- runExec(context.Background(), proc, attach) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runExec waited on a stdin nobody attached")
+	}
+}
+
+// Output the client did not ask for is still read: an unbuffered pipe left unread would park the
+// command on its write, and it would never exit.
+func TestRunExec_DrainsUnattachedOutput(t *testing.T) {
+	proc := newExecProcess("", "", 0)
+	outR, outW := io.Pipe()
+	proc.stdout = outR
+	wrote := make(chan struct{})
+	go func() { _, _ = io.WriteString(outW, "unread"); _ = outW.Close(); close(wrote) }()
+	proc.wait = wrote // the command ends only once its write went through
+	done := make(chan error, 1)
+	go func() { done <- runExec(context.Background(), proc, &fakeAttach{}) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runExec left unattached stdout unread, so the command never finished")
+	}
+}
+
+// failingReader is a provider stream whose transport has died.
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("transport died") }
+
+// An unattached stream that fails ends the exec like an attached one: with the command still
+// running, nothing else would release it.
+func TestRunExec_FailingUnattachedOutputEndsTheExec(t *testing.T) {
+	proc := newExecProcess("", "", 0)
+	proc.stdout = failingReader{}
+	proc.wait = make(chan struct{}) // the command never exits on its own
+	done := make(chan error, 1)
+	go func() { done <- runExec(context.Background(), proc, &fakeAttach{}) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runExec stayed blocked after an unattached stream failed")
+	}
+	// Released from runExec's own goroutine on cancel, which may run just after runExec returns.
+	select {
+	case <-proc.closed:
+	case <-time.After(5 * time.Second):
+		t.Error("the process was not released")
+	}
+}
+
 func TestRunExec_TTYWithoutStderr(t *testing.T) {
 	proc := newExecProcess("prompt$ ", "", 0)
 	out := newSyncBuffer()

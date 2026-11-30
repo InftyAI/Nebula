@@ -52,7 +52,7 @@ cluster as it picks a region, from the pool's `regions` and `strategy` ([NodePoo
 | EKS, with **Karpenter v1** and a GPU NodePool | Karpenter launches the nodes; Nebula checks its NodeClaim API at startup. The NodePool must allow the instance families of the GPUs you request (multi-GPU types too, or nothing packs). |
 | The NVIDIA device plugin | Without it no node advertises `nvidia.com/gpu`. |
 | An **access entry** mapping the host's Nebula IAM role to the Kubernetes group `nebula` | How the target recognises Nebula (STS-signed token; no kubeconfig or secret). |
-| [`config/kubernetes-provider/remote-rbac.yaml`](../config/kubernetes-provider/remote-rbac.yaml) applied | What group `nebula` may do: pods, secrets, configmaps, namespaces, events. |
+| [`config/kubernetes-provider/remote-rbac.yaml`](../config/kubernetes-provider/remote-rbac.yaml) applied | What group `nebula` may do: pods, their logs and exec, secrets, configmaps, namespaces, events. |
 | Its EKS API reachable from the Nebula manager | Every poll lists the real pods there. |
 | Its log agent forwarding Nebula's pods to the host's application log group | The host's log readers query only that group. Its streams there are prefixed `<cluster>-`. |
 
@@ -186,6 +186,19 @@ A copy holds every key of its source, so select only what every target may hold.
 own objects (service-account tokens, `kube-root-ca.crt`) carry no labels a rule would select;
 don't add some to them.
 
+## Logs and exec
+
+`kubectl logs` (`-f` included) and `kubectl exec` (`-it` included) against the placeholder reach
+the real pod, in whichever cluster it runs: the manager reads its log, and opens the exec, through
+that cluster's API, as it reads its status. Which cluster is in the instance id.
+
+- **One container.** A Nebula Pod runs one container, and both use it; `-c` is ignored, as for
+  every provider ([kubelet-api.md](kubelet-api.md)).
+- **The real pod must be Nebula's and running.** A pod without Nebula's labels is refused, and exec
+  into one not yet running fails at once rather than as a stalled shell.
+- **The target grants it.** `remote-rbac.yaml` allows `pods/log` and `pods/exec` for group
+  `nebula`; a target applied before logs and exec need it re-applied.
+
 ## Networking
 
 Nebula writes no NetworkPolicies. A real pod's traffic to and from the host and other
@@ -224,10 +237,8 @@ aws logs filter-log-events --region <host region> \
 | A cluster missing from placement after a change | the manager started before the new table: restart it |
 | `401 Unauthorized` from a target | its access entry predates the IAM role: recreate the entry |
 | `403 … User "…" cannot …` | `remote-rbac.yaml` missing or outdated in that target |
+| `kubectl logs` or `exec` fails with `cannot get resource "pods/log"` or `"pods/exec"` | that target's `remote-rbac.yaml` predates logs and exec: re-apply it |
 | `i/o timeout` to a target's API | network: the target's endpoint does not accept the manager's source address |
 | Pods stay `SchedulingGated` | the `PodScheduled` condition's message names the reason (`kubectl get pod <pod> -o jsonpath='{.status.conditions[?(@.type=="PodScheduled")].message}'`). "held off by failover": every serving cluster refused for capacity and is blocklisted; one probe is retried as each block lapses (a 4- or 8-GPU request is the usual cause) |
 | Pods fail with `provider: pod spec refused: …` and move to the next cluster | that cluster's Karpenter rejects the pod's own spec, usually a taint it does not tolerate (the message is Karpenter's). The cluster is skipped for that workload for 10 minutes; a fixed Deployment template is a new workload and tries it straight away |
 | A real pod pending for minutes, then the placeholder fails | no capacity reported by Karpenter, but the pod stayed unbound past the 5-minute bind timeout |
-
-Known gap: `kubectl logs` against the placeholder returns `NotFound`; read the real pod's logs
-in its cluster.

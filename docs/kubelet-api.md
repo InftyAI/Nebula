@@ -83,7 +83,7 @@ Inspection commands are in [deploy.md](deploy.md#configuration).
 
 Both are optional: a provider opts in by implementing `provider.LogStreamer` and
 `provider.Executor`, and one that does not answers `NotFound` rather than carrying a
-stub. Modal implements both; AWS implements neither. Each seam is deliberately minimal —
+stub. Modal and kubernetes implement both; AWS implements neither. Each seam is deliberately minimal —
 logs are one stream from the instance's first byte, stdout and stderr merged; exec only
 STARTS the command and hands back its streams — so every kubectl option is honoured
 once, for all providers, in `pkg/vnode/logs.go` and `pkg/vnode/exec.go`.

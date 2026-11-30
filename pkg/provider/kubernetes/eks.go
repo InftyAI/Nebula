@@ -65,6 +65,11 @@ const (
 // events, plus discovery to check the node autoscaler is installed.
 type clusterClients struct {
 	kube k8s.Interface
+	// stream reads a real pod's logs: kube's client with no request timeout, which would end a
+	// `kubectl logs -f` after 30s. Nil falls back to kube.
+	stream k8s.Interface
+	// execute runs a command in a real pod (see Exec). Nil means the cluster cannot exec.
+	execute podExecutor
 	// ec2 answers which instance families the cluster's region offers (see offeredFamilies);
 	// nil keeps every family the catalog has.
 	ec2 describeOfferings
@@ -146,7 +151,17 @@ func newEKSClients(ctx context.Context, cl ClusterConfig) (clusterClients, error
 	if err != nil {
 		return clusterClients{}, fmt.Errorf("kubernetes: cluster %q: build client: %w", cl.Name, err)
 	}
-	return clusterClients{kube: kube, ec2: ec2.NewFromConfig(awsCfg)}, nil
+	// Logs and exec stream for as long as the client stays, so they get the same config with no
+	// request timeout.
+	streamCfg := rest.CopyConfig(restCfg)
+	streamCfg.Timeout = 0
+	stream, err := k8s.NewForConfig(streamCfg)
+	if err != nil {
+		return clusterClients{}, fmt.Errorf("kubernetes: cluster %q: build stream client: %w", cl.Name, err)
+	}
+	return clusterClients{
+		kube: kube, stream: stream, execute: newPodExecutor(streamCfg, stream), ec2: ec2.NewFromConfig(awsCfg),
+	}, nil
 }
 
 func credentialsCacheOptions(o *awssdk.CredentialsCacheOptions) {

@@ -75,11 +75,17 @@ func runExec(ctx context.Context, proc provider.Process, attach vkapi.AttachIO) 
 	// Stdin is copied without being waited on: an interactive shell's stdin ends only when
 	// the client goes away, so the command decides when the exec is over. Closing on EOF is
 	// what makes `kubectl exec -i -- cat < file` terminate.
-	if src, dst := attach.Stdin(), proc.Stdin(); src != nil && dst != nil {
-		go func() {
-			_, _ = io.Copy(dst, src)
+	// With no stdin attached (exec without -i), the command's input closes at once: it reads
+	// EOF, as under kubectl, rather than wait on an input nobody will ever send.
+	if src, dst := attach.Stdin(), proc.Stdin(); dst != nil {
+		if src == nil {
 			_ = dst.Close()
-		}()
+		} else {
+			go func() {
+				_, _ = io.Copy(dst, src)
+				_ = dst.Close()
+			}()
+		}
 	}
 
 	// A copy that FAILS means the client is gone or the transport died, and it is the only
@@ -117,10 +123,16 @@ func runExec(ctx context.Context, proc provider.Process, attach vkapi.AttachIO) 
 func copyOutput(attach vkapi.AttachIO, proc provider.Process, broken func()) <-chan struct{} {
 	var wg sync.WaitGroup
 	pump := func(dst io.Writer, src io.Reader) {
-		// A nil stream means the client did not ask for it, or the command has none (stderr
-		// under a TTY, where the terminal carries both).
-		if dst == nil || src == nil {
+		// A nil src is a stream the command has none of (stderr under a TTY, where the
+		// terminal carries both).
+		if src == nil {
 			return
+		}
+		// One the client did not ask for is still read, and dropped: a provider's stream may
+		// be an unbuffered pipe, and a command writing to it unread would never finish. It
+		// goes through the same copy, so a failure on it ends the exec as on any other.
+		if dst == nil {
+			dst = io.Discard
 		}
 		wg.Add(1)
 		go func() {
