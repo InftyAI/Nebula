@@ -6,6 +6,6 @@ spec:
   providers:
   - name: lambda
     regions:
-    - us-west-1
+    - us
   capacityTypes:
   - OnDemand
