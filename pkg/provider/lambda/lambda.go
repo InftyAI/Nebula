@@ -180,8 +180,7 @@ func (p *Provider) Provision(
 			"lambda: expected the configured region, OnDemand and Open egress: %w", provider.ErrRequestRejected,
 		)
 	}
-	script, err := bootstrap(pod, req, p.config.port)
-	if err != nil {
+	if err := validateWorkload(pod, req, p.config.port); err != nil {
 		return provider.ProvisionResult{}, err
 	}
 	nc, err := p.provisionClaim(ctx, pod, req.ClaimName)
@@ -205,6 +204,13 @@ func (p *Provider) Provision(
 	}
 	if recorded != nil {
 		return provider.ProvisionResult{}, launchEnded(recorded)
+	}
+	if err := p.validateSourceEnv(ctx, pod); err != nil {
+		return provider.ProvisionResult{}, err
+	}
+	script, err := renderBootstrap(pod, req.Env.Config, p.config.port)
+	if err != nil {
+		return provider.ProvisionResult{}, err
 	}
 	accel, count, err := util.AcceleratorRequest(pod)
 	if err != nil {
@@ -308,6 +314,30 @@ func (p *Provider) provisionClaim(ctx context.Context, pod *corev1.Pod, name str
 		return nil, fmt.Errorf("lambda: no current NodeClaim for workload: %w", provider.ErrRequestRejected)
 	}
 	return nc, nil
+}
+
+// Virtual-kubelet flattens Secret references into literal values before Provision.
+func (p *Provider) validateSourceEnv(ctx context.Context, pod *corev1.Pod) error {
+	var original corev1.Pod
+	if err := p.reader.Get(ctx, client.ObjectKeyFromObject(pod), &original); err != nil {
+		return fmt.Errorf("lambda: read original Pod spec: %w", err)
+	}
+	if original.UID != pod.UID || !original.DeletionTimestamp.IsZero() || len(original.Spec.Containers) != 1 {
+		return fmt.Errorf("lambda: original workload no longer matches the Pod: %w", provider.ErrRequestRejected)
+	}
+	rejected := fmt.Errorf("lambda: cloud-init cannot use Secret-backed environment: %w", provider.ErrSpec)
+	container := original.Spec.Containers[0]
+	for _, source := range container.EnvFrom {
+		if source.SecretRef != nil {
+			return rejected
+		}
+	}
+	for _, env := range container.Env {
+		if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
+			return rejected
+		}
+	}
+	return nil
 }
 
 func (p *Provider) validateSKU(ctx context.Context, pod *corev1.Pod, sku string, count int32) error {

@@ -30,10 +30,7 @@ import (
 	"github.com/InftyAI/Nebula/pkg/util"
 )
 
-func bootstrap(pod *corev1.Pod, req provider.ProvisionRequest, port int) (string, error) {
-	if err := validateWorkload(pod, req, port); err != nil {
-		return "", err
-	}
+func renderBootstrap(pod *corev1.Pod, env map[string]string, port int) (string, error) {
 	c := pod.Spec.Containers[0]
 
 	var script strings.Builder
@@ -51,8 +48,8 @@ func bootstrap(pod *corev1.Pod, req provider.ProvisionRequest, port int) (string
 	if c.WorkingDir != "" {
 		fmt.Fprintf(&script, " --workdir %s", util.ShellQuote(c.WorkingDir))
 	}
-	for _, k := range slices.Sorted(maps.Keys(req.Env.Config)) {
-		fmt.Fprintf(&script, " --env %s", util.ShellQuote(k+"="+req.Env.Config[k]))
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		fmt.Fprintf(&script, " --env %s", util.ShellQuote(k+"="+env[k]))
 	}
 	if len(c.Command) > 0 {
 		fmt.Fprintf(&script, " --entrypoint %s", util.ShellQuote(c.Command[0]))

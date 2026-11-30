@@ -47,7 +47,7 @@ func TestAbandonedLaunchRecordDoesNotHoldNodeClaim(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			pod, claim := workload()
-			kube := testKube(t, claim)
+			kube := testKube(t, claim, pod)
 			var launches atomic.Int32
 			cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
@@ -179,7 +179,7 @@ func TestUnsupportedVolumeBlocksLambdaOnlyForTheWorkload(t *testing.T) {
 func TestAbandonmentFencesLateReservationPatch(t *testing.T) {
 	ctx := context.Background()
 	pod, claim := workload()
-	kube := testKube(t, claim)
+	kube := testKube(t, claim, pod)
 	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/instances":
@@ -290,7 +290,7 @@ func TestLaunchDialFailureOnlySettlesWhenRequestWasNotSent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			pod, claim := workload()
-			p := testProvider(t, nil, testKube(t, claim))
+			p := testProvider(t, nil, testKube(t, claim, pod))
 			p.api = &cloudClient{
 				baseURL: "http://test.invalid",
 				http: &http.Client{Transport: recoveryTransport(func(r *http.Request) (*http.Response, error) {

@@ -47,7 +47,7 @@ func TestProvisionRecoversLostLaunchResponse(t *testing.T) {
 	defer cloud.Close()
 
 	pod, claim := workload()
-	kube := testKube(t, claim)
+	kube := testKube(t, claim, pod)
 	p := testProvider(t, cloud, kube)
 	req := provider.ProvisionRequest{ClaimName: claim.Name, Region: "us-west-1"}
 	if _, err := p.Provision(ctx, pod, req); !errors.Is(err, provider.ErrProvisionUnresolved) {
@@ -188,17 +188,81 @@ func TestOwnershipAndReadiness(t *testing.T) {
 	}
 }
 
+func TestProvisionRejectsResolvedSecretEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []corev1.EnvVar
+		from []corev1.EnvFromSource
+	}{
+		{
+			name: "secretKeyRef",
+			env: []corev1.EnvVar{{
+				Name: "TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "workload-secrets"}, Key: "TOKEN",
+				}},
+			}},
+		},
+		{
+			name: "envFrom",
+			from: []corev1.EnvFromSource{{
+				SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "workload-secrets"}},
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			pod, claim := workload()
+			original := pod.DeepCopy()
+			original.Spec.Containers[0].Env = tc.env
+			original.Spec.Containers[0].EnvFrom = tc.from
+
+			const value = "fixture-secret-value"
+			// The virtual-kubelet copy contains a literal and has lost its source.
+			pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "TOKEN", Value: value}}
+			req := provider.ProvisionRequest{
+				ClaimName: claim.Name, Region: "us-west-1",
+				Env: provider.Env{Config: map[string]string{"TOKEN": value}},
+			}
+			kube := testKube(t, claim, original)
+			p := testProvider(t, nil, kube)
+			p.api = &cloudClient{
+				baseURL: "http://test.invalid",
+				http: &http.Client{Transport: recoveryTransport(func(r *http.Request) (*http.Response, error) {
+					w := httptest.NewRecorder()
+					if r.URL.Path != "/instances" {
+						t.Errorf("unexpected Lambda API call %s", r.URL.Path)
+						w.WriteHeader(http.StatusBadRequest)
+					} else {
+						writeInstances(t, w, nil, false)
+					}
+					return w.Result(), nil
+				})},
+			}
+			if _, err := p.Provision(ctx, pod, req); !errors.Is(err, provider.ErrSpec) || strings.Contains(err.Error(), value) {
+				t.Fatalf("Provision should reject Secret-backed env without reporting its value: %v", err)
+			}
+			var stored nebula.NodeClaim
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(claim), &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Annotations[attemptAnnotation] != "" {
+				t.Fatal("unsupported environment reserved a launch attempt")
+			}
+		})
+	}
+}
+
 func TestBootstrapRejectsSecretsAndPreservesArguments(t *testing.T) {
 	pod, _ := workload()
 	pod.Spec.Containers[0].Command = []string{"python3", "-c"}
 	pod.Spec.Containers[0].Args = []string{"print('$(date)')"}
 	req := provider.ProvisionRequest{Env: provider.Env{Secrets: map[string]string{"SECRET": "private-value"}}}
-	_, err := bootstrap(pod, req, 8080)
+	err := validateWorkload(pod, req, 8080)
 	if !errors.Is(err, provider.ErrSpec) || strings.Contains(err.Error(), "private-value") {
 		t.Fatalf("secret boot input = %v", err)
 	}
 	req.Env = provider.Env{Config: map[string]string{"MESSAGE": "hello world"}}
-	script, err := bootstrap(pod, req, 8080)
+	script, err := renderBootstrap(pod, req.Env.Config, 8080)
 	if err != nil || !strings.Contains(script, "--entrypoint 'python3'") ||
 		!strings.Contains(script, `'python:3.12-slim' '-c' 'print('\''$(date)'\'')'`) ||
 		!strings.Contains(script, "'MESSAGE=hello world'") {
@@ -236,7 +300,7 @@ func workload() (*corev1.Pod, *nebula.NodeClaim) {
 	return pod, claim
 }
 
-func testKube(t *testing.T, claim *nebula.NodeClaim) client.Client {
+func testKube(t *testing.T, objects ...client.Object) client.Client {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
@@ -245,7 +309,7 @@ func testKube(t *testing.T, claim *nebula.NodeClaim) client.Client {
 	if err := nebula.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim).Build()
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 }
 
 func testProvider(t *testing.T, cloud *httptest.Server, kube client.Client) *Provider {
@@ -387,7 +451,7 @@ func TestConcurrentProvisionSendsOneLaunch(t *testing.T) {
 	defer cloud.Close()
 
 	pod, claim := workload()
-	kube := testKube(t, claim)
+	kube := testKube(t, claim, pod)
 	p := testProvider(t, cloud, kube)
 	p.writer = &syncPatches{Writer: kube, both: make(chan struct{})}
 	req := provider.ProvisionRequest{ClaimName: claim.Name, Region: "us-west-1"}
