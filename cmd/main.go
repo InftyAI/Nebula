@@ -358,8 +358,10 @@ func main() {
 	// startup already sees its provider. The manager's client backs the AWS region
 	// source (regions are read from NodePools at call time, not env), so it is
 	// threaded in; the client is only queried at runtime, after the cache has synced.
-	registerProviders(context.Background(), mgr.GetClient(), mgr.GetAPIReader(), enabledProviders, tables, kubernetesClusters,
-		append(slices.Clone(attribution), propagated...))
+	registerProviders(
+		context.Background(), mgr.GetClient(), mgr.GetAPIReader(), enabledProviders, tables, kubernetesClusters,
+		append(slices.Clone(attribution), propagated...),
+	)
 
 	// One shared failover blocklist, written by the virtual kubelet handlers on a
 	// Provision failure and read by the placement controller to skip a candidate
