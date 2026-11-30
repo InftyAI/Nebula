@@ -108,7 +108,7 @@ var Charts = []Chart{
 	// From the manager, not kube-state-metrics: only the NodeClaim knows each instance's GPU type, and
 	// the count is a value here because PromQL cannot sum nebula_nodeclaims' accelerator_count label.
 	{ID: "gpus", Group: "Fleet", Title: "GPUs", Source: "nebula_nodeclaim_accelerators", Unit: UnitCount, Stacked: true, Buckets: true, Level: true, ZeroFill: true, Legend: []string{"accelerator"},
-		Description: "Most GPUs held at once in each interval, by type: those of Bound NodeClaims, counted per accelerator, so an 8-GPU instance counts 8.",
+		Description: "Most requested GPU units on Bound NodeClaims at once in each interval, by accelerator pool type: a claim requesting 8 GPUs counts 8.",
 		expr:        `max_over_time((max by (accelerator) (sum by (accelerator, instance) (nebula_nodeclaim_accelerators{F,phase="Bound"})))[STEPs:RESs])`},
 
 	{ID: "cost_by_provider", Group: "Cost", Title: "Cost by provider", Source: "nebula_cost_usd_total + OpenCost", Unit: UnitUSD, Stacked: true, Buckets: true, ZeroFill: true, Legend: []string{"provider"},
