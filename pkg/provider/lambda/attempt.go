@@ -194,6 +194,7 @@ func instanceName(nc *nebula.NodeClaim) string {
 }
 
 func claimTags(cluster string, nc *nebula.NodeClaim) []tag {
+	// Split long claim names across two tags to fit Lambda's 128-character value limit.
 	first := nc.Name[:min(len(nc.Name), 128)]
 	tags := []tag{
 		{Key: "nebula-cluster", Value: cluster},

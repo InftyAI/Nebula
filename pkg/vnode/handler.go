@@ -391,15 +391,15 @@ func (h *Handler) CreatePod(ctx context.Context, pod *corev1.Pod) error {
 	// An unreachable provider still counts as a failed attempt even though nothing gets
 	// blocklisted for it.
 	metrics.ObserveProvision(labels, time.Since(callStart), err)
-	if errors.Is(err, provider.ErrProvisionUnresolved) {
-		log.Info("waiting to recover unresolved provision", "reason", err.Error())
-		h.markStatus(pod, corev1.PodPending, reasonProvisioning, "waiting for the provider to confirm the instance")
-		place.awaitingInstance = true
-		h.store(pod, claim, "", place)
-		h.emit(pod)
-		return nil
-	}
 	if err != nil {
+		if errors.Is(err, provider.ErrProvisionUnresolved) {
+			log.Info("waiting to recover unresolved provision", "reason", err.Error())
+			h.markStatus(pod, corev1.PodPending, reasonProvisioning, "waiting for the provider to confirm the instance")
+			place.awaitingInstance = true
+			h.store(pod, claim, "", place)
+			h.emit(pod)
+			return nil
+		}
 		log.Error(err, "provision failed; Pod marked Failed")
 		h.recordBlock(ctx, pod, req.Region, blocklistTTLOf(pool), err)
 		// Surface the failure on the Pod so placement can fail over, and return the error for

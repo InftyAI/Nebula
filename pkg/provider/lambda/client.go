@@ -38,6 +38,12 @@ import (
 const (
 	apiURL                   = "https://cloud.lambda.com/api/v1"
 	maxResponseSize          = 16 << 20
+	codeInvalidAPIKey        = "global/invalid-api-key"
+	codeAccountInactive      = "global/account-inactive"
+	codeForbidden            = "global/forbidden"
+	codeInvalidAddress       = "global/invalid-address"
+	codeInvalidParameters    = "global/invalid-parameters"
+	codeQuotaExceeded        = "global/quota-exceeded"
 	codeObjectMissing        = "global/object-does-not-exist"
 	codeInsufficientCapacity = "instance-operations/launch/insufficient-capacity"
 )
@@ -292,9 +298,9 @@ func definitelyRejected(err error) bool {
 		return false
 	}
 	switch apiErr.code {
-	case "global/invalid-api-key", "global/account-inactive", "global/forbidden",
-		"global/invalid-address", "global/invalid-parameters", codeObjectMissing,
-		"global/quota-exceeded", "global/rate-limited", codeInsufficientCapacity:
+	case codeInvalidAPIKey, codeAccountInactive, codeForbidden,
+		codeInvalidAddress, codeInvalidParameters, codeObjectMissing,
+		codeQuotaExceeded, "global/rate-limited", codeInsufficientCapacity:
 		return true
 	default:
 		return false

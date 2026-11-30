@@ -639,13 +639,13 @@ func classify(err error) error {
 	}
 	var category error
 	switch apiErr.code {
-	case "global/invalid-api-key", "global/account-inactive", "global/forbidden":
+	case codeInvalidAPIKey, codeAccountInactive, codeForbidden:
 		category = provider.ErrAuth
 	case codeInsufficientCapacity:
 		category = provider.ErrNoCapacity
-	case "global/quota-exceeded":
+	case codeQuotaExceeded:
 		category = provider.ErrQuota
-	case "global/invalid-parameters", "global/invalid-address", codeObjectMissing:
+	case codeInvalidParameters, codeInvalidAddress, codeObjectMissing:
 		category = provider.ErrRequestRejected
 	default:
 		return err
