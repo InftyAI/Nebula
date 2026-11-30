@@ -101,15 +101,15 @@ var Charts = []Chart{
 	// From the manager's NodeClaims: the claims are the instances, so this reads Nebula's own few
 	// series instead of every Pod's phase in the cluster.
 	{ID: "instances_live", Group: "Fleet", Title: "Instances", Source: "nebula_nodeclaims", Unit: UnitCount, Stacked: true, Buckets: true, Level: true, ZeroFill: true, Legend: []string{"provider"},
-		Description: "Most instances alive at once in each interval: active NodeClaims (Provisioning, Bound, Terminating). An upper bound: a Provisioning claim may not hold its instance yet.",
+		Description: "Most instances running at once in each interval: Bound NodeClaims, whose instance exists and bills. Bound includes an instance still booting.",
 		// The peak, so a burst shorter than the interval still shows. Summed per scrape target, then
 		// the largest: every manager replica exports the same counts.
-		expr: `max_over_time((max by (provider) (sum by (provider, instance) (nebula_nodeclaims{F,phase=~"Provisioning|Bound|Terminating"})))[STEPs:RESs])`},
+		expr: `max_over_time((max by (provider) (sum by (provider, instance) (nebula_nodeclaims{F,phase="Bound"})))[STEPs:RESs])`},
 	// From the manager, not kube-state-metrics: only the NodeClaim knows each instance's GPU type, and
 	// the count is a value here because PromQL cannot sum nebula_nodeclaims' accelerator_count label.
 	{ID: "gpus", Group: "Fleet", Title: "GPUs", Source: "nebula_nodeclaim_accelerators", Unit: UnitCount, Stacked: true, Buckets: true, Level: true, ZeroFill: true, Legend: []string{"accelerator"},
-		Description: "Most GPUs held at once in each interval, by type: those of active NodeClaims (Provisioning, Bound, Terminating). An upper bound: a Provisioning claim may not hold its GPUs yet.",
-		expr:        `max_over_time((max by (accelerator) (sum by (accelerator, instance) (nebula_nodeclaim_accelerators{F,phase=~"Provisioning|Bound|Terminating"})))[STEPs:RESs])`},
+		Description: "Most GPUs held at once in each interval, by type: those of Bound NodeClaims, counted per accelerator, so an 8-GPU instance counts 8.",
+		expr:        `max_over_time((max by (accelerator) (sum by (accelerator, instance) (nebula_nodeclaim_accelerators{F,phase="Bound"})))[STEPs:RESs])`},
 
 	{ID: "cost_by_provider", Group: "Cost", Title: "Cost by provider", Source: "nebula_cost_usd_total + OpenCost", Unit: UnitUSD, Stacked: true, Buckets: true, ZeroFill: true, Legend: []string{"provider"},
 		Description: "Dollars spent in each interval. kubernetes is from OpenCost.",

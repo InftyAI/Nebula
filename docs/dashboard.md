@@ -96,10 +96,9 @@ existed may read `unknown`.
 
 ### Fleet
 
-**Instances** and **GPUs** are the most alive at once in each interval, from the active NodeClaims
-(`Provisioning`, `Bound`, `Terminating`). That is an upper bound: a `Provisioning` claim may not
-hold its instance yet. A GPU is counted per accelerator the claim asked for, so an 8-GPU instance
-counts 8.
+**Instances** and **GPUs** are the most running at once in each interval: the `Bound` NodeClaims,
+whose instance exists and bills, the same set cost accrues on. `Bound` includes an instance still
+booting. A GPU is counted per accelerator the claim holds, so an 8-GPU instance counts 8.
 
 ### Durations
 
