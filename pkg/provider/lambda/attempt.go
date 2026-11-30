@@ -193,21 +193,34 @@ func instanceName(nc *nebula.NodeClaim) string {
 	return "nebula-" + hex.EncodeToString(sum[:])[:48]
 }
 
+const (
+	clusterTagKey      = "nebula-cluster"
+	claimTagKey        = "nebula-claim"
+	claimUIDTagKey     = "nebula-claim-uid"
+	claimTagHashPrefix = "sha256:"
+	claimTagValueLimit = 128
+	legacyClaimHeadKey = "nebula-claim-0"
+	legacyClaimTailKey = "nebula-claim-1"
+)
+
 func claimTags(cluster string, nc *nebula.NodeClaim) []tag {
-	// Split long claim names across two tags to fit Lambda's 128-character value limit.
-	first := nc.Name[:min(len(nc.Name), 128)]
-	tags := []tag{
-		{Key: "nebula-cluster", Value: cluster},
-		{Key: "nebula-claim-uid", Value: string(nc.UID)},
-		{Key: "nebula-claim-0", Value: first},
+	return []tag{
+		{Key: clusterTagKey, Value: cluster},
+		{Key: claimUIDTagKey, Value: string(nc.UID)},
+		{Key: claimTagKey, Value: claimTagValue(nc.Name)},
 	}
-	if len(first) < len(nc.Name) {
-		tags = append(tags, tag{Key: "nebula-claim-1", Value: nc.Name[len(first):]})
-	}
-	return tags
 }
 
-func scopedClaim(vm instance, cluster string) (name, uid string) {
+// Long names need a digest to fit the Lambda tag limit. The colon distinguishes it from a Kubernetes name.
+func claimTagValue(name string) string {
+	if len(name) <= claimTagValueLimit {
+		return name
+	}
+	sum := sha256.Sum256([]byte(name))
+	return claimTagHashPrefix + hex.EncodeToString(sum[:])
+}
+
+func scopedClaim(vm instance, cluster string) (ref, uid string) {
 	var first, second, owner string
 	seen := map[string]bool{}
 	for _, t := range vm.Tags {
@@ -219,20 +232,54 @@ func scopedClaim(vm instance, cluster string) (name, uid string) {
 		}
 		seen[t.Key] = true
 		switch t.Key {
-		case "nebula-cluster":
+		case clusterTagKey:
 			owner = t.Value
-		case "nebula-claim-uid":
+		case claimUIDTagKey:
 			uid = t.Value
-		case "nebula-claim-0":
+		case claimTagKey:
+			ref = t.Value
+		case legacyClaimHeadKey:
 			first = t.Value
-		case "nebula-claim-1":
+		case legacyClaimTailKey:
 			second = t.Value
 		}
 	}
-	if owner != cluster || uid == "" || first == "" || len(first)+len(second) > 253 {
+	if owner != cluster || uid == "" {
+		return "", ""
+	}
+	if seen[claimTagKey] {
+		if ref == "" || len(ref) > claimTagValueLimit || seen[legacyClaimHeadKey] || seen[legacyClaimTailKey] {
+			return "", ""
+		}
+		return ref, uid
+	}
+	// Instances created before the single claim tag stored the full name in two parts.
+	if first == "" || len(first)+len(second) > 253 {
 		return "", ""
 	}
 	return first + second, uid
+}
+
+func (p *Provider) claimForInstance(ctx context.Context, vm instance) (*nebula.NodeClaim, error) {
+	ref, uid := scopedClaim(vm, p.config.cluster)
+	if ref == "" || vm.Workspace != p.config.workspace {
+		return nil, nil
+	}
+	if !strings.HasPrefix(ref, claimTagHashPrefix) {
+		return p.claim(ctx, ref)
+	}
+
+	// A digest has no name to pass to Get. Find the claim by its UID and verify its tag in owns.
+	var claims nebula.NodeClaimList
+	if err := p.reader.List(ctx, &claims, client.MatchingLabels{nebula.ProviderLabel: p.Name()}); err != nil {
+		return nil, err
+	}
+	for i := range claims.Items {
+		if string(claims.Items[i].UID) == uid {
+			return &claims.Items[i], nil
+		}
+	}
+	return nil, nil
 }
 
 func (p *Provider) owns(vm instance, nc *nebula.NodeClaim) bool {
@@ -240,6 +287,6 @@ func (p *Provider) owns(vm instance, nc *nebula.NodeClaim) bool {
 		vm.Workspace != p.config.workspace || vm.Region.Name != nc.Spec.Region {
 		return false
 	}
-	name, uid := scopedClaim(vm, p.config.cluster)
-	return name == nc.Name && uid == string(nc.UID)
+	ref, uid := scopedClaim(vm, p.config.cluster)
+	return uid == string(nc.UID) && (ref == nc.Name || ref == claimTagValue(nc.Name))
 }

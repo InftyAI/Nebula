@@ -82,7 +82,10 @@ type Provider struct {
 	abandoned   map[types.UID]map[time.Time]struct{}
 }
 
-var _ provider.Provider = (*Provider)(nil)
+var (
+	_ provider.Provider      = (*Provider)(nil)
+	_ provider.ClaimObserver = (*Provider)(nil)
+)
 
 func NewFromEnv(reader client.Reader, writer client.Writer) (*Provider, error) {
 	config := settings{port: 8080}
@@ -233,8 +236,10 @@ func (p *Provider) Provision(
 			"lambda: expected OnDemand and Open egress: %w", provider.ErrRequestRejected,
 		)
 	}
-	if err := validateWorkload(pod, req, p.config.port); err != nil {
-		return provider.ProvisionResult{}, err
+	if pod == nil {
+		return provider.ProvisionResult{}, fmt.Errorf(
+			"lambda: Pod requires a workload container: %w", provider.ErrRequestRejected,
+		)
 	}
 	nc, err := p.provisionClaim(ctx, pod, req.ClaimName, req.Region)
 	if err != nil {
@@ -258,28 +263,8 @@ func (p *Provider) Provision(
 	if recorded != nil {
 		return provider.ProvisionResult{}, launchEnded(recorded)
 	}
-	regionIndex := slices.IndexFunc(p.config.regions, func(r launchRegion) bool { return r.Name == req.Region })
-	if regionIndex < 0 {
-		return provider.ProvisionResult{}, fmt.Errorf("lambda: region %q is not configured: %w",
-			req.Region, provider.ErrRequestRejected)
-	}
-	if err := p.validateSourceEnv(ctx, pod); err != nil {
-		return provider.ProvisionResult{}, err
-	}
-	script, err := renderBootstrap(pod, req.Env.Config, p.config.port)
+	spec, err := p.launchRequestFromPod(ctx, pod, req, nc)
 	if err != nil {
-		return provider.ProvisionResult{}, err
-	}
-	accel, count, err := util.AcceleratorRequest(pod)
-	if err != nil {
-		return provider.ProvisionResult{}, fmt.Errorf("lambda: %w: %w", provider.ErrRequestRejected, err)
-	}
-	ids, ok := p.MapAccelerator(accel, count)
-	if !ok {
-		return provider.ProvisionResult{}, fmt.Errorf("lambda: %w", provider.ErrUnsupportedAccelerator)
-	}
-	sku := ids[0]
-	if err := p.validateSKU(ctx, pod, sku, req.Region, count); err != nil {
 		return provider.ProvisionResult{}, err
 	}
 
@@ -306,12 +291,7 @@ func (p *Provider) Provision(
 	if err := ctx.Err(); err != nil {
 		return provider.ProvisionResult{}, errors.Join(err, p.abandonAttempt(ctx, nc, a.Started))
 	}
-	id, err := p.api.launch(ctx, launchRequest{
-		Region: req.Region, InstanceType: sku, Name: instanceName(nc), UserData: script,
-		Workspace: p.config.workspace, SSHKeyNames: []string{p.config.sshKey},
-		Image: map[string]string{"family": "lambda-stack-24-04"}, Tags: claimTags(p.config.cluster, nc),
-		FirewallRulesets: []map[string]string{{"id": p.config.regions[regionIndex].FirewallRulesetID}},
-	})
+	id, err := p.api.launch(ctx, spec)
 	if err != nil {
 		if !definitelyRejected(err) {
 			return provider.ProvisionResult{}, errors.Join(errLaunchUnresolved, err)
@@ -432,11 +412,7 @@ func (p *Provider) Get(ctx context.Context, id, region string) (*provider.Instan
 	if err != nil || vm == nil {
 		return nil, classify(err)
 	}
-	name, _ := scopedClaim(*vm, p.config.cluster)
-	if name == "" {
-		return nil, nil
-	}
-	nc, err := p.claim(ctx, name)
+	nc, err := p.claimForInstance(ctx, *vm)
 	if err != nil {
 		return nil, err
 	}
@@ -456,8 +432,7 @@ func (p *Provider) Get(ctx context.Context, id, region string) (*provider.Instan
 		// for duplicates now, even if the VM disappears before Terminate runs.
 		return p.find(ctx, nc, recorded)
 	}
-	out := p.observe(ctx, *vm, name, false)
-	return &out, nil
+	return p.observeWorkload(ctx, nc, *vm)
 }
 
 func (p *Provider) Terminate(ctx context.Context, id, region string) error {
@@ -468,11 +443,7 @@ func (p *Provider) Terminate(ctx context.Context, id, region string) error {
 	if err != nil || vm == nil {
 		return classify(err)
 	}
-	name, _ := scopedClaim(*vm, p.config.cluster)
-	if name == "" {
-		return errors.New("lambda: refusing to terminate an instance without Nebula ownership")
-	}
-	nc, err := p.claim(ctx, name)
+	nc, err := p.claimForInstance(ctx, *vm)
 	if err != nil {
 		return err
 	}
@@ -573,6 +544,38 @@ func (p *Provider) lookupInstance(
 	return vm, nil
 }
 
+func (p *Provider) GetByClaim(ctx context.Context, claimName string) (*provider.Instance, error) {
+	nc, err := p.claim(ctx, claimName)
+	if err != nil || nc == nil {
+		return nil, err
+	}
+	if nc.Spec.Provider != p.Name() || nc.Spec.Region == "" {
+		return nil, nil
+	}
+	recorded, err := p.currentAttempt(ctx, nc)
+	if err != nil {
+		return nil, err
+	}
+	if recorded != nil && recorded.InstanceID != "" && nc.DeletionTimestamp.IsZero() {
+		vm, err := p.api.get(ctx, recorded.InstanceID)
+		if err != nil {
+			return nil, classify(err)
+		}
+		if vm != nil {
+			if !p.owns(*vm, nc) {
+				return nil, fmt.Errorf("lambda: instance does not belong to NodeClaim %s", nc.Name)
+			}
+			return p.observeClaim(ctx, nc, recorded, []instance{*vm})
+		}
+	}
+	// A missing ID or an empty lookup still needs the workspace view to settle ownership.
+	vms, err := p.api.list(ctx, p.config.workspace)
+	if err != nil {
+		return nil, classify(err)
+	}
+	return p.observeClaim(ctx, nc, recorded, vms)
+}
+
 func (p *Provider) List(ctx context.Context) ([]provider.Instance, error) {
 	// Read the claims first so a concurrent launch cannot be mistaken for a missing VM.
 	var claims nebula.NodeClaimList
@@ -585,8 +588,8 @@ func (p *Provider) List(ctx context.Context) ([]provider.Instance, error) {
 	}
 	candidates := make(map[string][]instance)
 	for _, vm := range vms {
-		if name, _ := scopedClaim(vm, p.config.cluster); name != "" {
-			candidates[name] = append(candidates[name], vm)
+		if _, uid := scopedClaim(vm, p.config.cluster); uid != "" {
+			candidates[uid] = append(candidates[uid], vm)
 		}
 	}
 
@@ -596,7 +599,11 @@ func (p *Provider) List(ctx context.Context) ([]provider.Instance, error) {
 	for i := range claims.Items {
 		nc := &claims.Items[i]
 		checks.Go(func() error {
-			inst, err := p.observeClaim(ctx, nc, candidates[nc.Name])
+			recorded, err := p.currentAttempt(ctx, nc)
+			var inst *provider.Instance
+			if err == nil {
+				inst, err = p.observeClaim(ctx, nc, recorded, candidates[string(nc.UID)])
+			}
 			if err != nil {
 				inst = &provider.Instance{ClaimName: nc.Name, Err: errors.Join(provider.ErrObservationUnavailable, err)}
 			}
@@ -618,12 +625,8 @@ func (p *Provider) List(ctx context.Context) ([]provider.Instance, error) {
 }
 
 func (p *Provider) observeClaim(
-	ctx context.Context, nc *nebula.NodeClaim, candidates []instance,
+	ctx context.Context, nc *nebula.NodeClaim, recorded *attempt, candidates []instance,
 ) (*provider.Instance, error) {
-	recorded, err := p.currentAttempt(ctx, nc)
-	if err != nil {
-		return nil, err
-	}
 	vm, err := p.lookupInstance(ctx, nc, recorded, candidates, nc.DeletionTimestamp.IsZero())
 	if err != nil {
 		return nil, err
@@ -649,7 +652,11 @@ func (p *Provider) observeClaim(
 			CapacityType: nebula.CapacityOnDemand, State: state,
 		}, nil
 	}
-	inst := p.observe(ctx, *vm, nc.Name, true)
+	return p.observeWorkload(ctx, nc, *vm)
+}
+
+func (p *Provider) observeWorkload(ctx context.Context, nc *nebula.NodeClaim, vm instance) (*provider.Instance, error) {
+	inst := p.observe(ctx, vm, nc.Name, true)
 	if inst.State == provider.InstanceNotReady {
 		wasRunning, err := p.workloadWasRunning(ctx, nc)
 		if err != nil {

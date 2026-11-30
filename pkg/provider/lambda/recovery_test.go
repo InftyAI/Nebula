@@ -167,7 +167,9 @@ func TestUnsupportedVolumeBlocksLambdaOnlyForTheWorkload(t *testing.T) {
 	pod.Spec.Volumes = []corev1.Volume{{
 		Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
 	}}
-	p := testProvider(t, nil, testKube(t, claim))
+	cloud := (&lostReplyCloud{}).server(t)
+	defer cloud.Close()
+	p := testProvider(t, cloud, testKube(t, claim))
 	req := provider.ProvisionRequest{ClaimName: claim.Name, Region: "us-west-1"}
 	_, err := p.Provision(context.Background(), pod, req)
 	scope := p.ClassifyProvisionError(err, "A10:1", "us-west-1")

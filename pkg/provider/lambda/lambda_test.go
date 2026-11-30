@@ -47,6 +47,7 @@ func TestProvisionRecoversLostLaunchResponse(t *testing.T) {
 	defer cloud.Close()
 
 	pod, claim := workload()
+	claim.Name = strings.Repeat("a", 253)
 	kube := testKube(t, claim, pod)
 	p := testProvider(t, cloud, kube)
 	req := provider.ProvisionRequest{ClaimName: claim.Name, Region: "us-west-1"}
@@ -63,6 +64,10 @@ func TestProvisionRecoversLostLaunchResponse(t *testing.T) {
 
 	p = testProvider(t, cloud, kube)
 	p.config.regions = []launchRegion{{Name: testEastRegion, Geography: "us", FirewallRulesetID: "east-firewall"}}
+	p.config.port = 9090
+	if _, err := p.GetByClaim(ctx, claim.Name); !errors.Is(err, errLaunchUnresolved) {
+		t.Fatalf("cold lookup before visibility = %v", err)
+	}
 	if _, err := p.FindByClaim(ctx, claim.Name, req.Region); !errors.Is(err, errLaunchUnresolved) {
 		t.Fatalf("an empty List during an ambiguous launch must retain the finalizer, got %v", err)
 	}
@@ -75,6 +80,9 @@ func TestProvisionRecoversLostLaunchResponse(t *testing.T) {
 	result, err := p.Provision(ctx, pod, req)
 	if err != nil || result.InstanceID != "vm-1" || !result.Reserved {
 		t.Fatalf("recovered launch = %+v, %v", result, err)
+	}
+	if got, err := p.Get(ctx, result.InstanceID, req.Region); err != nil || got == nil || got.ClaimName != claim.Name {
+		t.Fatalf("Get did not resolve the long claim name: %+v, %v", got, err)
 	}
 	listed, err := p.List(ctx)
 	if err != nil || len(listed) != 1 || listed[0].ClaimName != claim.Name || listed[0].State != provider.InstancePending {
@@ -167,6 +175,121 @@ func (f *lostReplyCloud) server(t *testing.T) *httptest.Server {
 			w.WriteHeader(500)
 		}
 	}))
+}
+
+func TestGetByClaimUsesRecordedInstance(t *testing.T) {
+	ctx := context.Background()
+	pod, claim := workload()
+	claim.Annotations = map[string]string{
+		attemptAnnotation: `{"started":"2026-11-20T00:00:00Z","instanceID":"target-vm","observed":true}`,
+	}
+	vm := instance{
+		ID: "target-vm", Status: "active", IP: "198.51.100.20", Region: region{Name: claim.Spec.Region},
+		Workspace: "workspace", Tags: claimTags("cluster", claim),
+	}
+	p := testProvider(t, nil, testKube(t, claim, pod))
+	visibleByID := true
+	p.api = &cloudClient{
+		baseURL: "http://test.invalid",
+		http: &http.Client{Transport: recoveryTransport(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			switch r.URL.Path {
+			case "/instances/target-vm":
+				if !visibleByID {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":{"code":"global/object-does-not-exist"}}`))
+				} else if err := json.NewEncoder(w).Encode(map[string]any{"data": vm}); err != nil {
+					t.Error(err)
+				}
+			case "/instances":
+				if visibleByID {
+					t.Error("cold adoption should skip the workspace list when the recorded instance is visible")
+				}
+				writeInstances(t, w, &vm, true)
+			default:
+				t.Errorf("cold adoption used unexpected Lambda API path %q", r.URL.Path)
+				w.WriteHeader(http.StatusBadRequest)
+			}
+			return w.Result(), nil
+		})},
+	}
+	probes := 0
+	p.health = func(_ context.Context, address string) bool {
+		probes++
+		return address == "198.51.100.20:8080"
+	}
+
+	got, err := p.GetByClaim(ctx, claim.Name)
+	if err != nil || got == nil || got.ID != vm.ID || got.State != provider.InstanceRunning || probes != 1 {
+		t.Fatalf("cold lookup = %+v, %v with %d health probes", got, err, probes)
+	}
+	current, err := p.Get(ctx, vm.ID, claim.Spec.Region)
+	if err != nil || current == nil || current.State != got.State || current.Endpoint != got.Endpoint {
+		t.Fatalf("Get returned a different observation: %+v, %v", current, err)
+	}
+
+	visibleByID, probes = false, 0
+	got, err = p.GetByClaim(ctx, claim.Name)
+	if err != nil || got == nil || got.ID != vm.ID || got.State != provider.InstanceRunning || probes != 1 {
+		t.Fatalf("cold lookup after ID was absent = %+v, %v with %d health probes", got, err, probes)
+	}
+}
+
+func TestLegacySplitClaimTagsStillResolveAndReleaseInstances(t *testing.T) {
+	ctx := context.Background()
+	_, claim := workload()
+	claim.Name = strings.Repeat("a", 253)
+	claim.Annotations = map[string]string{
+		attemptAnnotation: `{"started":"2026-11-20T00:00:00Z","instanceID":"vm-1","observed":true}`,
+	}
+	fixture := &lostReplyCloud{visible: true, vm: &instance{
+		ID: "vm-1", Status: "booting", Region: region{Name: claim.Spec.Region}, Workspace: "workspace",
+		Tags: []tag{
+			{Key: "nebula-cluster", Value: "cluster"},
+			{Key: "nebula-claim-uid", Value: string(claim.UID)},
+			{Key: "nebula-claim-0", Value: claim.Name[:128]},
+			{Key: "nebula-claim-1", Value: claim.Name[128:]},
+		},
+	}}
+	cloud := fixture.server(t)
+	defer cloud.Close()
+	p := testProvider(t, cloud, testKube(t, claim))
+
+	if got, err := p.Get(ctx, "vm-1", claim.Spec.Region); err != nil || got == nil || got.ClaimName != claim.Name {
+		t.Fatalf("Get with legacy tags = %+v, %v", got, err)
+	}
+	if got, err := p.List(ctx); err != nil || len(got) != 1 || got[0].ClaimName != claim.Name {
+		t.Fatalf("List with legacy tags = %+v, %v", got, err)
+	}
+	if err := p.Terminate(ctx, "vm-1", claim.Spec.Region); err == nil {
+		t.Fatal("expected to wait for VM termination")
+	}
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	if fixture.terminations != 1 {
+		t.Fatal("Terminate did not release the legacy VM")
+	}
+}
+
+func TestClaimTagsUseSingleClaimTag(t *testing.T) {
+	_, claim := workload()
+	claim.Name = strings.Repeat("a", 128)
+	tags := claimTags("cluster", claim)
+	if len(tags) != 3 || tags[2].Key != "nebula-claim" || tags[2].Value != claim.Name {
+		t.Fatalf("expected a single readable claim tag, got %v", tags)
+	}
+
+	claim.Name += "x"
+	longTags := claimTags("cluster", claim)
+	if len(longTags) != 3 || longTags[2].Key != "nebula-claim" || len(longTags[2].Value) > 128 ||
+		!strings.HasPrefix(longTags[2].Value, "sha256:") {
+		t.Fatalf("expected one claim tag with a bounded digest, got %v", longTags)
+	}
+
+	claim.Name = claim.Name[:128] + "y"
+	if other := claimTags("cluster", claim); other[2].Value == longTags[2].Value {
+		t.Fatal("claim names that differ after the first 128 characters share the same tag")
+	}
 }
 
 func TestOwnershipAndReadiness(t *testing.T) {

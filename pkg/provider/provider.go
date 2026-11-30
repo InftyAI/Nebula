@@ -170,6 +170,12 @@ type LogStreamer interface {
 	Logs(ctx context.Context, instanceID string) (io.ReadCloser, error)
 }
 
+// ClaimObserver is an optional scoped observation for adopting a Pod after a restart.
+// A nil result confirms absence only when the error is also nil.
+type ClaimObserver interface {
+	GetByClaim(ctx context.Context, claimName string) (*Instance, error)
+}
+
 // RegionAccelerators is OPTIONAL, for a provider whose regions do not all offer the same
 // accelerators. MapAccelerator answers for the provider as a whole; placement asks this per
 // region and skips one that cannot serve the request, rather than learning so from a failed

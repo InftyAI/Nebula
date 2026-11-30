@@ -17,6 +17,7 @@ limitations under the License.
 package lambda
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"reflect"
@@ -26,9 +27,49 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	nebula "github.com/InftyAI/Nebula/api/v1alpha1"
 	"github.com/InftyAI/Nebula/pkg/provider"
 	"github.com/InftyAI/Nebula/pkg/util"
 )
+
+func (p *Provider) launchRequestFromPod(
+	ctx context.Context, pod *corev1.Pod, req provider.ProvisionRequest, nc *nebula.NodeClaim,
+) (launchRequest, error) {
+	if err := validateWorkload(pod, req, p.config.port); err != nil {
+		return launchRequest{}, err
+	}
+	regionIndex := slices.IndexFunc(p.config.regions, func(r launchRegion) bool { return r.Name == req.Region })
+	if regionIndex < 0 {
+		return launchRequest{}, fmt.Errorf("lambda: region %q is not configured: %w",
+			req.Region, provider.ErrRequestRejected)
+	}
+	if err := p.validateSourceEnv(ctx, pod); err != nil {
+		return launchRequest{}, err
+	}
+	script, err := renderBootstrap(pod, req.Env.Config, p.config.port)
+	if err != nil {
+		return launchRequest{}, err
+	}
+	accel, count, err := util.AcceleratorRequest(pod)
+	if err != nil {
+		return launchRequest{}, fmt.Errorf("lambda: %w: %w", provider.ErrRequestRejected, err)
+	}
+	ids, ok := p.MapAccelerator(accel, count)
+	if !ok {
+		return launchRequest{}, fmt.Errorf("lambda: %w", provider.ErrUnsupportedAccelerator)
+	}
+	sku := ids[0]
+	if err := p.validateSKU(ctx, pod, sku, req.Region, count); err != nil {
+		return launchRequest{}, err
+	}
+
+	return launchRequest{
+		Region: req.Region, InstanceType: sku, Name: instanceName(nc), UserData: script,
+		Workspace: p.config.workspace, SSHKeyNames: []string{p.config.sshKey},
+		Image: map[string]string{"family": "lambda-stack-24-04"}, Tags: claimTags(p.config.cluster, nc),
+		FirewallRulesets: []map[string]string{{"id": p.config.regions[regionIndex].FirewallRulesetID}},
+	}, nil
+}
 
 func renderBootstrap(pod *corev1.Pod, env map[string]string, port int) (string, error) {
 	c := pod.Spec.Containers[0]
@@ -71,9 +112,11 @@ func renderBootstrap(pod *corev1.Pod, env map[string]string, port int) (string, 
 }
 
 func validateWorkload(pod *corev1.Pod, req provider.ProvisionRequest, port int) error {
-	if len(req.Env.Secrets) != 0 || req.RegistryAuth != nil {
-		return fmt.Errorf("lambda: cloud-init requires a public image and non-secret environment: %w",
-			provider.ErrSpec)
+	if req.RegistryAuth != nil {
+		return fmt.Errorf("%w: %w", provider.ErrSpec, req.RegistryAuth.Unsupported("lambda"))
+	}
+	if len(req.Env.Secrets) != 0 {
+		return fmt.Errorf("lambda: cloud-init requires a non-secret environment: %w", provider.ErrSpec)
 	}
 	if pod == nil {
 		return fmt.Errorf("lambda: Pod requires a workload container: %w", provider.ErrRequestRejected)

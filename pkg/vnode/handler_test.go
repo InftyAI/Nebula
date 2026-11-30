@@ -1780,6 +1780,50 @@ func TestGetPod_ReAdoptsLiveInstanceAfterRestart(t *testing.T) {
 // a nil pod re-issues CreatePod against an instance that may already be running — the
 // path that reaps a live workload after a restart. A non-nil pod suppresses the create;
 // the non-NotFound error makes VK's delete path requeue instead of terminating.
+type scopedObservationProvider struct {
+	*fakeProvider
+	getByClaim func(string) (*provider.Instance, error)
+}
+
+func (p *scopedObservationProvider) GetByClaim(_ context.Context, claim string) (*provider.Instance, error) {
+	return p.getByClaim(claim)
+}
+
+func TestGetPod_UsesScopedObservationForColdAdoption(t *testing.T) {
+	for _, lookupErr := range []error{nil, errors.New("provider unavailable")} {
+		name := "confirmed instance"
+		if lookupErr != nil {
+			name = "unknown instance"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			prov := &scopedObservationProvider{
+				fakeProvider: &fakeProvider{listHook: func() { t.Error("cold adoption used provider List") }},
+				getByClaim: func(claim string) (*provider.Instance, error) {
+					if claim != "default-p1" {
+						t.Errorf("expected claim default-p1, got %q", claim)
+					}
+					if lookupErr != nil {
+						return nil, lookupErr
+					}
+					return &provider.Instance{ID: "inst-1", State: provider.InstanceRunning}, nil
+				},
+			}
+			h := NewHandler(prov, nil, nil, openCluster())
+			got, err := h.GetPod(ctx, "default", "p1")
+			if lookupErr != nil {
+				if got == nil || !errors.Is(err, provider.ErrObservationUnavailable) || !errors.Is(err, lookupErr) {
+					t.Fatalf("failed lookup should keep a Pod stub for retry, got %+v, %v", got, err)
+				}
+				return
+			}
+			if err != nil || got == nil || got.Status.Phase != corev1.PodRunning {
+				t.Fatalf("scoped lookup did not adopt the running Pod: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestGetPod_ListErrorIsUnknownNotAbsent(t *testing.T) {
 	fp := &fakeProvider{listErr: errors.New("rpc error: code = Unavailable")}
 	h := NewHandler(fp, nil, nil, openCluster())

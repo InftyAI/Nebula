@@ -642,13 +642,24 @@ func (h *Handler) GetPod(ctx context.Context, namespace, name string) (*corev1.P
 }
 
 // instanceByClaim returns the live instance whose ClaimName matches, whether one was
-// found, and any List error. It backs GetPod's post-restart re-adoption.
+// found, and any lookup error. It backs GetPod's post-restart re-adoption.
 //
 // The error is kept separate from found=false because they are different answers:
 // found=false ASSERTS the instance does not exist, an error means we do not know.
 // Conflating them turns "unknown" into "absent" — the strongest claim from the least
 // information — and GetPod acts very differently on each.
 func (h *Handler) instanceByClaim(ctx context.Context, claim string) (provider.Instance, bool, error) {
+	if observer, ok := h.prov.(provider.ClaimObserver); ok {
+		inst, err := observer.GetByClaim(ctx, claim)
+		if err != nil {
+			return provider.Instance{}, false, errors.Join(provider.ErrObservationUnavailable, err)
+		}
+		if inst == nil {
+			return provider.Instance{}, false, nil
+		}
+		return *inst, true, nil
+	}
+
 	instances, err := h.prov.List(ctx)
 	if err != nil {
 		return provider.Instance{}, false, err
