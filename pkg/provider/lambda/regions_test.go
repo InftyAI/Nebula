@@ -29,8 +29,10 @@ import (
 	"github.com/InftyAI/Nebula/pkg/provider"
 )
 
+const testEastRegion = "us-east-1"
+
 func TestResolveRegionsUsesConfiguredGeographyAndNodePoolOrder(t *testing.T) {
-	t.Setenv("LAMBDA_REGION", "us-east-1")
+	t.Setenv("LAMBDA_REGION", testEastRegion)
 	t.Setenv("LAMBDA_FIREWALL_RULESET_ID", "legacy")
 	t.Setenv("LAMBDA_REGIONS", `
 - region: us-west-1
@@ -56,7 +58,7 @@ func TestResolveRegionsUsesConfiguredGeographyAndNodePoolOrder(t *testing.T) {
 		{name: "config order", want: []string{"us-west-1", "europe-central-1", "europe-west-1"}},
 		{
 			name:     "explicit NodePool order without duplicates",
-			declared: []string{"uk", "eu", "europe-west-1", "us-east-1"},
+			declared: []string{"uk", "eu", "europe-west-1", testEastRegion},
 			want:     []string{"europe-west-1", "europe-central-1"},
 		},
 		{
@@ -102,7 +104,7 @@ func TestLoadLaunchRegionsLegacyAndInvalidConfig(t *testing.T) {
 }
 
 func TestProvisionUsesSelectedRegionForCapacityAndFirewall(t *testing.T) {
-	for _, regionName := range []string{"us-east-1", "us-west-1"} {
+	for _, regionName := range []string{testEastRegion, "us-west-1"} {
 		t.Run(regionName, func(t *testing.T) {
 			launch := make(chan launchRequest, 1)
 			cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -132,14 +134,14 @@ func TestProvisionUsesSelectedRegionForCapacityAndFirewall(t *testing.T) {
 			claim.Spec.Region = regionName
 			p := testProvider(t, cloud, testKube(t, claim, pod))
 			p.config.regions = []launchRegion{
-				{Name: "us-east-1", Geography: "us", FirewallRulesetID: "east"},
+				{Name: testEastRegion, Geography: "us", FirewallRulesetID: "east"},
 				{Name: "us-west-1", Geography: "us", FirewallRulesetID: "west"},
 			}
 
 			got, err := p.Provision(context.Background(), pod, provider.ProvisionRequest{
 				ClaimName: claim.Name, Region: regionName,
 			})
-			if regionName == "us-east-1" {
+			if regionName == testEastRegion {
 				scope := p.ClassifyProvisionError(err, "A10:1", regionName)
 				if !errors.Is(err, provider.ErrNoCapacity) || scope.Region != regionName || len(launch) != 0 {
 					t.Fatalf("east without capacity = %+v, %v, %d launch requests", scope, err, len(launch))

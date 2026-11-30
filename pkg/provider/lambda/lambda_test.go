@@ -62,7 +62,7 @@ func TestProvisionRecoversLostLaunchResponse(t *testing.T) {
 	}
 
 	p = testProvider(t, cloud, kube)
-	p.config.regions = []launchRegion{{Name: "us-east-1", Geography: "us", FirewallRulesetID: "east-firewall"}}
+	p.config.regions = []launchRegion{{Name: testEastRegion, Geography: "us", FirewallRulesetID: "east-firewall"}}
 	if _, err := p.FindByClaim(ctx, claim.Name, req.Region); !errors.Is(err, errLaunchUnresolved) {
 		t.Fatalf("an empty List during an ambiguous launch must retain the finalizer, got %v", err)
 	}
@@ -80,7 +80,7 @@ func TestProvisionRecoversLostLaunchResponse(t *testing.T) {
 	if err != nil || len(listed) != 1 || listed[0].ClaimName != claim.Name || listed[0].State != provider.InstancePending {
 		t.Fatalf("instance List = %+v, %v", listed, err)
 	}
-	if _, err := p.FindByClaim(ctx, claim.Name, "us-east-1"); err == nil {
+	if _, err := p.FindByClaim(ctx, claim.Name, testEastRegion); err == nil {
 		t.Fatal("claim lookup accepted a mismatched region")
 	}
 	if err := p.Terminate(ctx, "vm-1", req.Region); err == nil {
@@ -183,7 +183,7 @@ func TestOwnershipAndReadiness(t *testing.T) {
 	old := claim.DeepCopy()
 	old.UID = "old-claim"
 	otherRegion := claim.DeepCopy()
-	otherRegion.Spec.Region = "us-east-1"
+	otherRegion.Spec.Region = testEastRegion
 	if p.owns(vm, otherRegion) {
 		t.Fatal("accepted tags from a VM in a different region")
 	}
