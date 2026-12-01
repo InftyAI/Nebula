@@ -495,7 +495,7 @@ func (p *Provider) find(ctx context.Context, nc *nebula.NodeClaim, recorded *att
 	if err != nil {
 		return nil, classify(err)
 	}
-	vm, err := p.lookupInstance(ctx, nc, recorded, vms, true)
+	vm, recorded, err := p.lookupInstance(ctx, nc, recorded, vms, true)
 	if err != nil {
 		return nil, err
 	}
@@ -512,16 +512,35 @@ func (p *Provider) find(ctx context.Context, nc *nebula.NodeClaim, recorded *att
 // lookupInstance applies the same ownership and terminal-state rules for List and cleanup.
 func (p *Provider) lookupInstance(
 	ctx context.Context, nc *nebula.NodeClaim, recorded *attempt, candidates []instance, queryByID bool,
-) (*instance, error) {
+) (*instance, *attempt, error) {
 	var vm *instance
+	refreshAttempt := recorded == nil
 	for i := range candidates {
 		candidate := &candidates[i]
-		if !p.owns(*candidate, nc) || candidate.Status == statusTerminated &&
+		if !p.owns(*candidate, nc) {
+			continue
+		}
+		if refreshAttempt {
+			// The VM may have appeared after this claim snapshot was read.
+			current, err := p.claim(ctx, nc.Name)
+			if err != nil {
+				return nil, nil, fmt.Errorf("lambda: refresh NodeClaim before recording an instance: %w", err)
+			}
+			if !p.owns(*candidate, current) {
+				return nil, nil, errors.New("lambda: NodeClaim changed while observing its instance")
+			}
+			recorded, err = p.currentAttempt(ctx, current)
+			if err != nil {
+				return nil, nil, err
+			}
+			nc, refreshAttempt = current, false
+		}
+		if candidate.Status == statusTerminated &&
 			(recorded == nil || recorded.Abandoned || recorded.InstanceID != "" && recorded.InstanceID != candidate.ID) {
 			continue
 		}
 		if vm != nil {
-			return nil, fmt.Errorf("lambda: multiple instances for NodeClaim %s", nc.Name)
+			return nil, nil, fmt.Errorf("lambda: multiple instances for NodeClaim %s", nc.Name)
 		}
 		vm = candidate
 	}
@@ -530,18 +549,18 @@ func (p *Provider) lookupInstance(
 		var err error
 		vm, err = p.api.get(ctx, recorded.InstanceID)
 		if err != nil {
-			return nil, classify(err)
+			return nil, nil, classify(err)
 		}
 		if vm != nil && !p.owns(*vm, nc) {
-			return nil, fmt.Errorf("lambda: instance does not belong to NodeClaim %s", nc.Name)
+			return nil, nil, fmt.Errorf("lambda: instance does not belong to NodeClaim %s", nc.Name)
 		}
 	}
 	if vm != nil {
 		if err := p.recordObservation(ctx, nc, recorded, vm.ID); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return vm, nil
+	return vm, recorded, nil
 }
 
 func (p *Provider) GetByClaim(ctx context.Context, claimName string) (*provider.Instance, error) {
@@ -627,7 +646,7 @@ func (p *Provider) List(ctx context.Context) ([]provider.Instance, error) {
 func (p *Provider) observeClaim(
 	ctx context.Context, nc *nebula.NodeClaim, recorded *attempt, candidates []instance,
 ) (*provider.Instance, error) {
-	vm, err := p.lookupInstance(ctx, nc, recorded, candidates, nc.DeletionTimestamp.IsZero())
+	vm, recorded, err := p.lookupInstance(ctx, nc, recorded, candidates, nc.DeletionTimestamp.IsZero())
 	if err != nil {
 		return nil, err
 	}

@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	nebula "github.com/InftyAI/Nebula/api/v1alpha1"
 	"github.com/InftyAI/Nebula/pkg/provider"
 )
 
@@ -159,6 +160,70 @@ func TestListRecoversTerminatedLaunch(t *testing.T) {
 	recovered, err := p.FindByClaim(ctx, claim.Name, "us-west-1")
 	if err != nil || recovered == nil || recovered.State != provider.InstanceTerminated {
 		t.Fatalf("FindByClaim did not resolve the same observation: %+v, %v", recovered, err)
+	}
+}
+
+type staleClaimSnapshot struct {
+	client.Reader
+	claim nebula.NodeClaim
+}
+
+func (r staleClaimSnapshot) List(ctx context.Context, obj client.ObjectList, opts ...client.ListOption) error {
+	if claims, ok := obj.(*nebula.NodeClaimList); ok {
+		claims.Items = []nebula.NodeClaim{r.claim}
+		return nil
+	}
+	return r.Reader.List(ctx, obj, opts...)
+}
+
+func TestListRecordsVMObservedAfterClaimSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		state  provider.InstanceState
+	}{
+		{status: "booting", state: provider.InstancePending},
+		{status: statusTerminated, state: provider.InstanceTerminated},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			ctx := context.Background()
+			_, claim := workload()
+			beforeLaunch := *claim.DeepCopy()
+			claim.Annotations = map[string]string{attemptAnnotation: `{"started":"2026-11-20T00:00:00Z"}`}
+			kube := testKube(t, claim)
+			fixture := &lostReplyCloud{visible: true, vm: &instance{
+				ID: "vm-1", Status: tc.status, Region: region{Name: claim.Spec.Region},
+				Workspace: "workspace", Tags: claimTags("cluster", claim),
+			}}
+			cloud := fixture.server(t)
+			defer cloud.Close()
+			p := testProvider(t, cloud, kube)
+			p.reader = staleClaimSnapshot{Reader: kube, claim: beforeLaunch}
+
+			got, err := p.List(ctx)
+			if err != nil || len(got) != 1 || got[0].ID != "vm-1" || got[0].State != tc.state {
+				t.Fatalf("poll should observe the VM despite the old list snapshot: %+v, %v", got, err)
+			}
+			var stored nebula.NodeClaim
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(claim), &stored); err != nil {
+				t.Fatal(err)
+			}
+			recorded, err := readAttempt(&stored)
+			if err != nil || recorded == nil || recorded.InstanceID != "vm-1" || !recorded.Observed {
+				t.Fatalf("poll lost the observed VM ID: %+v, %v", recorded, err)
+			}
+
+			fixture.mu.Lock()
+			fixture.visible = false
+			fixture.mu.Unlock()
+			p.reader = kube
+			got, err = p.List(ctx)
+			if err != nil || len(got) != 1 || got[0].ID != "vm-1" || got[0].State != provider.InstanceTerminated {
+				t.Fatalf("confirmed absence must settle the launch: %+v, %v", got, err)
+			}
+			if vm, err := p.FindByClaim(ctx, claim.Name, claim.Spec.Region); err != nil || vm != nil {
+				t.Fatalf("the confirmed absence must allow finalization: %+v, %v", vm, err)
+			}
+		})
 	}
 }
 
