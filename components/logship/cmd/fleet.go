@@ -115,7 +115,8 @@ func (f *fleet) skip(inst supervise.Instance) {
 		f.skipped = map[supervise.Ref]bool{}
 	}
 	f.skipped[inst.Ref()] = true
-	f.logf("not shipping, logship has no backend for this provider", "provider", inst.Provider, "instance", inst.ID, "pod", inst.Pod)
+	f.logf("not shipping, logship has no backend for this provider",
+		"provider", inst.Provider, "instance", inst.ID, "pod", inst.Pod)
 }
 
 // streams is supervise.Config.Streams: the provider's own stream names, because they are the names it
