@@ -28,6 +28,7 @@ import (
 	"github.com/InftyAI/Nebula/components/logship/internal/provider"
 	"github.com/InftyAI/Nebula/components/logship/internal/ship"
 	"github.com/InftyAI/Nebula/components/logship/internal/supervise"
+	nebulaprovider "github.com/InftyAI/Nebula/pkg/provider"
 )
 
 func podLabels() map[string]string {
@@ -140,7 +141,7 @@ func TestAnUnsupportedProviderIsReportedOnceNotAsAnError(t *testing.T) {
 	var notes []string
 	f.logf = func(msg string, _ ...any) { notes = append(notes, msg) }
 
-	inst := supervise.Instance{Provider: "kubernetes", ID: "uid-1", Pod: "exp-1-sandbox-0"}
+	inst := supervise.Instance{Provider: nebulaprovider.ProviderKubernetes, ID: "uid-1", Pod: "exp-1-sandbox-0"}
 	f.Ensure(inst)
 	f.Ensure(inst)
 
@@ -167,10 +168,10 @@ func TestRoomIsMadeBeforeTheStreamsOpen(t *testing.T) {
 	// queued cannot take them over, and gRPC-go queues them silently. See fleet.Ensure.
 	p := &stub{}
 	set := provider.NewSet()
-	set.Register(provider.ProviderModal, func() (provider.Provider, error) { return p, nil })
+	set.Register(nebulaprovider.ProviderModal, func() (provider.Provider, error) { return p, nil })
 	f, _ := newTestFleet(t, set)
 
-	f.Ensure(supervise.Instance{Provider: provider.ProviderModal, ID: "sb-1", Pod: "p"})
+	f.Ensure(supervise.Instance{Provider: nebulaprovider.ProviderModal, ID: "sb-1", Pod: "p"})
 
 	if p.reserved != 1 {
 		t.Errorf("reserved for %d instances, want the one being added", p.reserved)
@@ -181,10 +182,10 @@ func TestBuildRejectsAStreamTheProviderDoesNotHave(t *testing.T) {
 	// The supervisor names streams with strings, so a typo has to fail loudly rather than open
 	// something that ships nothing.
 	set := provider.NewSet()
-	set.Register(provider.ProviderModal, func() (provider.Provider, error) { return &stub{}, nil })
+	set.Register(nebulaprovider.ProviderModal, func() (provider.Provider, error) { return &stub{}, nil })
 	f, _ := newTestFleet(t, set)
 
-	inst := supervise.Instance{Provider: provider.ProviderModal, ID: "sb-1"}
+	inst := supervise.Instance{Provider: nebulaprovider.ProviderModal, ID: "sb-1"}
 	if _, err := f.build(inst, "stdlog"); err == nil {
 		t.Fatal("build accepted a stream the provider does not have")
 	}

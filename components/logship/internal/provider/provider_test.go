@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/InftyAI/Nebula/components/logship/internal/ship"
+	nebulaprovider "github.com/InftyAI/Nebula/pkg/provider"
 )
 
 type stub struct {
@@ -48,10 +49,10 @@ func TestGetOpensOnceAndClosesWhatItOpened(t *testing.T) {
 	// than one pool per instance the watch happens to deliver.
 	p := &stub{}
 	s := NewSet()
-	s.Register(ProviderModal, p.factory())
+	s.Register(nebulaprovider.ProviderModal, p.factory())
 
 	for range 3 {
-		if _, err := s.Get(ProviderModal); err != nil {
+		if _, err := s.Get(nebulaprovider.ProviderModal); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -71,7 +72,7 @@ func TestNothingIsOpenedUntilAPodNeedsIt(t *testing.T) {
 	// be present, so the process cannot open every registered backend at startup.
 	p := &stub{}
 	s := NewSet()
-	s.Register(ProviderModal, p.factory())
+	s.Register(nebulaprovider.ProviderModal, p.factory())
 
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -85,13 +86,13 @@ func TestGetOnAnUnregisteredProviderSaysWhatIsSupported(t *testing.T) {
 	// Nebula gaining a provider before logship does is a real state, and the Pods it places are then
 	// unreadable here. The error is the only thing that tells them apart from an idle cluster.
 	s := NewSet()
-	s.Register(ProviderModal, (&stub{}).factory())
+	s.Register(nebulaprovider.ProviderModal, (&stub{}).factory())
 
 	_, err := s.Get("aws")
 	if err == nil {
 		t.Fatal("Get accepted a provider with no backend")
 	}
-	if !strings.Contains(err.Error(), ProviderModal) {
+	if !strings.Contains(err.Error(), nebulaprovider.ProviderModal) {
 		t.Errorf("error %q does not name the providers this build has", err)
 	}
 }
@@ -101,13 +102,13 @@ func TestAFailedOpenIsRetried(t *testing.T) {
 	// failure would report it once, at a moment nobody was looking.
 	calls := 0
 	s := NewSet()
-	s.Register(ProviderModal, func() (Provider, error) {
+	s.Register(nebulaprovider.ProviderModal, func() (Provider, error) {
 		calls++
 		return nil, fmt.Errorf("MODAL_TOKEN_ID is not set")
 	})
 
 	for range 2 {
-		if _, err := s.Get(ProviderModal); err == nil {
+		if _, err := s.Get(nebulaprovider.ProviderModal); err == nil {
 			t.Fatal("Get hid a factory failure")
 		}
 	}
@@ -123,6 +124,6 @@ func TestRegisterRejectsADuplicate(t *testing.T) {
 		}
 	}()
 	s := NewSet()
-	s.Register(ProviderModal, (&stub{}).factory())
-	s.Register(ProviderModal, (&stub{}).factory())
+	s.Register(nebulaprovider.ProviderModal, (&stub{}).factory())
+	s.Register(nebulaprovider.ProviderModal, (&stub{}).factory())
 }

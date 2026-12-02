@@ -24,12 +24,13 @@ import (
 	"github.com/InftyAI/Nebula/components/logship/internal/provider"
 	"github.com/InftyAI/Nebula/components/logship/internal/ship"
 	"github.com/InftyAI/Nebula/components/logship/internal/supervise"
+	nebulaprovider "github.com/InftyAI/Nebula/pkg/provider"
 )
 
 // register wires the log providers this build has. Adding one is this line plus its package: nothing
 // else here names a provider, and nothing has to be told which one a cluster uses.
 func register(set *provider.Set) {
-	set.Register(provider.ProviderModal, func() (provider.Provider, error) {
+	set.Register(nebulaprovider.ProviderModal, func() (provider.Provider, error) {
 		p, err := modal.Open()
 		if err != nil {
 			return nil, err
@@ -42,11 +43,11 @@ func register(set *provider.Set) {
 // with one line each instead of an ERROR on every event and resync. Listed by hand on purpose: a
 // provider Nebula adds later is in neither list, so it still errors until someone decides.
 var unsupported = map[string]bool{
-	provider.ProviderRunPod:     true,
-	provider.ProviderCoreWeave:  true,
-	provider.ProviderLambda:     true,
-	provider.ProviderKubernetes: true,
-	provider.ProviderAWS:        true,
+	nebulaprovider.ProviderRunPod:     true,
+	nebulaprovider.ProviderCoreWeave:  true,
+	nebulaprovider.ProviderLambda:     true,
+	nebulaprovider.ProviderKubernetes: true,
+	nebulaprovider.ProviderAWS:        true,
 }
 
 // fleet routes each instance to the provider that can read it, and is both halves of what the

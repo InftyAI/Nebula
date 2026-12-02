@@ -21,6 +21,8 @@ WORKDIR /workspace
 COPY go.mod go.mod
 COPY go.sum go.sum
 COPY api/ api/
+COPY pkg/provider/ pkg/provider/
+COPY pkg/util/ pkg/util/
 
 WORKDIR /workspace/components/logship
 COPY components/logship/go.mod go.mod
