@@ -38,6 +38,13 @@ import (
 // controller's makes every Pod on that provider unshippable.
 const (
 	ProviderModal = "modal"
+
+	// Nebula providers this build has no backend for; see cmd/fleet.go's unsupported.
+	ProviderRunPod     = "runpod"
+	ProviderCoreWeave  = "coreweave"
+	ProviderLambda     = "lambda"
+	ProviderKubernetes = "kubernetes"
+	ProviderAWS        = "aws"
 )
 
 // Provider reads one backend's instance logs. Implementations live in their own package and are

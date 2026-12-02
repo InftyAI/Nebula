@@ -111,6 +111,7 @@ func newTestFleet(t *testing.T, set *provider.Set) (*fleet, *[]string) {
 		set:  set,
 		sink: emit.New(io.Discard),
 		errf: func(msg string, _ ...any) { errs = append(errs, msg) },
+		logf: func(string, ...any) {},
 	}
 	f.sup = supervise.New(context.Background(), supervise.Config{Streams: f.streams, Build: f.build})
 	t.Cleanup(f.sup.Shutdown)
@@ -122,13 +123,42 @@ func TestAnInstanceOnAnUnknownProviderIsNotShipped(t *testing.T) {
 	// other symptom is a run whose logs never arrive.
 	f, errs := newTestFleet(t, provider.NewSet())
 
-	f.Ensure(supervise.Instance{Provider: "aws", ID: "i-0abc", Pod: "exp-1-sandbox-0"})
+	f.Ensure(supervise.Instance{Provider: "gcp", ID: "i-0abc", Pod: "exp-1-sandbox-0"})
 
 	if len(*errs) == 0 {
 		t.Error("an unreadable instance was skipped without a word")
 	}
 	if st := f.sup.Stats(); st.Started != 0 {
 		t.Errorf("the fleet started %d instances it has no provider for", st.Started)
+	}
+}
+
+func TestAnUnsupportedProviderIsReportedOnceNotAsAnError(t *testing.T) {
+	// A multi-region cluster has many Pods on providers logship knowingly skips; an ERROR per event
+	// and resync for each buries the real ones.
+	f, errs := newTestFleet(t, provider.NewSet())
+	var notes []string
+	f.logf = func(msg string, _ ...any) { notes = append(notes, msg) }
+
+	inst := supervise.Instance{Provider: "kubernetes", ID: "uid-1", Pod: "exp-1-sandbox-0"}
+	f.Ensure(inst)
+	f.Ensure(inst)
+
+	if len(*errs) != 0 {
+		t.Errorf("an unsupported provider was reported as an error: %v", *errs)
+	}
+	if len(notes) != 1 {
+		t.Errorf("%d notes for one instance, want 1", len(notes))
+	}
+	if st := f.sup.Stats(); st.Started != 0 {
+		t.Errorf("the fleet started %d unsupported instances", st.Started)
+	}
+
+	// A new incarnation of the Pod is a new instance, so it is said again.
+	f.Forget(inst.Ref())
+	f.Ensure(inst)
+	if len(notes) != 2 {
+		t.Errorf("%d notes after Forget, want 2", len(notes))
 	}
 }
 

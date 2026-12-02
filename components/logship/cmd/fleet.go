@@ -17,6 +17,8 @@ limitations under the License.
 package main
 
 import (
+	"sync"
+
 	"github.com/InftyAI/Nebula/components/logship/internal/emit"
 	"github.com/InftyAI/Nebula/components/logship/internal/modal"
 	"github.com/InftyAI/Nebula/components/logship/internal/provider"
@@ -34,6 +36,17 @@ func register(set *provider.Set) {
 		}
 		return p, nil
 	})
+}
+
+// unsupported are the Nebula providers logship knowingly has no backend for. Their Pods are skipped
+// with one line each instead of an ERROR on every event and resync. Listed by hand on purpose: a
+// provider Nebula adds later is in neither list, so it still errors until someone decides.
+var unsupported = map[string]bool{
+	provider.ProviderRunPod:     true,
+	provider.ProviderCoreWeave:  true,
+	provider.ProviderLambda:     true,
+	provider.ProviderKubernetes: true,
+	provider.ProviderAWS:        true,
 }
 
 // fleet routes each instance to the provider that can read it, and is both halves of what the
@@ -55,6 +68,11 @@ type fleet struct {
 	// Only failures are reported from here, hence errf rather than a general logger: every one of
 	// them means an instance's logs are not being shipped.
 	errf func(msg string, keysAndValues ...any)
+	logf func(msg string, keysAndValues ...any)
+
+	// skipped holds the instances already reported as unsupported, so each is said once.
+	mu      sync.Mutex
+	skipped map[supervise.Ref]bool
 }
 
 // Ensure starts copying an instance, after making room for it.
@@ -68,6 +86,10 @@ type fleet struct {
 // Either failure skips the instance rather than shipping it: with no backend there is nothing to read
 // it, and with no capacity its streams would wait forever with nothing said.
 func (f *fleet) Ensure(inst supervise.Instance) {
+	if unsupported[inst.Provider] {
+		f.skip(inst)
+		return
+	}
 	if !f.reserve(inst.Provider, f.sup.InstanceCount()+1) {
 		f.errf("NOT shipping this instance", "provider", inst.Provider, "instance", inst.ID, "pod", inst.Pod)
 		return
@@ -75,7 +97,25 @@ func (f *fleet) Ensure(inst supervise.Instance) {
 	f.sup.Ensure(inst)
 }
 
-func (f *fleet) Forget(ref supervise.Ref) { f.sup.Forget(ref) }
+func (f *fleet) Forget(ref supervise.Ref) {
+	f.mu.Lock()
+	delete(f.skipped, ref)
+	f.mu.Unlock()
+	f.sup.Forget(ref)
+}
+
+func (f *fleet) skip(inst supervise.Instance) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.skipped[inst.Ref()] {
+		return
+	}
+	if f.skipped == nil {
+		f.skipped = map[supervise.Ref]bool{}
+	}
+	f.skipped[inst.Ref()] = true
+	f.logf("not shipping, logship has no backend for this provider", "provider", inst.Provider, "instance", inst.ID, "pod", inst.Pod)
+}
 
 // streams is supervise.Config.Streams: the provider's own stream names, because they are the names it
 // will have to recognise again in Source.

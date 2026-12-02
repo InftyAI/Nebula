@@ -104,7 +104,7 @@ func shipCluster(ctx context.Context, set *provider.Set) error {
 // newFleet wires the supervisor to the providers. Nothing is dialled here: a provider opens when the
 // first Pod on it arrives, so a cluster using one of them needs no credentials for the others.
 func newFleet(ctx context.Context, set *provider.Set) *fleet {
-	f := &fleet{set: set, sink: emit.New(os.Stdout), errf: errf}
+	f := &fleet{set: set, sink: emit.New(os.Stdout), errf: errf, logf: logf}
 	f.sup = supervise.New(ctx, supervise.Config{
 		Streams: f.streams,
 		Build:   f.build,
