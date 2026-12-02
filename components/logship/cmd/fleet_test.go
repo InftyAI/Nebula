@@ -28,6 +28,7 @@ import (
 	"github.com/InftyAI/Nebula/components/logship/internal/provider"
 	"github.com/InftyAI/Nebula/components/logship/internal/ship"
 	"github.com/InftyAI/Nebula/components/logship/internal/supervise"
+	nebulaprovider "github.com/InftyAI/Nebula/pkg/provider"
 )
 
 func podLabels() map[string]string {
@@ -111,6 +112,7 @@ func newTestFleet(t *testing.T, set *provider.Set) (*fleet, *[]string) {
 		set:  set,
 		sink: emit.New(io.Discard),
 		errf: func(msg string, _ ...any) { errs = append(errs, msg) },
+		logf: func(string, ...any) {},
 	}
 	f.sup = supervise.New(context.Background(), supervise.Config{Streams: f.streams, Build: f.build})
 	t.Cleanup(f.sup.Shutdown)
@@ -122,7 +124,7 @@ func TestAnInstanceOnAnUnknownProviderIsNotShipped(t *testing.T) {
 	// other symptom is a run whose logs never arrive.
 	f, errs := newTestFleet(t, provider.NewSet())
 
-	f.Ensure(supervise.Instance{Provider: "aws", ID: "i-0abc", Pod: "exp-1-sandbox-0"})
+	f.Ensure(supervise.Instance{Provider: "gcp", ID: "i-0abc", Pod: "exp-1-sandbox-0"})
 
 	if len(*errs) == 0 {
 		t.Error("an unreadable instance was skipped without a word")
@@ -132,15 +134,44 @@ func TestAnInstanceOnAnUnknownProviderIsNotShipped(t *testing.T) {
 	}
 }
 
+func TestAnUnsupportedProviderIsReportedOnceNotAsAnError(t *testing.T) {
+	// A multi-region cluster has many Pods on providers logship knowingly skips; an ERROR per event
+	// and resync for each buries the real ones.
+	f, errs := newTestFleet(t, provider.NewSet())
+	var notes []string
+	f.logf = func(msg string, _ ...any) { notes = append(notes, msg) }
+
+	inst := supervise.Instance{Provider: nebulaprovider.ProviderKubernetes, ID: "uid-1", Pod: "exp-1-sandbox-0"}
+	f.Ensure(inst)
+	f.Ensure(inst)
+
+	if len(*errs) != 0 {
+		t.Errorf("an unsupported provider was reported as an error: %v", *errs)
+	}
+	if len(notes) != 1 {
+		t.Errorf("%d notes for one instance, want 1", len(notes))
+	}
+	if st := f.sup.Stats(); st.Started != 0 {
+		t.Errorf("the fleet started %d unsupported instances", st.Started)
+	}
+
+	// A new incarnation of the Pod is a new instance, so it is said again.
+	f.Forget(inst.Ref())
+	f.Ensure(inst)
+	if len(notes) != 2 {
+		t.Errorf("%d notes after Forget, want 2", len(notes))
+	}
+}
+
 func TestRoomIsMadeBeforeTheStreamsOpen(t *testing.T) {
 	// Reserve has to run before Ensure, not after: for Modal a connection added once the streams are
 	// queued cannot take them over, and gRPC-go queues them silently. See fleet.Ensure.
 	p := &stub{}
 	set := provider.NewSet()
-	set.Register(provider.ProviderModal, func() (provider.Provider, error) { return p, nil })
+	set.Register(nebulaprovider.ProviderModal, func() (provider.Provider, error) { return p, nil })
 	f, _ := newTestFleet(t, set)
 
-	f.Ensure(supervise.Instance{Provider: provider.ProviderModal, ID: "sb-1", Pod: "p"})
+	f.Ensure(supervise.Instance{Provider: nebulaprovider.ProviderModal, ID: "sb-1", Pod: "p"})
 
 	if p.reserved != 1 {
 		t.Errorf("reserved for %d instances, want the one being added", p.reserved)
@@ -151,10 +182,10 @@ func TestBuildRejectsAStreamTheProviderDoesNotHave(t *testing.T) {
 	// The supervisor names streams with strings, so a typo has to fail loudly rather than open
 	// something that ships nothing.
 	set := provider.NewSet()
-	set.Register(provider.ProviderModal, func() (provider.Provider, error) { return &stub{}, nil })
+	set.Register(nebulaprovider.ProviderModal, func() (provider.Provider, error) { return &stub{}, nil })
 	f, _ := newTestFleet(t, set)
 
-	inst := supervise.Instance{Provider: provider.ProviderModal, ID: "sb-1"}
+	inst := supervise.Instance{Provider: nebulaprovider.ProviderModal, ID: "sb-1"}
 	if _, err := f.build(inst, "stdlog"); err == nil {
 		t.Fatal("build accepted a stream the provider does not have")
 	}

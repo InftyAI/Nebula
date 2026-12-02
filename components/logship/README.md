@@ -80,8 +80,14 @@ Which provider an instance needs is the Pod's to say, and is deliberately not co
 configured provider would have to be kept in agreement with the cluster's node pools, and being wrong
 about it is indistinguishable from an idle cluster — every Pod skipped, nothing shipped, no error.
 Routing per Pod also means a cluster split across two providers ships from both with no extra wiring.
-A Pod on a provider this build has no backend for is logged and skipped, because Nebula gaining a
-provider before logship does is a real state that must not look like silence.
+| Provider | Shipped |
+|---|---|
+| `modal` | yes |
+| `runpod`, `coreweave`, `lambda`, `kubernetes`, `aws` | no — skipped with one line per instance |
+
+Any other provider name is an `ERROR` on every event, because Nebula gaining a provider before
+logship has decided about it is a real state that must not look like silence. The unsupported list
+is `cmd/fleet.go`'s `unsupported`; a new provider goes there or into `register`.
 
 ## Deploying
 

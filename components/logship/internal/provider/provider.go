@@ -33,13 +33,6 @@ import (
 	"github.com/InftyAI/Nebula/components/logship/internal/ship"
 )
 
-// The provider names, which are the values Nebula's placement controller writes to a Pod's provider
-// nodeSelector. A name is what a backend is registered under, so one that disagrees with the
-// controller's makes every Pod on that provider unshippable.
-const (
-	ProviderModal = "modal"
-)
-
 // Provider reads one backend's instance logs. Implementations live in their own package and are
 // registered on a Set; nothing outside this port may name one.
 //
@@ -90,7 +83,8 @@ func NewSet() *Set {
 	return &Set{factory: map[string]Factory{}, open: map[string]Provider{}}
 }
 
-// Register adds a backend under the name a Pod's provider nodeSelector carries.
+// Register adds a backend under the name a Pod's provider nodeSelector carries: one of
+// pkg/provider's names, so it cannot disagree with what the placement controller writes.
 //
 // Panics on a duplicate or an empty name, because both are programmer errors in this process's own
 // wiring: picking one of two factories at runtime would hide which backend is actually reading.
