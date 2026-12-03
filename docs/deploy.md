@@ -53,7 +53,8 @@ referenced by the manager Deployment through an **optional** `envFrom.secretRef`
   which self-heals once the creds are applied.
 
 `.env` holds **only secrets**. Non-secret configuration (image, namespace, Kind
-cluster) is passed as `make` variables.
+cluster) is passed as `make` variables. See the [Lambda Cloud guide](lambda.md)
+for its provider configuration and sample workload.
 
 > **A typo in a Secret name looks exactly like an absent one** — the provider is
 > silently skipped. `UnknownProvider` on the `NodePool` is your signal.

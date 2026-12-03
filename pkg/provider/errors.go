@@ -33,6 +33,9 @@ import (
 // errors.Is against these without importing any adapter, and BlockScope is
 // derived uniformly by ClassifyError below.
 var (
+	// ErrProvisionUnresolved means a create may have succeeded but has no confirmed
+	// result. Keep the Pod pending and use List to discover the recorded claim.
+	ErrProvisionUnresolved = errors.New("provider: provision outcome unresolved")
 	// ErrNoCapacity: the provider could not allocate the requested accelerator
 	// right now. Accelerator-scoped and transient.
 	ErrNoCapacity = errors.New("provider: no capacity for requested accelerator")
@@ -59,6 +62,9 @@ var (
 	// DenyWorkload): another workload, or another candidate, may be fine.
 	ErrSpec = errors.New("provider: pod spec refused")
 )
+
+// ErrObservationUnavailable means List could not observe a single claim this tick.
+var ErrObservationUnavailable = errors.New("provider: claim observation unavailable")
 
 // ClassifyError maps a provision error to the BlockScope it should be blocklisted at,
 // checking the shared sentinels first and falling back to string heuristics for raw API
