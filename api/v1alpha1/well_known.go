@@ -152,7 +152,7 @@ const (
 	// rather than a stuck allocation, and so the NodeClaim controller can tell an
 	// instance exists. VK stamps it only on EVIDENCE of existence: the provider
 	// observed the instance in List, or Provision reported it reserved (capacity
-	// committed, not merely requested). That is what makes it safe to key Bound off.
+	// committed, not merely requested). That is what makes it safe to key Allocated off.
 	PodReasonInitializing = "Initializing"
 	// PodReasonRunning: the provider reports the instance running.
 	PodReasonRunning = "Running"

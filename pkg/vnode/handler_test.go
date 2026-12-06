@@ -2124,7 +2124,7 @@ func TestReconcileOnce_FailedFailsPodWithoutBlock(t *testing.T) {
 }
 
 // Provisioning is an instance with no capacity yet: the Pod stays at Provisioning, so its
-// claim is not Bound and nothing accrues, and the readiness clock does not start, since that
+// claim is not Allocated and nothing accrues, and the readiness clock does not start, since that
 // wait is the provider's to bound.
 func TestReconcileOnce_ProvisioningIsNotInitializing(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}

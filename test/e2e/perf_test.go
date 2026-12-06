@@ -110,7 +110,7 @@ func perfTeardownBudget(n int) time.Duration {
 
 // benchmarkWorkloadSync creates ONE Deployment of N gated replicas and measures how
 // long the control plane takes to sync all of them: webhook gate → placement →
-// NodeClaim Bound → Pod bound to the virtual node → Pod Ready.
+// NodeClaim Allocated → Pod bound to the virtual node → Pod Ready.
 //
 // It runs to READY, not to bound, before deleting anything: bound is a scheduling
 // decision, while Ready is the vnode reporting the instance running, and only the second
@@ -200,10 +200,10 @@ func benchmarkWorkloadSync() {
 		gaveUp = fmt.Sprintf("before stalling (nothing advanced for %s)", perfStallTimeout)
 	}
 	Expect(s.bound).To(HaveLen(n), fmt.Sprintf(
-		"only %d/%d Pods bound to %s %s (%d/%d created, %d/%d claims Bound, %d/%d Ready)",
+		"only %d/%d Pods bound to %s %s (%d/%d created, %d/%d claims Allocated, %d/%d Ready)",
 		len(s.bound), n, fakeVirtualNode, gaveUp, len(s.created), n, len(s.claims), n, len(s.ready), n))
 	Expect(s.claims).To(HaveLen(n), fmt.Sprintf(
-		"only %d/%d NodeClaims reached Bound %s", len(s.claims), n, gaveUp))
+		"only %d/%d NodeClaims reached Allocated %s", len(s.claims), n, gaveUp))
 	// Asserted BEFORE the delete below, and that order is the point: teardown timed while
 	// part of the batch is still booting measures a delete racing provisioning, which is a
 	// different thing from draining a settled fleet and cannot be told apart afterwards.
@@ -236,11 +236,11 @@ func benchmarkWorkloadSync() {
 // that stage finished.
 type syncSamples struct {
 	created []time.Duration // Pod object exists
-	claims  []time.Duration // NodeClaim reached Bound
+	claims  []time.Duration // NodeClaim reached Allocated
 	bound   []time.Duration // Pod bound to the virtual node
 	// ready is the Pod's Ready condition turning True, which is the only stage here that
 	// says the workload can actually be USED: bound means the scheduler is done with it,
-	// and a NodeClaim reaches Bound while the instance is merely known to exist (see
+	// and a NodeClaim reaches Allocated while the instance is merely known to exist (see
 	// desiredPhase — Initializing counts). So a batch can clear every other stage with
 	// every Pod still booting, and the teardown below would then be timing a delete that
 	// races provisioning rather than one against a settled fleet.
@@ -254,8 +254,8 @@ type syncSamples struct {
 	//
 	// placement is per Pod, bound − created: the gate coming off plus the bind.
 	placement []time.Duration
-	// provision is per NodeClaim, Bound − created: created until an instance is known to
-	// exist. Not the provider call alone — a claim goes Bound off its served POD's status
+	// provision is per NodeClaim, Allocated − created: created until an instance is known to
+	// exist. Not the provider call alone — a claim goes Allocated off its served POD's status
 	// (desiredPhase: Running, or the Initializing reason the vnode sets), so this window
 	// contains the bind and overlaps placement rather than following it.
 	provision []time.Duration
@@ -311,7 +311,7 @@ func watchBatchSync(n int, start time.Time, budget time.Duration) syncSamples {
 				// Every row, whatever its phase: a claim is listed from the instant it exists
 				// (phase empty for the first tick, rendered "-"), and that is the window's start.
 				firstSeen(claimCreatedSeen, name, at)
-				if phase == "Bound" {
+				if phase == "Allocated" {
 					firstSeen(claimSeen, name, at)
 				}
 			}
@@ -360,7 +360,7 @@ func watchBatchSync(n int, start time.Time, budget time.Duration) syncSamples {
 			// the Pod's .spec.nodeName are different objects reaching different states, and
 			// one line carrying "bound" for both reads as a single stage counted twice.
 			_, _ = fmt.Fprintf(GinkgoWriter,
-				"  t=%s  pods created %d/%d  claims Bound %d/%d  pods on %s %d/%d  pods Ready %d/%d\n",
+				"  t=%s  pods created %d/%d  claims Allocated %d/%d  pods on %s %d/%d  pods Ready %d/%d\n",
 				time.Since(start).Round(time.Second), len(createdSeen), n, len(claimSeen), n,
 				fakeVirtualNode, len(boundSeen), n, len(readySeen), n)
 			nextLog = time.Now().Add(10 * time.Second)
@@ -460,7 +460,7 @@ func drainPerfClaims(budget time.Duration, podNames []string) drainSamples {
 	podsGoneSeen := map[string]time.Duration{}
 	// Seeding only asserts these objects EXISTED. The Pods were observed directly by the sync
 	// watch, and the claims are derived from them — sound because the spec asserts all N
-	// claims reached Bound before the delete, so it never gets here with a claim that was
+	// claims reached Allocated before the delete, so it never gets here with a claim that was
 	// never real. It does not assert they are still here: one already gone is stamped by the
 	// first poll that fails to see it, the same rule every other name follows.
 	for _, pod := range podNames {
@@ -608,8 +608,8 @@ func reportBatchSync(n int, s syncSamples) {
 	_, _ = fmt.Fprintf(GinkgoWriter, "  Pods bound to %-22s %s\n", fakeVirtualNode, stageLine(s.bound, n))
 	_, _ = fmt.Fprintf(GinkgoWriter, "  Pods Ready                           %s\n", stageLine(s.ready, n))
 	_, _ = fmt.Fprintf(GinkgoWriter, "  placement (Pod created → bound)      %s\n", spreadLine(s.placement))
-	_, _ = fmt.Fprintf(GinkgoWriter, "  NodeClaims Bound                     %s\n", stageLine(s.claims, n))
-	_, _ = fmt.Fprintf(GinkgoWriter, "  provisioning (NC created → Bound)    %s\n", spreadLine(s.provision))
+	_, _ = fmt.Fprintf(GinkgoWriter, "  NodeClaims Allocated                 %s\n", stageLine(s.claims, n))
+	_, _ = fmt.Fprintf(GinkgoWriter, "  provisioning (NC → Allocated)        %s\n", spreadLine(s.provision))
 	if len(s.bound) == n && s.bound[n-1] > 0 {
 		_, _ = fmt.Fprintf(GinkgoWriter, "  throughput                           %.1f workloads/s\n",
 			float64(n)/s.bound[n-1].Seconds())

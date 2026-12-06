@@ -38,7 +38,7 @@ export const ToneIcon = ({ tone, size = 16 }: { tone: Tone; size?: number }) => 
 
 const PHASE_TONES: Record<string, Tone> = {
   Provisioning: "progress",
-  Bound: "good",
+  Allocated: "good",
   // Winding down, not in progress: grey, as the phase bars draw it.
   Terminating: "neutral",
   Terminated: "neutral",

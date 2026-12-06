@@ -148,18 +148,18 @@ func TestRecordWindow_Attribution(t *testing.T) {
 	withAttribution(t, "example.com/org-id", "example.com/team-id")
 
 	l := Labels{Provider: "modal", Accelerator: "H100", AcceleratorCount: 1}
-	RecordWindow(l, "Bound", map[string]string{"example.com/org-id": "acme", "example.com/team-id": "ml"}, 3.95)
-	RecordWindow(l, "Bound", map[string]string{"example.com/org-id": "acme"}, 1.05)
-	RecordWindow(l, "Bound", nil, 0.5)
+	RecordWindow(l, "Allocated", map[string]string{"example.com/org-id": "acme", "example.com/team-id": "ml"}, 3.95)
+	RecordWindow(l, "Allocated", map[string]string{"example.com/org-id": "acme"}, 1.05)
+	RecordWindow(l, "Allocated", nil, 0.5)
 
 	// The exposition format is line-oriented, so these cannot be wrapped.
 	//nolint:lll
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",example_com_org_id="acme",example_com_team_id="ml",phase="Bound",provider="modal",region="none"} 3.95
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",example_com_org_id="acme",example_com_team_id="none",phase="Bound",provider="modal",region="none"} 1.05
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",example_com_org_id="none",example_com_team_id="none",phase="Bound",provider="modal",region="none"} 0.5
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",example_com_org_id="acme",example_com_team_id="ml",phase="Allocated",provider="modal",region="none"} 3.95
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",example_com_org_id="acme",example_com_team_id="none",phase="Allocated",provider="modal",region="none"} 1.05
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",example_com_org_id="none",example_com_team_id="none",phase="Allocated",provider="modal",region="none"} 0.5
 `
 	if err := testutil.CollectAndCompare(CostTotal, strings.NewReader(want)); err != nil {
 		t.Fatal(err)
@@ -172,8 +172,8 @@ func TestRecordWindow_AttributionIsKeyedNotPositional(t *testing.T) {
 	withAttribution(t, "example.com/org-id", "example.com/team-id")
 
 	l := Labels{Provider: "modal"}
-	RecordWindow(l, "Bound", map[string]string{"example.com/team-id": "ml", "example.com/org-id": "acme"}, 1)
-	RecordWindow(l, "Bound", map[string]string{"example.com/org-id": "acme", "example.com/team-id": "ml"}, 1)
+	RecordWindow(l, "Allocated", map[string]string{"example.com/team-id": "ml", "example.com/org-id": "acme"}, 1)
+	RecordWindow(l, "Allocated", map[string]string{"example.com/org-id": "acme", "example.com/team-id": "ml"}, 1)
 
 	if n := testutil.CollectAndCount(CostTotal); n != 1 {
 		t.Fatalf("collected %d series, want 1 — the same pair rendered two ways", n)
@@ -188,14 +188,14 @@ func TestNoteSeries_WarnsWithoutCapping(t *testing.T) {
 
 	l := Labels{Provider: "modal"}
 	for i := range costSeriesWarnThreshold + 10 {
-		RecordWindow(l, "Bound", map[string]string{"org_id": strconv.Itoa(i)}, 1)
+		RecordWindow(l, "Allocated", map[string]string{"org_id": strconv.Itoa(i)}, 1)
 	}
 
 	if n := testutil.CollectAndCount(CostTotal); n != costSeriesWarnThreshold+10 {
 		t.Fatalf("collected %d series, want %d — nothing may be merged away", n, costSeriesWarnThreshold+10)
 	}
 	if got := testutil.ToFloat64(CostTotal.WithLabelValues(
-		"modal", "none", "none", "none", "none", "Bound", "0")); got != 1 {
+		"modal", "none", "none", "none", "none", "Allocated", "0")); got != 1 {
 		t.Fatalf("the first tenant's series holds %v, want 1 — its attribution was rewritten", got)
 	}
 
@@ -214,7 +214,7 @@ func TestNoteSeries_WarnsWithoutCapping(t *testing.T) {
 func TestNoteSeries_QuietWithoutAttribution(t *testing.T) {
 	configureCost(nil)
 
-	RecordWindow(Labels{Provider: "modal"}, "Bound", map[string]string{"org_id": "acme"}, 1)
+	RecordWindow(Labels{Provider: "modal"}, "Allocated", map[string]string{"org_id": "acme"}, 1)
 
 	costSeriesMu.Lock()
 	defer costSeriesMu.Unlock()
@@ -229,7 +229,7 @@ func TestRecordWindow_IgnoresStampsWhenUnconfigured(t *testing.T) {
 	CostTotal.Reset()
 
 	for _, p := range []string{"modal", "aws", "runpod"} {
-		RecordWindow(Labels{Provider: p}, "Bound", map[string]string{"org_id": "ignored"}, 1)
+		RecordWindow(Labels{Provider: p}, "Allocated", map[string]string{"org_id": "ignored"}, 1)
 	}
 
 	if n := testutil.CollectAndCount(CostTotal); n != 3 {

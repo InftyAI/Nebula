@@ -83,7 +83,7 @@ export interface Instance {
   costSource?: "catalog" | "opencost";
   estimatedCostUSD: number;
   created: string;
-  provisionedAt?: string;
+  allocatedAt?: string;
   costLabels?: Record<string, string>;
 }
 
@@ -94,7 +94,7 @@ export interface PoolProvider {
 }
 
 export interface Pool {
-  bound: number;
+  allocated: number;
   waiting: number;
   name: string;
   providers: PoolProvider[];

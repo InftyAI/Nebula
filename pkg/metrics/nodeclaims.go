@@ -34,7 +34,7 @@ type NodeClaimCount struct {
 }
 
 const nodeClaimsHelp = "NodeClaims by provider, region, capacity type, accelerator type, accelerator count " +
-	"and phase. Bound claims hold an instance; Provisioning may not have one yet, Terminating may have " +
+	"and phase. Allocated claims hold an instance; Provisioning may not have one yet, Terminating may have " +
 	"released it, and Terminated has none."
 
 var nodeClaimsDesc = prometheus.NewDesc("nebula_nodeclaims", nodeClaimsHelp, withExtra("phase"), nil)

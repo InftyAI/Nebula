@@ -252,15 +252,15 @@ func TestReconcile_AddsFinalizerBeforePlacing(t *testing.T) {
 	if !hasFinalizer(got) {
 		t.Fatal("expected terminate finalizer to be added on first reconcile")
 	}
-	// Phase must NOT yet be Bound: the finalizer-add reconcile returns early.
-	if got.Status.Phase == nebulav1alpha1.NodeClaimBound {
-		t.Fatal("must not mark Bound in the same reconcile that adds the finalizer")
+	// Phase must NOT yet be Allocated: the finalizer-add reconcile returns early.
+	if got.Status.Phase == nebulav1alpha1.NodeClaimAllocated {
+		t.Fatal("must not mark Allocated in the same reconcile that adds the finalizer")
 	}
 }
 
 func TestReconcile_MarksBoundWhenPodPresent(t *testing.T) {
 	// With the finalizer already present and the served Pod alive, the claim is
-	// marked Bound (the durable guard) and nothing is torn down.
+	// marked Allocated (the durable guard) and nothing is torn down.
 	pod := newPod("p1", "default", "uid-1", corev1.PodRunning)
 	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
 	r, c := newClaimReconciler(t, []client.Object{pod, claim})
@@ -268,8 +268,8 @@ func TestReconcile_MarksBoundWhenPodPresent(t *testing.T) {
 	reconcileClaim(t, r, "c1")
 
 	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimBound {
-		t.Fatalf("expected phase Bound, got %q", got.Status.Phase)
+	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
+		t.Fatalf("expected phase Allocated, got %q", got.Status.Phase)
 	}
 	if !got.DeletionTimestamp.IsZero() {
 		t.Fatal("must not delete a claim whose Pod is present")
@@ -278,7 +278,7 @@ func TestReconcile_MarksBoundWhenPodPresent(t *testing.T) {
 
 func TestReconcile_PendingPodDoesNotMarkBound(t *testing.T) {
 	// A served Pod that exists but is still provisioning (PodPending) must NOT
-	// flip the claim to Bound — Bound is the teardown guard, earned only once the
+	// flip the claim to Allocated — Allocated is the teardown guard, earned only once the
 	// instance is actually running. The instance id is still captured early.
 	pod := newPod("p1", "default", "uid-1", corev1.PodPending)
 	withInstanceID(pod, "inst-1")
@@ -288,8 +288,8 @@ func TestReconcile_PendingPodDoesNotMarkBound(t *testing.T) {
 	reconcileClaim(t, r, "c1")
 
 	got := getClaim(t, c, "c1")
-	if got.Status.Phase == nebulav1alpha1.NodeClaimBound {
-		t.Fatal("must not mark Bound while the Pod is still provisioning")
+	if got.Status.Phase == nebulav1alpha1.NodeClaimAllocated {
+		t.Fatal("must not mark Allocated while the Pod is still provisioning")
 	}
 	if got.Status.Phase != nebulav1alpha1.NodeClaimProvisioning {
 		t.Fatalf("expected phase Provisioning, got %q", got.Status.Phase)
@@ -304,7 +304,7 @@ func TestReconcile_BootingPodEarnsBound(t *testing.T) {
 	// and is booting (e.g. EC2 running but <2/2 checks, or a Modal sandbox whose
 	// readiness probe has not passed). vnode stamps that reason only for an instance
 	// it observed in the provider's List, so it is positive evidence of existence —
-	// and existence, not readiness, is what the claim tracks. It must earn Bound: the
+	// and existence, not readiness, is what the claim tracks. It must earn Allocated: the
 	// box is real and billable, so if its Pod later vanishes it has to be reclaimed
 	// immediately rather than waiting out the grace window.
 	pod := newPod("p1", "default", "uid-1", corev1.PodPending)
@@ -316,8 +316,8 @@ func TestReconcile_BootingPodEarnsBound(t *testing.T) {
 	reconcileClaim(t, r, "c1")
 
 	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimBound {
-		t.Fatalf("expected phase Bound for a booting instance, got %q", got.Status.Phase)
+	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
+		t.Fatalf("expected phase Allocated for a booting instance, got %q", got.Status.Phase)
 	}
 	if got.Status.InstanceID != "inst-1" {
 		t.Fatalf("expected instance id captured, got %q", got.Status.InstanceID)
@@ -331,7 +331,7 @@ func TestReconcile_BootingPodGoneIsTornDownWithoutGrace(t *testing.T) {
 	// Initializing, which did not earn the guard, so a real billable GPU box was left
 	// running behind the cache-lag grace window.
 	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
-	claim.Status.Phase = nebulav1alpha1.NodeClaimBound // earned while booting
+	claim.Status.Phase = nebulav1alpha1.NodeClaimAllocated // earned while booting
 	prov := &fakeProvider{
 		name: "fake",
 		list: []provider.Instance{{ID: "inst-1", ClaimName: "default-p1"}},
@@ -348,15 +348,15 @@ func TestReconcile_BootingPodGoneIsTornDownWithoutGrace(t *testing.T) {
 	}
 }
 
-func TestReconcile_BoundClaimDoesNotDowngradeOnStatusFlap(t *testing.T) {
-	// A claim already Bound whose Pod briefly drops back to Pending (a status-check
-	// flap surfacing as reason Initializing) must NOT downgrade: Bound is the durable
+func TestReconcile_AllocatedClaimDoesNotDowngradeOnStatusFlap(t *testing.T) {
+	// A claim already Allocated whose Pod briefly drops back to Pending (a status-check
+	// flap surfacing as reason Initializing) must NOT downgrade: Allocated is the durable
 	// teardown guard, and losing it would make a later disappearance read as cache
-	// lag and skip teardown. The phase holds at Bound.
+	// lag and skip teardown. The phase holds at Allocated.
 	pod := newPod("p1", "default", "uid-1", corev1.PodPending)
 	pod.Status.Reason = podReasonInitializing
 	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
-	claim.Status.Phase = nebulav1alpha1.NodeClaimBound
+	claim.Status.Phase = nebulav1alpha1.NodeClaimAllocated
 	prov := &fakeProvider{
 		name: "fake",
 		list: []provider.Instance{{ID: "inst-1", ClaimName: "default-p1"}},
@@ -366,13 +366,45 @@ func TestReconcile_BoundClaimDoesNotDowngradeOnStatusFlap(t *testing.T) {
 	reconcileClaim(t, r, "c1")
 
 	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimBound {
-		t.Fatalf("Bound must not downgrade on a transient flap, got %q", got.Status.Phase)
+	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
+		t.Fatalf("Allocated must not downgrade on a transient flap, got %q", got.Status.Phase)
 	}
 }
 
-func TestReconcile_RecordsInstanceIDOnBound(t *testing.T) {
-	// When the served Pod is running, the claim is marked Bound AND its
+func TestReconcile_MigratesDeprecatedBoundClaim(t *testing.T) {
+	// A claim written before the rename. Its Pod is Pending with no Initializing reason,
+	// which on its own reads as Provisioning: unless the migration runs before the hold,
+	// the claim would lose its teardown guard.
+	pod := newPod("p1", "default", "uid-1", corev1.PodPending)
+	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
+	at := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+	claim.Status.Phase = nebulav1alpha1.NodeClaimBoundDeprecated
+	claim.Status.ProvisionedAt = &at
+	r, c := newClaimReconciler(t, []client.Object{pod, claim})
+
+	reconcileClaim(t, r, "c1")
+
+	got := getClaim(t, c, "c1")
+	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
+		t.Fatalf("expected phase Allocated, got %q", got.Status.Phase)
+	}
+	// ProvisionedAt is kept: a rolled-back manager bills teardown only while it is set.
+	if got.Status.AllocatedAt == nil || !got.Status.AllocatedAt.Equal(&at) ||
+		got.Status.ProvisionedAt == nil || !got.Status.ProvisionedAt.Equal(&at) {
+		t.Fatalf("allocatedAt %v provisionedAt %v, want both %v",
+			got.Status.AllocatedAt, got.Status.ProvisionedAt, at)
+	}
+
+	// Migrated once: the next pass has nothing to write.
+	rv := got.ResourceVersion
+	reconcileClaim(t, r, "c1")
+	if again := getClaim(t, c, "c1"); again.ResourceVersion != rv {
+		t.Fatalf("a migrated claim was written again (resourceVersion %s -> %s)", rv, again.ResourceVersion)
+	}
+}
+
+func TestReconcile_RecordsInstanceIDOnAllocated(t *testing.T) {
+	// When the served Pod is running, the claim is marked Allocated AND its
 	// status.InstanceID is copied off the Pod annotation VK stamped, so the teardown
 	// backstop can reclaim the instance even if VK forgets the id. No provider is
 	// registered here on purpose: the id must come from the Pod, not from a List.
@@ -384,8 +416,8 @@ func TestReconcile_RecordsInstanceIDOnBound(t *testing.T) {
 	reconcileClaim(t, r, "c1")
 
 	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimBound {
-		t.Fatalf("expected phase Bound, got %q", got.Status.Phase)
+	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
+		t.Fatalf("expected phase Allocated, got %q", got.Status.Phase)
 	}
 	if got.Status.InstanceID != "inst-1" {
 		t.Fatalf("expected status.InstanceID recorded as inst-1, got %q", got.Status.InstanceID)
@@ -395,11 +427,11 @@ func TestReconcile_RecordsInstanceIDOnBound(t *testing.T) {
 func TestReconcile_TerminalPodMarksTerminated(t *testing.T) {
 	// A served Pod that has reached a terminal phase (VK reports the external
 	// instance gone) must move the claim to Terminated rather than wedge it at
-	// Bound. The claim is NOT deleted — its Pod still exists (restartPolicy:
+	// Allocated. The claim is NOT deleted — its Pod still exists (restartPolicy:
 	// Never leaves it around), and the instance is already gone.
 	pod := newPod("p1", "default", "uid-1", corev1.PodFailed)
 	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
-	claim.Status.Phase = nebulav1alpha1.NodeClaimBound
+	claim.Status.Phase = nebulav1alpha1.NodeClaimAllocated
 	prov := &fakeProvider{name: "fake"} // instance already gone from List
 	r, c := newClaimReconciler(t, []client.Object{pod, claim}, prov)
 
@@ -414,12 +446,12 @@ func TestReconcile_TerminalPodMarksTerminated(t *testing.T) {
 	}
 }
 
-func TestReconcile_BoundClaimWithGonePodSelfDeletes(t *testing.T) {
-	// A claim we previously observed Bound, whose Pod has since vanished, is a
+func TestReconcile_AllocatedClaimWithGonePodSelfDeletes(t *testing.T) {
+	// A claim we previously observed Allocated, whose Pod has since vanished, is a
 	// real teardown: the claim self-deletes (a finalizer keeps it around for the
 	// backstop rather than dropping it immediately).
 	claim := newClaim("c1", "gone", "default", "uid-1", "fake")
-	claim.Status.Phase = nebulav1alpha1.NodeClaimBound
+	claim.Status.Phase = nebulav1alpha1.NodeClaimAllocated
 	prov := &fakeProvider{name: "fake"}
 	r, c := newClaimReconciler(t, []client.Object{claim}, prov)
 
@@ -427,7 +459,7 @@ func TestReconcile_BoundClaimWithGonePodSelfDeletes(t *testing.T) {
 
 	got := getClaim(t, c, "c1")
 	if got.DeletionTimestamp.IsZero() {
-		t.Fatal("expected a Bound claim with a gone Pod to be deleted")
+		t.Fatal("expected a Allocated claim with a gone Pod to be deleted")
 	}
 }
 
@@ -452,7 +484,7 @@ func TestReconcile_ProvisioningPodGoneDeletesWithoutGrace(t *testing.T) {
 }
 
 func TestReconcile_NeverObservedPodWaitsForGrace(t *testing.T) {
-	// A claim that never reached Bound and whose Pod is absent is treated as
+	// A claim that never reached Allocated and whose Pod is absent is treated as
 	// possible cache lag within the grace window: requeue, do NOT delete.
 	claim := newClaim("c1", "pending", "default", "uid-1", "fake")
 	claim.CreationTimestamp = metav1.NewTime(time.Now())

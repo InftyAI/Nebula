@@ -124,11 +124,11 @@ func (r *NodePoolReconciler) validate(pool *nebulav1alpha1.NodePool) (reason, ms
 // live placement picture — so it is fully recomputed each reconcile rather than
 // incremented, which keeps it correct after missed events.
 //
-// "Placed" is a claim with an instance at the provider (phase Bound). That counts
+// "Placed" is a claim with an instance at the provider (phase Allocated). That counts
 // a BOOTING instance as placed, which is the intent: this is a capacity picture,
 // and an instance still coming up already occupies quota and already bills. The
 // claim does not mirror the Pod's finer runtime status (the Pod is the source of
-// truth for readiness), so Bound is the claim-level signal that an instance exists
+// truth for readiness), so Allocated is the claim-level signal that an instance exists
 // for the workload.
 func (r *NodePoolReconciler) refreshPlaced(ctx context.Context, pool *nebulav1alpha1.NodePool) error {
 	var claims nebulav1alpha1.NodeClaimList
@@ -141,7 +141,7 @@ func (r *NodePoolReconciler) refreshPlaced(ctx context.Context, pool *nebulav1al
 		if nc.Spec.PoolRef != pool.Name {
 			continue
 		}
-		if nc.Status.Phase == nebulav1alpha1.NodeClaimBound {
+		if nc.Status.Phase == nebulav1alpha1.NodeClaimAllocated {
 			placed[nc.Spec.Provider]++
 		}
 	}

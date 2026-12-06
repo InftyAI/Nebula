@@ -45,20 +45,20 @@ import (
 )
 
 // billingClaim is a claim holding a priced instance, anchored ago in the past. A nil ago leaves
-// the anchor unset, i.e. never checkpointed — and with it ProvisionedAt, which is written in the
+// the anchor unset, i.e. never checkpointed — and with it AllocatedAt, which is written in the
 // same patch and so never exists without one.
 func billingClaim(name, price string, ago *time.Duration) *nebulav1alpha1.NodeClaim {
 	nc := &nebulav1alpha1.NodeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec:       nebulav1alpha1.NodeClaimSpec{Provider: "modal", Accelerator: "H100:1"},
 		Status: nebulav1alpha1.NodeClaimStatus{
-			Phase:           nebulav1alpha1.NodeClaimBound,
+			Phase:           nebulav1alpha1.NodeClaimAllocated,
 			PriceUSDPerHour: price,
 		},
 	}
 	if ago != nil {
 		at := metav1.Time{Time: time.Now().Add(-*ago).Truncate(time.Second)}
-		nc.Status.ProvisionedAt = &at
+		nc.Status.AllocatedAt = &at
 		nc.Status.LastAccruedAt = at.DeepCopy()
 	}
 	return nc
@@ -99,14 +99,14 @@ func ledger(t *testing.T, c client.Client, name string) (float64, *metav1.Time) 
 	return total, nc.Status.LastAccruedAt
 }
 
-// provisioned reads back the durable record that this claim ever billed.
-func provisioned(t *testing.T, c client.Client, name string) *metav1.Time {
+// allocated reads back the durable record that this claim ever billed.
+func allocated(t *testing.T, c client.Client, name string) *metav1.Time {
 	t.Helper()
 	var nc nebulav1alpha1.NodeClaim
 	if err := c.Get(context.Background(), client.ObjectKey{Name: name}, &nc); err != nil {
 		t.Fatalf("get claim %q: %v", name, err)
 	}
-	return nc.Status.ProvisionedAt
+	return nc.Status.AllocatedAt
 }
 
 // booked is the dollars the cost counter holds across every series.
@@ -155,7 +155,7 @@ func TestCostAccrual_ChargesEveryClaimOfAWideFleet(t *testing.T) {
 	fleet := make([]*nebulav1alpha1.NodeClaim, 0, fleetSize)
 	for i := range fleetSize {
 		nc := billingClaim(fmt.Sprintf("bound-%d", i), "98.3200", &halfHour)
-		nc.Status.ProvisionedAt = start.DeepCopy()
+		nc.Status.AllocatedAt = start.DeepCopy()
 		nc.Status.LastAccruedAt = start.DeepCopy()
 		fleet = append(fleet, nc)
 	}
@@ -247,8 +247,8 @@ func TestCostAccrual_ChargesCheapClaimsAtTheirRealRate(t *testing.T) {
 }
 
 // A billable claim with no anchor is left entirely alone: the window before this tick has an
-// unknown length, so charging it would invent spend, and opening one would have to invent
-// ProvisionedAt too — the field that decides whether teardown is billable. stampAccrualStart is
+// unknown length, so charging it would invent spend, and opening one would also make a teardown
+// billable that never billed (see billingRate). stampAccrualStart is
 // the only opener; nothing here may quietly become a second one.
 func TestCostAccrual_LeavesAnUnanchoredClaimAlone(t *testing.T) {
 	a, c := newAccrual(t, billingClaim("bound", "98.3200", nil))
@@ -264,8 +264,8 @@ func TestCostAccrual_LeavesAnUnanchoredClaimAlone(t *testing.T) {
 	if anchor != nil {
 		t.Fatalf("an anchor was opened outside markPhase: %v", anchor)
 	}
-	if at := provisioned(t, c, "bound"); at != nil {
-		t.Fatalf("status.provisionedAt %v was invented from a tick", at)
+	if at := allocated(t, c, "bound"); at != nil {
+		t.Fatalf("status.allocatedAt %v was invented from a tick", at)
 	}
 	if n := testutil.CollectAndCount(metrics.CostTotal); n != 0 {
 		t.Fatalf("collected %d series, want 0 — nothing was charged", n)
@@ -286,14 +286,14 @@ func TestCostAccrual_SkipsNonBilling(t *testing.T) {
 		// The instance is gone; the claim lingers only as a ledger.
 		unbilled("terminated", "3.9500", nebulav1alpha1.NodeClaimTerminated),
 		unbilled("no-phase", "3.9500", ""),
-		// Bound but UNPRICED (no Pricer, or no catalog row) — not free.
-		unbilled("unpriced", "", nebulav1alpha1.NodeClaimBound),
-		unbilled("malformed", "cheap", nebulav1alpha1.NodeClaimBound),
-		unbilled("nonpositive", "0.0000", nebulav1alpha1.NodeClaimBound),
+		// Allocated but UNPRICED (no Pricer, or no catalog row) — not free.
+		unbilled("unpriced", "", nebulav1alpha1.NodeClaimAllocated),
+		unbilled("malformed", "cheap", nebulav1alpha1.NodeClaimAllocated),
+		unbilled("nonpositive", "0.0000", nebulav1alpha1.NodeClaimAllocated),
 		// ParseFloat reads these as valid floats and they outrank every ordering check, so
 		// without an explicit test the guard against them is one refactor from vanishing.
-		unbilled("nan", "NaN", nebulav1alpha1.NodeClaimBound),
-		unbilled("inf", "+Inf", nebulav1alpha1.NodeClaimBound),
+		unbilled("nan", "NaN", nebulav1alpha1.NodeClaimAllocated),
+		unbilled("inf", "+Inf", nebulav1alpha1.NodeClaimAllocated),
 	}
 	a, c := newAccrual(t, claims...)
 
@@ -325,8 +325,8 @@ func TestCostAccrual_TerminatingWithoutAWindowNeverStarts(t *testing.T) {
 		t.Fatalf("an accrual window was opened in Terminating (anchor %v); nothing here ever held "+
 			"an instance", anchor)
 	}
-	if at := provisioned(t, c, "terminating"); at != nil {
-		t.Fatalf("status.provisionedAt %v on a claim that never billed", at)
+	if at := allocated(t, c, "terminating"); at != nil {
+		t.Fatalf("status.allocatedAt %v on a claim that never billed", at)
 	}
 	if total != 0 {
 		t.Fatalf("status.estimatedCostUSD %v, want 0", total)
@@ -562,7 +562,7 @@ func TestCostAccrual_BooksAgainstTheCandidate(t *testing.T) {
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="Spot",phase="Bound",provider="modal",region="us-east-1"} 10
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="Spot",phase="Allocated",provider="modal",region="us-east-1"} 10
 `
 	if err := testutil.CollectAndCompare(metrics.CostTotal, strings.NewReader(want)); err != nil {
 		t.Fatal(err)
@@ -642,7 +642,7 @@ func TestCostAccrual_BooksAttribution(t *testing.T) {
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",example_com_org_id="acme",phase="Bound",provider="modal",region="none"} 10
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",example_com_org_id="acme",phase="Allocated",provider="modal",region="none"} 10
 `
 	if err := testutil.CollectAndCompare(metrics.CostTotal, strings.NewReader(want)); err != nil {
 		t.Fatal(err)
@@ -694,14 +694,14 @@ func TestMarkPhase_StampsAttributionThatIsThenBooked(t *testing.T) {
 		t.Fatalf("%d status writes, want 1 — the attribution and the anchor must ride one patch", writes)
 	}
 	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimBound || got.Status.PriceUSDPerHour != "10.0000" {
-		t.Fatalf("phase %q price %q, want Bound / 10.0000", got.Status.Phase, got.Status.PriceUSDPerHour)
+	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated || got.Status.PriceUSDPerHour != "10.0000" {
+		t.Fatalf("phase %q price %q, want Allocated / 10.0000", got.Status.Phase, got.Status.PriceUSDPerHour)
 	}
 	want := map[string]string{"example.com/org-id": "acme"}
 	if !reflect.DeepEqual(got.Status.CostLabels, want) {
 		t.Fatalf("status.costLabels = %v, want %v", got.Status.CostLabels, want)
 	}
-	// The anchor opens only once the claim is Bound AND priced, so its presence is also the
+	// The anchor opens only once the claim is Allocated AND priced, so its presence is also the
 	// evidence that stampAccrualStart ran after the two calls it reads — not before them.
 	if got.Status.LastAccruedAt == nil {
 		t.Fatal("no accrual anchor was opened; the window before the first checkpoint is lost")
@@ -729,7 +729,7 @@ func TestMarkPhase_StampsAttributionThatIsThenBooked(t *testing.T) {
 	wantSeries := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Bound",provider="fake",region="us-east-1"} 10
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Allocated",provider="fake",region="us-east-1"} 10
 nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Terminated",provider="fake",region="us-east-1"} 0
 nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Terminating",provider="fake",region="us-east-1"} 0
 `
@@ -802,7 +802,7 @@ func TestMarkPhase_SeedsBaseline(t *testing.T) {
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Bound",provider="fake",region="us-east-1"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Allocated",provider="fake",region="us-east-1"} 0
 nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Terminated",provider="fake",region="us-east-1"} 0
 nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Terminating",provider="fake",region="us-east-1"} 0
 `
@@ -860,13 +860,13 @@ func TestSeedClaimBaseline(t *testing.T) {
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Bound",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Allocated",provider="modal",region="none"} 0
 nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Terminated",provider="modal",region="none"} 0
 nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Terminating",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Bound",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Allocated",provider="modal",region="none"} 0
 nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Terminated",provider="modal",region="none"} 0
 nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Terminating",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Bound",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Allocated",provider="modal",region="none"} 0
 nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Terminated",provider="modal",region="none"} 0
 nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Terminating",provider="modal",region="none"} 0
 `
@@ -912,19 +912,22 @@ func TestStampAccrualStart(t *testing.T) {
 				if tc.claim.Status.LastAccruedAt != before {
 					t.Fatal("the anchor was rewritten")
 				}
-				// Nothing may record that this claim started billing when it did not: billingRate
-				// reads ProvisionedAt to decide whether teardown is chargeable.
-				if before == nil && tc.claim.Status.ProvisionedAt != nil {
-					t.Fatalf("status.provisionedAt %v on a claim that opened no window",
-						tc.claim.Status.ProvisionedAt)
+				// Nothing may record that this claim started billing when it did not.
+				if before == nil && tc.claim.Status.AllocatedAt != nil {
+					t.Fatalf("status.allocatedAt %v on a claim that opened no window",
+						tc.claim.Status.AllocatedAt)
 				}
 				return
 			}
-			// The pair, at one instant: an anchor without ProvisionedAt has its teardown refused as
-			// never-billed, and the two are only comparable because they come from one patch.
-			at, start := tc.claim.Status.LastAccruedAt, tc.claim.Status.ProvisionedAt
+			// The pair, at one instant: the dashboard's cost clock starts at AllocatedAt, so it
+			// must match where accrual started.
+			at, start := tc.claim.Status.LastAccruedAt, tc.claim.Status.AllocatedAt
 			if start == nil || !start.Equal(at) {
-				t.Fatalf("status.provisionedAt %v, want the anchor's %v", start, at)
+				t.Fatalf("status.allocatedAt %v, want the anchor's %v", start, at)
+			}
+			// And the deprecated name too, which a rolled-back manager's teardown billing needs.
+			if old := tc.claim.Status.ProvisionedAt; old == nil || !old.Equal(at) {
+				t.Fatalf("status.provisionedAt %v, want the anchor's %v", old, at)
 			}
 		})
 	}
@@ -933,8 +936,8 @@ func TestStampAccrualStart(t *testing.T) {
 // Deleting a claim that never got capacity must cost nothing, through the real reconcile.
 //
 // The path that made this a leak is not obvious from either half: a Provisioning claim is not
-// billable, but deleting its Pod promotes it straight past Bound to Terminating (desiredPhase
-// checks the deletion before the Bound hold), and Terminating IS billable — so the same patch
+// billable, but deleting its Pod promotes it straight past Allocated to Terminating (desiredPhase
+// checks the deletion before the Allocated hold), and Terminating IS billable — so the same patch
 // opened the claim's first accrual window, and teardown was then charged at the full GPU rate for
 // an instance that never existed.
 func TestMarkPhase_TerminatingAProvisioningClaimOpensNoWindow(t *testing.T) {

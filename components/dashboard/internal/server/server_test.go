@@ -54,7 +54,7 @@ func newServer(t *testing.T, promHandler http.HandlerFunc) *Server {
 		&nebulav1alpha1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{Name: "nc-a"},
 			Spec:       nebulav1alpha1.NodeClaimSpec{Provider: "aws"},
-			Status:     nebulav1alpha1.NodeClaimStatus{Phase: nebulav1alpha1.NodeClaimBound, PriceUSDPerHour: "24"},
+			Status:     nebulav1alpha1.NodeClaimStatus{Phase: nebulav1alpha1.NodeClaimAllocated, PriceUSDPerHour: "24"},
 		},
 		&corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "nebula", Namespace: "ns", Labels: map[string]string{names.EnabledLabel: "true"}},
