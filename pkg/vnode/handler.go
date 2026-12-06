@@ -395,9 +395,8 @@ func (h *Handler) CreatePod(ctx context.Context, pod *corev1.Pod) error {
 		// VK's own accounting — not for a retry, which the store below suppresses.
 		h.markStatus(pod, corev1.PodFailed, reasonProvisionFailed, err.Error())
 		// Stored to SUPPRESS the create: tracked means GetPod returns non-nil, so VK takes the
-		// update branch instead of provisioning again.
-		//
-		// Safe only because Pod with empty instanceID will be terminated on the next poll tick.
+		// update branch instead of provisioning again. The entry leaves with the Pod (see
+		// DeletePod), which the placement controller reaps.
 		h.store(pod, claim, "", nil)
 		h.emit(pod)
 		return err
