@@ -423,18 +423,18 @@ func (h *Handler) CreatePod(ctx context.Context, pod *corev1.Pod) error {
 	setInstanceID(pod, res.InstanceID)
 	h.store(pod, claim, res.InstanceID, place)
 
-	// The fast path for the claim's facts. The next poll tick records the same from List, so a
-	// failed write here costs a tick, never the id.
-	if err := h.recordClaim(ctx, nc, res.InstanceID, res.Reserved); err != nil {
-		log.Info("could not record the instance on its NodeClaim; the next poll tick will", "error", err.Error())
-	}
-
 	// The TOKEN cannot ride the Pod (readable with `get pod`, unencrypted in etcd), so it
 	// gets its own write — the only place it exists, since the provider mints it once and
 	// cannot re-read it. After store and before emit, so a tracked pod is never visible
 	// without its credential. It does not gate the status: a Pod that provisioned is
 	// reported provisioned even if the Secret write failed.
 	h.persistCredential(ctx, pod, res.ConnectURL, res.ConnectToken)
+
+	// The fast path for the claim's facts, after the credential: that write is one-shot, and a
+	// slow patch here must not spend its deadline. The next poll tick records the same from List.
+	if err := h.recordClaim(ctx, nc, res.InstanceID, res.Reserved); err != nil {
+		log.Info("could not record the instance on its NodeClaim; the next poll tick will", "error", err.Error())
+	}
 
 	h.emit(pod)
 	return nil
