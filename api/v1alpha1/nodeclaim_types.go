@@ -93,10 +93,10 @@ const (
 	// billable instance behind the grace window whenever its Pod vanished mid-boot.
 	// That state is now Allocated; readiness lives on the Pod alone.
 	//
-	// NodeClaimAllocated: an external instance EXISTS at the provider and its GPU is
-	// committed. This is the durable guard the backstop trusts — an Allocated claim whose
-	// Pod later disappears is a real teardown, not cache lag, so it is reclaimed
-	// immediately instead of after the grace window.
+	// NodeClaimAllocated: an external instance EXISTS at the provider. This is the durable
+	// guard the backstop trusts — an Allocated claim whose Pod later disappears is a real
+	// teardown, not cache lag, so it is reclaimed immediately instead of after the
+	// grace window.
 	//
 	// Existence, NOT readiness: a booting instance (EC2 "pending", or running with its
 	// 2/2 checks outstanding; a Modal sandbox whose probe has not passed) is Allocated,
