@@ -185,8 +185,8 @@ func (a *CostAccrual) accrue(ctx context.Context, nc *nebulav1alpha1.NodeClaim) 
 	now := a.now().Truncate(time.Second)
 
 	// No anchor: nothing is counting yet, and this loop is deliberately not what starts it.
-	// stampAccrualStart is the only opener, and it rides the patch that makes a claim Allocated —
-	// markPhase being the only writer of status.phase, and one that requeues if that patch fails,
+	// stampAccrualStart is the only opener: markPhase runs it on the reconcile that first sees a
+	// claim Allocated, which the virtual kubelet's write triggers, and requeues if its patch fails,
 	// so a billable claim reaching this line without an anchor has no path left to produce it.
 	// Opening one here would also bill a teardown that never billed (see billingRate).
 	at := nc.Status.LastAccruedAt

@@ -11,15 +11,18 @@ provider.InstanceState        Pending | Running | Terminated | Failed
         |  pkg/vnode/status.go applyState
         v
 Pod.status                    phase + reason + Ready condition
-        |  internal/controller desiredPhase
+
+provider.InstanceState + Provision's answer
+        |  pkg/vnode recordInstance          (Allocated, instanceID)
+        |  internal/controller desiredPhase  (Provisioning, Terminating, Terminated, from the Pod)
         v
 NodeClaim.status.phase        Provisioning | Allocated | Terminating | Terminated
 ```
 
-The narrowing is the point. `InstanceState` is a closed four-value set so the
-control plane never branches on a provider name, and the NodeClaim reads only the
-Pod — never the provider — so there is exactly one place where provider vocabulary
-enters the system.
+The narrowing is the point. `InstanceState` is a closed set so the control plane never
+branches on a provider name, and both the Pod and the NodeClaim read it, never the
+adapter's own vocabulary. The claim takes from the Pod only what the Pod is the source
+of: that it was seen, and how it ended.
 
 - [Pod and NodeClaim status](#pod-and-nodeclaim-status)
 - [Provider mappings](#provider-mappings)
@@ -41,8 +44,8 @@ teardown.
 
 | Pod phase | reason | writer | instance exists? | claim phase |
 |---|---|---|---|---|
-| `Pending` | `Provisioning` | `CreatePod`, before `Provision` | no | `Provisioning` (grace applies) |
-| `Pending` | `Provisioning` | held, after an UNRESERVED `Provision` | yes, unreserved | `Provisioning` (grace applies) |
+| `Pending` | `Provisioning` | `CreatePod`, before `Provision` | no | `Provisioning` |
+| `Pending` | `Provisioning` | held, after an UNRESERVED `Provision` | yes, unreserved | `Provisioning` |
 | `Pending` | `Initializing` | `CreatePod`, after a RESERVED `Provision` | yes | `Allocated` |
 | `Pending` | `Initializing` | `applyState` ← `InstancePending` | yes | `Allocated` |
 | `Running` | `Running` | `applyState` ← `InstanceRunning` | yes | `Allocated` |
@@ -52,10 +55,11 @@ teardown.
 | `Failed` | `Terminated` | `applyState` ← `InstanceTerminated` | gone | `Terminated` |
 | `Succeeded` | `Terminated` | `DeletePod` | gone | `Terminated` |
 
-`Running` also sets `Ready=True`. A Pod carrying a `DeletionTimestamp` maps to
-`Terminating` from any non-terminal phase. When the served Pod is ABSENT: after
-`Allocated`/`Terminating`, the claim deletes itself and the terminate finalizer runs;
-before `Allocated`, it waits `placementGracePeriod` first.
+`Running` also sets `Ready=True`. The `Allocated` rows are the virtual kubelet's, written
+from the provider's answer rather than read off the Pod. A Pod carrying a
+`DeletionTimestamp` maps to `Terminating` from any non-terminal phase. When the served
+Pod is ABSENT: once the claim has any phase, it deletes itself and the terminate
+finalizer runs; before that, it waits `placementGracePeriod` first.
 
 The endpoint annotation is written on whichever path first knows the address, which
 differs by provider and is independent of phase. A provider that mints a connect URL
