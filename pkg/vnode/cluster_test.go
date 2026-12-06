@@ -152,3 +152,19 @@ func TestReconcileOnce_RecordsEveryClaimOfTheProvider(t *testing.T) {
 		t.Fatalf("ns-booting recorded %+v, want Allocated with i-b", b)
 	}
 }
+
+func TestReconcileOnce_ReadsClaimsBeforeList(t *testing.T) {
+	// A claim recreated while List is in flight must be patched from the copy read before List,
+	// whose resourceVersion then conflicts, never written the old incarnation's instance.
+	cluster := openCluster()
+	fp := &fakeProvider{}
+	fp.listHook = func() {
+		if cluster.claimsReads == 0 {
+			t.Error("List ran before the claims were read")
+		}
+	}
+	NewHandler(fp, nil, nil, cluster).reconcileOnce(context.Background())
+	if cluster.claimsReads != 1 {
+		t.Fatalf("%d claim reads per tick, want 1", cluster.claimsReads)
+	}
+}

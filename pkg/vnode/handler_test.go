@@ -209,12 +209,14 @@ type fakeCluster struct {
 	claimCalls int
 
 	// claims is what Claims lists; patched records every PatchClaimStatus, in order.
-	claims   []nebulav1alpha1.NodeClaim
-	patched  []*nebulav1alpha1.NodeClaim
-	patchErr error
+	claims      []nebulav1alpha1.NodeClaim
+	claimsReads int
+	patched     []*nebulav1alpha1.NodeClaim
+	patchErr    error
 }
 
 func (f *fakeCluster) Claims(context.Context, string) ([]nebulav1alpha1.NodeClaim, error) {
+	f.claimsReads++
 	if f.err != nil {
 		return nil, f.err
 	}

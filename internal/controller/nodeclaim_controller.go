@@ -333,10 +333,7 @@ func desiredPhase(nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) nebulav1alpha1.
 func (r *NodeClaimReconciler) markPhase(ctx context.Context, nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) error {
 	// First, so desiredPhase ranks a claim written before the rename by its new name.
 	changed := migrateDeprecatedStatus(nc)
-	if phase := desiredPhase(nc, pod); phase != "" {
-		nc.Status.Phase = phase
-		changed = true
-	}
+	phase := desiredPhase(nc, pod)
 	if nc.Status.TerminatingAt == nil && !pod.DeletionTimestamp.IsZero() {
 		nc.Status.TerminatingAt = deletionRequestedAt(pod)
 		changed = true
@@ -347,10 +344,15 @@ func (r *NodeClaimReconciler) markPhase(ctx context.Context, nc *nebulav1alpha1.
 	if stampCostLabels(nc, pod) {
 		changed = true
 	}
-	// Last, so it sees the phase and price the two calls above just set: the window opens the
-	// moment those make the claim chargeable — and in the same patch as the attribution above,
-	// so no window is ever charged before we know who to charge it to.
-	if stampAccrualStart(nc) {
+	// After the price and attribution, so no window is charged before we know who to charge it
+	// to, and BEFORE the phase moves on: the virtual kubelet records Allocated, and a Pod deleted
+	// before this reconcile would otherwise reach Terminating unanchored and bill no teardown. A
+	// finished Pod's instance is gone, so it opens nothing.
+	if phase != nebulav1alpha1.NodeClaimTerminated && stampAccrualStart(nc) {
+		changed = true
+	}
+	if phase != "" {
+		nc.Status.Phase = phase
 		changed = true
 	}
 	if changed {

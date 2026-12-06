@@ -702,6 +702,10 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 	h.mu.Lock()
 	listSeq := h.storeSeq
 	h.mu.Unlock()
+	// Before List, for the same reason as listSeq: a claim deleted and recreated while List is
+	// in flight then conflicts on its resourceVersion, instead of the new claim being written
+	// the old instance.
+	claims := h.claimsSnapshot(ctx)
 	instances, err := h.prov.List(ctx)
 	// The tick doubles as the credential probe: it runs on a cadence through the provider's
 	// auth path, so a token that dies mid-life shows up here every tick.
@@ -714,7 +718,7 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 	for _, inst := range instances {
 		byClaim[inst.ClaimName] = inst
 	}
-	h.recordClaims(ctx, byClaim)
+	h.recordClaims(ctx, claims, byClaim)
 
 	h.mu.Lock()
 	trackedCount := len(h.tracked)
@@ -816,20 +820,29 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 	}
 }
 
+// claimsSnapshot lists this provider's claims for recordClaims. Nil on error, which skips
+// recording for this tick rather than the whole tick.
+func (h *Handler) claimsSnapshot(ctx context.Context) []nebulav1alpha1.NodeClaim {
+	if h.cluster == nil {
+		return nil
+	}
+	claims, err := h.cluster.Claims(ctx, h.prov.Name())
+	if err != nil {
+		logf.FromContext(ctx).WithName("vnode-poll").WithValues("provider", h.prov.Name()).
+			Error(err, "cannot list NodeClaims; their instance facts will not advance this tick")
+		return nil
+	}
+	return claims
+}
+
 // recordClaims carries this tick's List onto every claim of this provider, tracked or not:
 // the claim's instance facts come from the provider, and a claim can hold an instance its
 // Pod is not yet bound to. Only changes are written, so a steady fleet costs cache reads.
 // Failed writes are logged and redone next tick.
-func (h *Handler) recordClaims(ctx context.Context, byClaim map[string]provider.Instance) {
-	if h.cluster == nil {
-		return
-	}
+func (h *Handler) recordClaims(
+	ctx context.Context, claims []nebulav1alpha1.NodeClaim, byClaim map[string]provider.Instance,
+) {
 	log := logf.FromContext(ctx).WithName("vnode-poll").WithValues("provider", h.prov.Name())
-	claims, err := h.cluster.Claims(ctx, h.prov.Name())
-	if err != nil {
-		log.Error(err, "cannot list NodeClaims; their instance facts will not advance this tick")
-		return
-	}
 	for i := range claims {
 		inst, ok := byClaim[claims[i].Name]
 		if !ok {
