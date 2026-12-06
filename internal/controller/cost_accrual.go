@@ -300,7 +300,8 @@ func formatCost(usd float64) string {
 // returning whether it mutated the claim. The only opener — accrue moves an anchor but never
 // creates one — so a claim this misses bills nothing for its whole life, not merely late.
 //
-// AllocatedAt rides the same instant, so the dashboard's cost clock starts where accrual did.
+// AllocatedAt rides the same instant, so the dashboard's cost clock starts where accrual did, and
+// so does the deprecated ProvisionedAt (see its doc).
 func stampAccrualStart(nc *nebulav1alpha1.NodeClaim) bool {
 	if nc.Status.LastAccruedAt != nil {
 		return false
@@ -310,6 +311,7 @@ func stampAccrualStart(nc *nebulav1alpha1.NodeClaim) bool {
 	}
 	at := time.Now().Truncate(time.Second)
 	nc.Status.AllocatedAt = &metav1.Time{Time: at}
+	nc.Status.ProvisionedAt = &metav1.Time{Time: at}
 	nc.Status.LastAccruedAt = &metav1.Time{Time: at}
 	return true
 }

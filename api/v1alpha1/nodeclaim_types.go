@@ -183,9 +183,10 @@ type NodeClaimStatus struct {
 	// +optional
 	AllocatedAt *metav1.Time `json:"allocatedAt,omitempty"`
 
-	// ProvisionedAt is AllocatedAt's name before the rename, kept for one release so claims
-	// written earlier migrate: the NodeClaim controller moves it into AllocatedAt and clears it.
-	// Read AllocatedAt; remove this with NodeClaimBoundDeprecated.
+	// ProvisionedAt is AllocatedAt's name before the rename. For one release it is written
+	// alongside AllocatedAt and never cleared: a manager rolled back to before the rename bills a
+	// Terminating claim only while this is set. Read AllocatedAt; remove this with
+	// NodeClaimBoundDeprecated.
 	// +optional
 	ProvisionedAt *metav1.Time `json:"provisionedAt,omitempty"`
 

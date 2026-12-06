@@ -471,19 +471,17 @@ func (r *NodeClaimReconciler) recordPrice(ctx context.Context, nc *nebulav1alpha
 }
 
 // migrateDeprecatedStatus rewrites what a claim written before the Bound → Allocated rename
-// still carries: the phase, and ProvisionedAt into AllocatedAt. Returns whether it mutated the
-// claim. Remove it with NodeClaimBoundDeprecated.
+// still carries: the phase, and ProvisionedAt copied into AllocatedAt. ProvisionedAt is kept (see
+// its doc), so a migrated claim matches on the next pass and is written once. Returns whether it
+// mutated the claim. Remove it with NodeClaimBoundDeprecated.
 func migrateDeprecatedStatus(nc *nebulav1alpha1.NodeClaim) bool {
 	changed := false
 	if nc.Status.Phase == nebulav1alpha1.NodeClaimBoundDeprecated {
 		nc.Status.Phase = nebulav1alpha1.NodeClaimAllocated
 		changed = true
 	}
-	if nc.Status.ProvisionedAt != nil {
-		if nc.Status.AllocatedAt == nil {
-			nc.Status.AllocatedAt = nc.Status.ProvisionedAt
-		}
-		nc.Status.ProvisionedAt = nil
+	if nc.Status.ProvisionedAt != nil && nc.Status.AllocatedAt == nil {
+		nc.Status.AllocatedAt = nc.Status.ProvisionedAt.DeepCopy()
 		changed = true
 	}
 	return changed

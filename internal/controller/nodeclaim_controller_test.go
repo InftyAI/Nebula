@@ -388,9 +388,18 @@ func TestReconcile_MigratesDeprecatedBoundClaim(t *testing.T) {
 	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
 		t.Fatalf("expected phase Allocated, got %q", got.Status.Phase)
 	}
-	if got.Status.AllocatedAt == nil || !got.Status.AllocatedAt.Equal(&at) || got.Status.ProvisionedAt != nil {
-		t.Fatalf("allocatedAt %v provisionedAt %v, want %v and nil",
+	// ProvisionedAt is kept: a rolled-back manager bills teardown only while it is set.
+	if got.Status.AllocatedAt == nil || !got.Status.AllocatedAt.Equal(&at) ||
+		got.Status.ProvisionedAt == nil || !got.Status.ProvisionedAt.Equal(&at) {
+		t.Fatalf("allocatedAt %v provisionedAt %v, want both %v",
 			got.Status.AllocatedAt, got.Status.ProvisionedAt, at)
+	}
+
+	// Migrated once: the next pass has nothing to write.
+	rv := got.ResourceVersion
+	reconcileClaim(t, r, "c1")
+	if again := getClaim(t, c, "c1"); again.ResourceVersion != rv {
+		t.Fatalf("a migrated claim was written again (resourceVersion %s -> %s)", rv, again.ResourceVersion)
 	}
 }
 

@@ -925,6 +925,10 @@ func TestStampAccrualStart(t *testing.T) {
 			if start == nil || !start.Equal(at) {
 				t.Fatalf("status.allocatedAt %v, want the anchor's %v", start, at)
 			}
+			// And the deprecated name too, which a rolled-back manager's teardown billing needs.
+			if old := tc.claim.Status.ProvisionedAt; old == nil || !old.Equal(at) {
+				t.Fatalf("status.provisionedAt %v, want the anchor's %v", old, at)
+			}
 		})
 	}
 }

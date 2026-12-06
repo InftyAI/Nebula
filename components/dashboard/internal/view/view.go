@@ -217,7 +217,7 @@ func accrues(p nebulav1alpha1.NodeClaimPhase) bool {
 // current reads a claim written before the Bound → Allocated rename by today's names, for a
 // dashboard rolled out ahead of the manager that migrates it. Remove with NodeClaimBoundDeprecated.
 func current(c *nebulav1alpha1.NodeClaim) *nebulav1alpha1.NodeClaim {
-	if c.Status.Phase != nebulav1alpha1.NodeClaimBoundDeprecated && c.Status.ProvisionedAt == nil {
+	if c.Status.Phase != nebulav1alpha1.NodeClaimBoundDeprecated && (c.Status.AllocatedAt != nil || c.Status.ProvisionedAt == nil) {
 		return c
 	}
 	c = c.DeepCopy()
