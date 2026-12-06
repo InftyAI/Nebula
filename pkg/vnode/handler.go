@@ -844,7 +844,9 @@ const claimWriters = 8
 // is the one Provision returned (or re-adoption found), never read from List by claim name: a
 // name outlives its instance (RunPod lists an EXITED pod, a deleted kubernetes Pod drains), and
 // recordInstance never replaces an id. List only says whether that instance holds capacity.
-// Only changes are written; failed writes are redone next tick.
+// The claim must also serve the tracked Pod's UID, as claimFor checks: an entry outlives its Pod
+// when DeletePod fails, and a recreated Pod's claim takes the same name. Only changes are
+// written; failed writes are redone next tick.
 func (h *Handler) recordClaims(
 	ctx context.Context, claims []nebulav1alpha1.NodeClaim, instances []provider.Instance,
 ) {
@@ -852,11 +854,12 @@ func (h *Handler) recordClaims(
 	for _, inst := range instances {
 		byID[inst.ID] = inst
 	}
+	type served struct{ instance, podUID string }
 	h.mu.Lock()
-	ids := make(map[string]string, len(h.tracked))
+	tracked := make(map[string]served, len(h.tracked))
 	for _, tp := range h.tracked {
-		if tp.instance != "" {
-			ids[tp.claimName] = tp.instance
+		if tp.instance != "" && tp.pod.UID != "" {
+			tracked[tp.claimName] = served{tp.instance, string(tp.pod.UID)}
 		}
 	}
 	h.mu.Unlock()
@@ -865,10 +868,11 @@ func (h *Handler) recordClaims(
 	sem := make(chan struct{}, claimWriters)
 	var wg sync.WaitGroup
 	for i := range claims {
-		id, ok := ids[claims[i].Name]
-		if !ok {
+		t, ok := tracked[claims[i].Name]
+		if !ok || claims[i].Spec.PodRef.UID != t.podUID {
 			continue
 		}
+		id := t.instance
 		inst, listed := byID[id]
 		allocated := listed && holdsCapacity(inst.State)
 		nc := &claims[i]

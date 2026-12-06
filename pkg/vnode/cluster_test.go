@@ -121,6 +121,7 @@ func TestReconcileOnce_RecordsTrackedClaimsByTheirInstance(t *testing.T) {
 	claim := func(name string, phase nebulav1alpha1.NodeClaimPhase, id string) nebulav1alpha1.NodeClaim {
 		return nebulav1alpha1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       nebulav1alpha1.NodeClaimSpec{PodRef: nebulav1alpha1.PodReference{UID: testPodUID}},
 			Status:     nebulav1alpha1.NodeClaimStatus{Phase: phase, InstanceID: id},
 		}
 	}
@@ -181,6 +182,7 @@ func TestReconcileOnce_IgnoresAnotherInstanceUnderTheClaimName(t *testing.T) {
 	// claim out of its own instance, since an id is never replaced.
 	claim := nebulav1alpha1.NodeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "ns-p"},
+		Spec:       nebulav1alpha1.NodeClaimSpec{PodRef: nebulav1alpha1.PodReference{UID: testPodUID}},
 		Status:     nebulav1alpha1.NodeClaimStatus{Phase: nebulav1alpha1.NodeClaimProvisioning},
 	}
 	cluster := openCluster()
@@ -198,6 +200,26 @@ func TestReconcileOnce_IgnoresAnotherInstanceUnderTheClaimName(t *testing.T) {
 	}
 }
 
+func TestReconcileOnce_IgnoresAClaimOfARecreatedPod(t *testing.T) {
+	// DeletePod failed, so the old Pod's entry is still tracked when a recreated Pod's claim
+	// takes the same name. The old instance must not be recorded on it.
+	claim := nebulav1alpha1.NodeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "ns-p"},
+		Spec:       nebulav1alpha1.NodeClaimSpec{PodRef: nebulav1alpha1.PodReference{UID: "uid-new"}},
+		Status:     nebulav1alpha1.NodeClaimStatus{Phase: nebulav1alpha1.NodeClaimProvisioning},
+	}
+	cluster := openCluster()
+	cluster.claims = []nebulav1alpha1.NodeClaim{claim}
+	fp := &fakeProvider{list: []provider.Instance{{ID: "i-old", ClaimName: "ns-p", State: provider.InstanceRunning}}}
+	h := NewHandler(fp, nil, nil, cluster)
+	h.store(testPod("ns", "p"), "ns-p", "i-old", nil)
+
+	h.reconcileOnce(context.Background())
+	if len(cluster.patched) != 0 {
+		t.Fatalf("recorded %+v from the previous Pod's instance", cluster.patched[0].Status)
+	}
+}
+
 func TestReconcileOnce_NotifiesPodsBeforeWritingClaims(t *testing.T) {
 	// A slow or conflicting claim write must not hold up any Pod's status.
 	fp := &fakeProvider{provisionID: "inst-1"}
@@ -208,7 +230,10 @@ func TestReconcileOnce_NotifiesPodsBeforeWritingClaims(t *testing.T) {
 	}
 	var notified atomic.Bool
 	h.NotifyPods(context.Background(), func(*corev1.Pod) { notified.Store(true) })
-	cluster.claims = []nebulav1alpha1.NodeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "default-p1"}}}
+	cluster.claims = []nebulav1alpha1.NodeClaim{{
+		ObjectMeta: metav1.ObjectMeta{Name: "default-p1"},
+		Spec:       nebulav1alpha1.NodeClaimSpec{PodRef: nebulav1alpha1.PodReference{UID: testPodUID}},
+	}}
 	cluster.patchHook = func() {
 		if !notified.Load() {
 			t.Error("a claim was written before the tracked Pods were notified")
