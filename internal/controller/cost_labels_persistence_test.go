@@ -49,7 +49,7 @@ var _ = Describe("NodeClaim status.costLabels", func() {
 		// Unset: nothing observed yet.
 		Expect(readBack(nc.Name)).To(BeNil())
 
-		nc.Status.Phase = nebulav1alpha1.NodeClaimBound
+		nc.Status.Phase = nebulav1alpha1.NodeClaimAllocated
 		nc.Status.CostLabels = map[string]string{}
 		Expect(k8sClient.Status().Update(ctx, nc)).To(Succeed())
 
@@ -65,7 +65,7 @@ var _ = Describe("NodeClaim status.costLabels", func() {
 		Expect(k8sClient.Create(ctx, nc)).To(Succeed())
 		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, nc)).To(Succeed()) })
 
-		nc.Status.Phase = nebulav1alpha1.NodeClaimBound
+		nc.Status.Phase = nebulav1alpha1.NodeClaimAllocated
 		nc.Status.CostLabels = map[string]string{"example.com/org-id": "acme"}
 		Expect(k8sClient.Status().Update(ctx, nc)).To(Succeed())
 

@@ -41,18 +41,18 @@ func claim(name, prov, region, accel, pool string, phase nebulav1alpha1.NodeClai
 
 func TestBuildCountsOnlyWhatAccrues(t *testing.T) {
 	in := Inputs{Claims: []nebulav1alpha1.NodeClaim{
-		claim("a", "aws", "us-east-1", "H100:8", "gpu", nebulav1alpha1.NodeClaimBound, "98.0", "10"),
+		claim("a", "aws", "us-east-1", "H100:8", "gpu", nebulav1alpha1.NodeClaimAllocated, "98.0", "10"),
 		claim("b", "aws", "us-east-1", "H100:8", "gpu", nebulav1alpha1.NodeClaimTerminating, "2.0", "1"),
 		// Provisioning holds no instance yet: live, but not burning.
 		claim("c", "modal", "us", "H100:1", "gpu", nebulav1alpha1.NodeClaimProvisioning, "3.9", ""),
 		// Terminated is history: listed, but neither counted live nor summed into spend.
 		claim("d", "modal", "us", "H100:1", "gpu", nebulav1alpha1.NodeClaimTerminated, "3.9", "5"),
 		// Unpriced must not burn as free.
-		claim("e", "runpod", "US-TX-3", "A100:1", "gpu", nebulav1alpha1.NodeClaimBound, "", ""),
+		claim("e", "runpod", "US-TX-3", "A100:1", "gpu", nebulav1alpha1.NodeClaimAllocated, "", ""),
 	}}
 	s := Build(time.Unix(2000, 0), in)
 	o := s.Overview
-	if o.Instances != 4 || o.ByPhase["Terminated"] != 0 || o.ByPhase["Bound"] != 2 {
+	if o.Instances != 4 || o.ByPhase["Terminated"] != 0 || o.ByPhase["Allocated"] != 2 {
 		t.Errorf("instances = %d, byPhase = %v", o.Instances, o.ByPhase)
 	}
 	if o.BurnUSDPerHour != 100 {
@@ -125,11 +125,11 @@ func TestBuildClustersAndWaiting(t *testing.T) {
 	s := Build(time.Now(), Inputs{
 		Claims: []nebulav1alpha1.NodeClaim{
 			// The kubernetes provider never prices a claim: that is untracked, not unpriced.
-			claim("k", provider.ProviderKubernetes, "us-west-2", "H100:1", "gpu", nebulav1alpha1.NodeClaimBound, "", ""),
+			claim("k", provider.ProviderKubernetes, "us-west-2", "H100:1", "gpu", nebulav1alpha1.NodeClaimAllocated, "", ""),
 			// Terminated still belongs to the cluster: it is counted.
 			claim("t", provider.ProviderKubernetes, "us-west-2", "H100:1", "gpu", nebulav1alpha1.NodeClaimTerminated, "", ""),
 			// Same region on another provider must not count toward the cluster.
-			claim("a", "aws", "us-west-2", "H100:1", "gpu", nebulav1alpha1.NodeClaimBound, "4", ""),
+			claim("a", "aws", "us-west-2", "H100:1", "gpu", nebulav1alpha1.NodeClaimAllocated, "4", ""),
 		},
 		Clusters: []Cluster{{Name: "usw2", Region: "us-west-2"}, {Name: "use1", Region: "us-east-1"}},
 		Pods:     []corev1.Pod{gated, placed},
@@ -145,18 +145,32 @@ func TestBuildClustersAndWaiting(t *testing.T) {
 	}
 }
 
+func TestBuildReadsADeprecatedBoundClaimAsAllocated(t *testing.T) {
+	// Written before the rename and not yet migrated by the manager.
+	at := metav1.NewTime(time.Unix(1500, 0))
+	old := claim("a", "aws", "us-east-1", "H100:1", "gpu", nebulav1alpha1.NodeClaimBoundDeprecated, "4", "")
+	old.Status.ProvisionedAt = &at
+	s := Build(time.Unix(2000, 0), Inputs{Claims: []nebulav1alpha1.NodeClaim{old}})
+	if s.Overview.ByPhase["Allocated"] != 1 || s.Overview.BurnUSDPerHour != 4 {
+		t.Errorf("byPhase = %v, burn = %v", s.Overview.ByPhase, s.Overview.BurnUSDPerHour)
+	}
+	if got := s.Instances[0].AllocatedAt; got == nil || !got.Equal(at.Time) {
+		t.Errorf("allocatedAt = %v, want %v", got, at.Time)
+	}
+}
+
 func TestBuildPricesKubernetesFromOpenCost(t *testing.T) {
 	now := time.Unix(100_000, 0)
 	provisioned := metav1.NewTime(now.Add(-2 * time.Hour))
-	k := claim("org-a-train-0", provider.ProviderKubernetes, "us-east-1", "L4:1", "gpu", nebulav1alpha1.NodeClaimBound, "", "")
+	k := claim("org-a-train-0", provider.ProviderKubernetes, "us-east-1", "L4:1", "gpu", nebulav1alpha1.NodeClaimAllocated, "", "")
 	k.Spec.PodRef.Namespace = "org-a"
-	k.Status.ProvisionedAt = &provisioned
-	missing := claim("org-a-other", provider.ProviderKubernetes, "us-east-1", "L4:1", "gpu", nebulav1alpha1.NodeClaimBound, "", "")
+	k.Status.AllocatedAt = &provisioned
+	missing := claim("org-a-other", provider.ProviderKubernetes, "us-east-1", "L4:1", "gpu", nebulav1alpha1.NodeClaimAllocated, "", "")
 	missing.Spec.PodRef.Namespace = "org-a"
 	// Terminated: no end time to stop the clock at, so it is never priced.
 	done := claim("org-a-done", provider.ProviderKubernetes, "us-east-1", "L4:1", "gpu", nebulav1alpha1.NodeClaimTerminated, "", "")
 	done.Spec.PodRef.Namespace = "org-a"
-	fresh := claim("org-a-new", provider.ProviderKubernetes, "us-east-1", "L4:1", "gpu", nebulav1alpha1.NodeClaimBound, "", "")
+	fresh := claim("org-a-new", provider.ProviderKubernetes, "us-east-1", "L4:1", "gpu", nebulav1alpha1.NodeClaimAllocated, "", "")
 	fresh.Spec.PodRef.Namespace = "org-a"
 	fresh.CreationTimestamp = metav1.NewTime(now.Add(-30 * time.Minute))
 	var asked []string
@@ -179,7 +193,7 @@ func TestBuildPricesKubernetesFromOpenCost(t *testing.T) {
 				t.Errorf("priced claim = %+v", i)
 			}
 		case "org-a-new":
-			// No provisionedAt (the manager does not set it on claims it does not price): from creation.
+			// No allocatedAt (the manager does not set it on claims it does not price): from creation.
 			if i.EstimatedCostUSD < 0.299 || i.EstimatedCostUSD > 0.301 {
 				t.Errorf("unprovisioned claim accrued %v, want $0.30 (30m at $0.60/h)", i.EstimatedCostUSD)
 			}
@@ -203,7 +217,7 @@ func TestPoolCountsItsWaitingPods(t *testing.T) {
 	s := Build(time.Now(), Inputs{
 		Pools: []nebulav1alpha1.NodePool{{ObjectMeta: metav1.ObjectMeta{Name: "gpu"}}, {ObjectMeta: metav1.ObjectMeta{Name: "cpu"}}},
 		Claims: []nebulav1alpha1.NodeClaim{
-			claim("a", "aws", "us-east-1", "H100:1", "gpu", nebulav1alpha1.NodeClaimBound, "1", ""),
+			claim("a", "aws", "us-east-1", "H100:1", "gpu", nebulav1alpha1.NodeClaimAllocated, "1", ""),
 			// Placed but not up yet: an instance, but not yet running.
 			claim("b", "aws", "us-east-1", "H100:1", "gpu", nebulav1alpha1.NodeClaimProvisioning, "1", ""),
 		},
@@ -211,7 +225,7 @@ func TestPoolCountsItsWaitingPods(t *testing.T) {
 	})
 	got := map[string][3]int{}
 	for _, p := range s.Pools {
-		got[p.Name] = [3]int{p.Bound, p.Instances, p.Waiting}
+		got[p.Name] = [3]int{p.Allocated, p.Instances, p.Waiting}
 	}
 	if got["gpu"] != [3]int{1, 2, 2} || got["cpu"] != [3]int{0, 0, 0} {
 		t.Errorf("pools (bound, instances, waiting) = %v; want gpu (1, 2, 2), cpu (0, 0, 0)", got)

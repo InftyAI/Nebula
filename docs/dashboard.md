@@ -61,7 +61,7 @@ The duration charts can be broken down by provider, accelerator, region or capac
 ### Instances
 
 Every NodeClaim, plus the Pods still waiting on placement (which have no claim yet), filtered by
-phase: Waiting, Provisioning, Bound, Terminating, Terminated. A row opens a sheet with the
+phase: Waiting, Provisioning, Allocated, Terminating, Terminated. A row opens a sheet with the
 instance's price and accrued cost, where it was placed, its identifiers (copyable), its timeline,
 and the NodeClaim's YAML.
 
@@ -80,7 +80,7 @@ and the NodeClaim's YAML.
 | Figure | What it is |
 | --- | --- |
 | Price / h | Nebula's list price for the instance, written on its NodeClaim; for a kubernetes instance, OpenCost's rate for the real Pod. |
-| Burn rate | The sum of Price / h over every instance billing right now (`Bound` or `Terminating`). The present only. |
+| Burn rate | The sum of Price / h over every instance billing right now (`Allocated` or `Terminating`). The present only. |
 | Accrued | What an instance has cost so far: the NodeClaim's own ledger, or for a kubernetes instance, OpenCost's rate times the time since it was provisioned. |
 | Cost charts | Dollars spent in each interval: the increase of `nebula_cost_usd_total` over that interval, plus OpenCost's history for kubernetes. Each chart's header is its window's total. |
 
@@ -96,8 +96,8 @@ existed may read `unknown`.
 
 ### Fleet
 
-**Instances** and **GPUs** are the most running at once in each interval: the `Bound` NodeClaims,
-whose instance exists and bills, the same set cost accrues on. `Bound` includes an instance still
+**Instances** and **GPUs** are the most running at once in each interval: the `Allocated` NodeClaims,
+whose instance exists and bills, the same set cost accrues on. `Allocated` includes an instance still
 booting. A GPU is counted per accelerator the claim holds, so an 8-GPU instance counts 8.
 
 ### Durations

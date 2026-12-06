@@ -69,7 +69,7 @@ type Snapshot struct {
 	Waiting     []WaitingPod `json:"waiting"`
 }
 
-// Overview's burn rate is the list price of every claim that accrues right now (Bound and
+// Overview's burn rate is the list price of every claim that accrues right now (Allocated and
 // Terminating, see NodeClaimPhase), so it is live where the Prometheus burn rate is a 30m average.
 type Overview struct {
 	Instances      int            `json:"instances"`
@@ -125,7 +125,7 @@ type Instance struct {
 	CostSource       string            `json:"costSource,omitempty"`
 	EstimatedCostUSD float64           `json:"estimatedCostUSD"`
 	Created          time.Time         `json:"created"`
-	ProvisionedAt    *time.Time        `json:"provisionedAt,omitempty"`
+	AllocatedAt      *time.Time        `json:"allocatedAt,omitempty"`
 	CostLabels       map[string]string `json:"costLabels,omitempty"`
 }
 
@@ -142,9 +142,9 @@ type Pool struct {
 	// Waiting counts the pool's Pods still at the gate: with Instances, how much of the pool is
 	// placed.
 	Waiting int `json:"waiting"`
-	// Bound counts the pool's instances that are up; Instances also holds those still being
-	// provisioned. Bound out of Instances plus Waiting is how much of the pool is running.
-	Bound          int     `json:"bound"`
+	// Allocated counts the pool's instances that are up; Instances also holds those still being
+	// provisioned. Allocated out of Instances plus Waiting is how much of the pool is running.
+	Allocated      int     `json:"allocated"`
 	BurnUSDPerHour float64 `json:"burnUSDPerHour"`
 	Unpriced       int     `json:"unpriced"`
 	Untracked      int     `json:"untracked"`
@@ -211,7 +211,23 @@ func live(p nebulav1alpha1.NodeClaimPhase) bool {
 }
 
 func accrues(p nebulav1alpha1.NodeClaimPhase) bool {
-	return p == nebulav1alpha1.NodeClaimBound || p == nebulav1alpha1.NodeClaimTerminating
+	return p == nebulav1alpha1.NodeClaimAllocated || p == nebulav1alpha1.NodeClaimTerminating
+}
+
+// current reads a claim written before the Bound → Allocated rename by today's names, for a
+// dashboard rolled out ahead of the manager that migrates it. Remove with NodeClaimBoundDeprecated.
+func current(c *nebulav1alpha1.NodeClaim) *nebulav1alpha1.NodeClaim {
+	if c.Status.Phase != nebulav1alpha1.NodeClaimBoundDeprecated && c.Status.ProvisionedAt == nil {
+		return c
+	}
+	c = c.DeepCopy()
+	if c.Status.Phase == nebulav1alpha1.NodeClaimBoundDeprecated {
+		c.Status.Phase = nebulav1alpha1.NodeClaimAllocated
+	}
+	if c.Status.AllocatedAt == nil {
+		c.Status.AllocatedAt = c.Status.ProvisionedAt
+	}
+	return c
 }
 
 func Build(now time.Time, in Inputs) Snapshot {
@@ -235,7 +251,7 @@ func Build(now time.Time, in Inputs) Snapshot {
 	}
 	byProvider, byAccel := map[string]*Breakdown{}, map[string]*Breakdown{}
 	byPool := map[string]*Breakdown{}
-	boundIn := map[string]int{}
+	allocatedIn := map[string]int{}
 	inRegion := map[string]int{}
 
 	// The kubernetes provider's claims carry their cluster's region, not its name (see Cluster).
@@ -245,7 +261,7 @@ func Build(now time.Time, in Inputs) Snapshot {
 	}
 
 	for i := range in.Claims {
-		c := &in.Claims[i]
+		c := current(&in.Claims[i])
 		inst := instance(c)
 		priceExternally(&inst, c, in.ExternalCost, clusterIn, now)
 		s.Instances = append(s.Instances, inst)
@@ -287,8 +303,8 @@ func Build(now time.Time, in Inputs) Snapshot {
 		add(byProvider, inst.Provider, ch)
 		add(byAccel, inst.Accelerator, ch)
 		add(byPool, c.Spec.PoolRef, ch)
-		if c.Status.Phase == nebulav1alpha1.NodeClaimBound {
-			boundIn[c.Spec.PoolRef]++
+		if c.Status.Phase == nebulav1alpha1.NodeClaimAllocated {
+			allocatedIn[c.Spec.PoolRef]++
 		}
 
 	}
@@ -308,7 +324,7 @@ func Build(now time.Time, in Inputs) Snapshot {
 		}
 		if b := byPool[np.Name]; b != nil {
 			pool.Instances, pool.BurnUSDPerHour, pool.Unpriced, pool.Untracked = b.Instances, b.BurnUSDPerHour, b.Unpriced, b.Untracked
-			pool.Bound = boundIn[np.Name]
+			pool.Allocated = allocatedIn[np.Name]
 		}
 		for _, ps := range np.Spec.Providers {
 			pool.Providers = append(pool.Providers, PoolProvider{Name: ps.Name, Weight: ps.Weight, Regions: ps.Regions})
@@ -413,9 +429,9 @@ func instance(c *nebulav1alpha1.NodeClaim) Instance {
 	if v, err := strconv.ParseFloat(c.Status.EstimatedCostUSD, 64); err == nil {
 		inst.EstimatedCostUSD = v
 	}
-	if c.Status.ProvisionedAt != nil {
-		t := c.Status.ProvisionedAt.Time
-		inst.ProvisionedAt = &t
+	if c.Status.AllocatedAt != nil {
+		t := c.Status.AllocatedAt.Time
+		inst.AllocatedAt = &t
 	}
 	return inst
 }
@@ -485,7 +501,7 @@ func gated(pod *corev1.Pod) bool {
 // it; the placeholder keeps the original name and never matches.
 //
 // What it has cost is that rate times the hours it has run: an estimate either way, and far cheaper
-// than asking OpenCost for a lifetime. The clock starts at status.provisionedAt, as Nebula bills its
+// than asking OpenCost for a lifetime. The clock starts at status.allocatedAt, as Nebula bills its
 // own providers, but the manager sets that only on claims it prices, so for these it starts at the
 // claim's creation: that counts the few minutes of provisioning too, a slight overstatement. Only a
 // claim still billing is priced; a Terminated one has no end time to stop the clock at.
@@ -499,8 +515,8 @@ func priceExternally(inst *Instance, c *nebulav1alpha1.NodeClaim, ext func(strin
 	}
 	inst.CostTracked, inst.CostSource, inst.PriceUSDPerHour = true, CostSourceOpenCost, &rate
 	since := inst.Created
-	if inst.ProvisionedAt != nil {
-		since = *inst.ProvisionedAt
+	if inst.AllocatedAt != nil {
+		since = *inst.AllocatedAt
 	}
 	inst.EstimatedCostUSD = rate * max(now.Sub(since).Hours(), 0)
 }

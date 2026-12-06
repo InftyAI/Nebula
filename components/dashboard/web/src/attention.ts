@@ -65,7 +65,7 @@ export function attention(s: Snapshot, now: number): Issue[] {
 
   // Only claims that bill right now (a Provisioning claim holds no instance yet), and only on a
   // provider that prices at all: a catalog row cannot price a kubernetes-provider pod.
-  const unpriced = s.instances.filter((i) => (i.phase === "Bound" || i.phase === "Terminating") && i.costTracked && i.priceUSDPerHour === null);
+  const unpriced = s.instances.filter((i) => (i.phase === "Allocated" || i.phase === "Terminating") && i.costTracked && i.priceUSDPerHour === null);
   if (unpriced.length > 0) {
     const shapes = [...new Set(unpriced.map((i) => `${i.accelerator || "CPU"} on ${i.provider}${i.region ? " " + i.region : ""}`))];
     const files = [...new Set(unpriced.map((i) => `pkg/provider/catalog/data/${i.provider}.csv`))];

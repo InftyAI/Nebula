@@ -70,7 +70,7 @@ const accrualWorkers = 16
 // CostAccrual advances each claim's durable spend ledger on a ticker.
 //
 // A Runnable rather than a hook on the reconcile path: spend accrues with the CLOCK, not with
-// events, and a Bound claim can sit for hours without a reconcile. Leader election is
+// events, and an Allocated claim can sit for hours without a reconcile. Leader election is
 // load-bearing here (see NeedLeaderElection).
 //
 // It lives beside the reconciler rather than in pkg/metrics because it WRITES: the ledger is a
@@ -185,11 +185,10 @@ func (a *CostAccrual) accrue(ctx context.Context, nc *nebulav1alpha1.NodeClaim) 
 	now := a.now().Truncate(time.Second)
 
 	// No anchor: nothing is counting yet, and this loop is deliberately not what starts it.
-	// stampAccrualStart is the only opener, and it rides the patch that makes a claim Bound —
+	// stampAccrualStart is the only opener, and it rides the patch that makes a claim Allocated —
 	// markPhase being the only writer of status.phase, and one that requeues if that patch fails,
 	// so a billable claim reaching this line without an anchor has no path left to produce it.
-	// Opening one here would also have to invent ProvisionedAt, which is what refuses to bill a
-	// teardown that never billed (see billingRate).
+	// Opening one here would also bill a teardown that never billed (see billingRate).
 	at := nc.Status.LastAccruedAt
 	if at == nil {
 		return nil
@@ -219,20 +218,20 @@ func (a *CostAccrual) accrue(ctx context.Context, nc *nebulav1alpha1.NodeClaim) 
 // Two gates, and both are omissions rather than zeros — a zero would be summed and averaged as
 // a real "this costs nothing", while absent spend is honestly unknown:
 //
-//   - Phase. Only Bound and Terminating hold an instance that exists (see NodeClaimPhase).
-//     Terminating bills only to CONTINUE what was already being charged, which is what
-//     ProvisionedAt records — without it, deleting a Provisioning claim opens its FIRST window at
+//   - Phase. Only Allocated and Terminating hold an instance that exists (see NodeClaimPhase).
+//     Terminating bills only to CONTINUE what was already being charged, which an opened
+//     LastAccruedAt records — without it, deleting a Provisioning claim opens its FIRST window at
 //     teardown (see desiredPhase) and charges the reclaim of an instance that never existed.
 //     Provisioning is excluded and undercounts by roughly one poll tick, the same lag the phase
 //     itself carries.
 //   - Price. Empty means UNPRICED, not free (see Status.PriceUSDPerHour): no Pricer, or no
 //     catalog row. An unparseable value is a corrupted claim and is treated the same.
 //
-// Bound cannot require ProvisionedAt: it is the phase that creates it (see stampAccrualStart).
+// Allocated cannot require LastAccruedAt: it is the phase that opens it (see stampAccrualStart).
 func billingRate(nc *nebulav1alpha1.NodeClaim) (float64, bool) {
 	switch {
-	case nc.Status.Phase == nebulav1alpha1.NodeClaimBound,
-		nc.Status.Phase == nebulav1alpha1.NodeClaimTerminating && nc.Status.ProvisionedAt != nil:
+	case nc.Status.Phase == nebulav1alpha1.NodeClaimAllocated,
+		nc.Status.Phase == nebulav1alpha1.NodeClaimTerminating && nc.Status.LastAccruedAt != nil:
 	default:
 		return 0, false
 	}
@@ -245,7 +244,7 @@ func billingRate(nc *nebulav1alpha1.NodeClaim) (float64, bool) {
 // Terminating and a self-terminated one does not, and which of the two it will be is not knowable
 // in advance.
 var billingPhases = []string{
-	string(nebulav1alpha1.NodeClaimBound),
+	string(nebulav1alpha1.NodeClaimAllocated),
 	string(nebulav1alpha1.NodeClaimTerminating),
 	string(nebulav1alpha1.NodeClaimTerminated),
 }
@@ -301,8 +300,7 @@ func formatCost(usd float64) string {
 // returning whether it mutated the claim. The only opener — accrue moves an anchor but never
 // creates one — so a claim this misses bills nothing for its whole life, not merely late.
 //
-// Both stamps at one instant or neither: ProvisionedAt is what later refuses to bill a teardown
-// that was never billing (see billingRate), so an anchor must never exist without it.
+// AllocatedAt rides the same instant, so the dashboard's cost clock starts where accrual did.
 func stampAccrualStart(nc *nebulav1alpha1.NodeClaim) bool {
 	if nc.Status.LastAccruedAt != nil {
 		return false
@@ -311,7 +309,7 @@ func stampAccrualStart(nc *nebulav1alpha1.NodeClaim) bool {
 		return false
 	}
 	at := time.Now().Truncate(time.Second)
-	nc.Status.ProvisionedAt = &metav1.Time{Time: at}
+	nc.Status.AllocatedAt = &metav1.Time{Time: at}
 	nc.Status.LastAccruedAt = &metav1.Time{Time: at}
 	return true
 }

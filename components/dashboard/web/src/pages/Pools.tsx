@@ -50,14 +50,14 @@ export function Pools() {
             { key: "instances", label: "Instances", render: (p) => p.instances, sort: (p) => p.instances, align: "right" },
             // How much of the pool is ready: instances that are up, out of every Pod the pool has
             // (provisioning and waiting included). Short of full is Pods not yet ready.
-            { key: "placed", label: "Ready", sort: (p) => (p.instances + p.waiting ? p.bound / (p.instances + p.waiting) : -1),
+            { key: "placed", label: "Ready", sort: (p) => (p.instances + p.waiting ? p.allocated / (p.instances + p.waiting) : -1),
               render: (p) => {
                 const all = p.instances + p.waiting;
-                const provisioning = p.instances - p.bound;
+                const provisioning = p.instances - p.allocated;
                 return (
-                  <span className="progress" title={`${p.bound} ready, ${provisioning} provisioning, ${p.waiting} waiting`}>
-                    <span className="progress-track"><span className="progress-fill" style={{ width: `${all ? (p.bound / all) * 100 : 0}%` }} /></span>
-                    <span className="num">{p.bound} / {all}</span>
+                  <span className="progress" title={`${p.allocated} ready, ${provisioning} provisioning, ${p.waiting} waiting`}>
+                    <span className="progress-track"><span className="progress-fill" style={{ width: `${all ? (p.allocated / all) * 100 : 0}%` }} /></span>
+                    <span className="num">{p.allocated} / {all}</span>
                   </span>
                 );
               } },

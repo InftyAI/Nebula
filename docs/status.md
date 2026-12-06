@@ -13,7 +13,7 @@ provider.InstanceState        Pending | Running | Terminated | Failed
 Pod.status                    phase + reason + Ready condition
         |  internal/controller desiredPhase
         v
-NodeClaim.status.phase        Provisioning | Bound | Terminating | Terminated
+NodeClaim.status.phase        Provisioning | Allocated | Terminating | Terminated
 ```
 
 The narrowing is the point. `InstanceState` is a closed four-value set so the
@@ -43,9 +43,9 @@ teardown.
 |---|---|---|---|---|
 | `Pending` | `Provisioning` | `CreatePod`, before `Provision` | no | `Provisioning` (grace applies) |
 | `Pending` | `Provisioning` | held, after an UNRESERVED `Provision` | yes, unreserved | `Provisioning` (grace applies) |
-| `Pending` | `Initializing` | `CreatePod`, after a RESERVED `Provision` | yes | `Bound` |
-| `Pending` | `Initializing` | `applyState` ← `InstancePending` | yes | `Bound` |
-| `Running` | `Running` | `applyState` ← `InstanceRunning` | yes | `Bound` |
+| `Pending` | `Initializing` | `CreatePod`, after a RESERVED `Provision` | yes | `Allocated` |
+| `Pending` | `Initializing` | `applyState` ← `InstancePending` | yes | `Allocated` |
+| `Running` | `Running` | `applyState` ← `InstanceRunning` | yes | `Allocated` |
 | `Failed` | `ProvisionFailed` | `CreatePod` | no | `Terminated` (via `isTerminal`) |
 | `Failed` | `Failed` | `applyState` ← `InstanceFailed` | yes | `Terminated` |
 | `Failed` | `ReadinessTimeout` | `applyReadinessTimeout`, poll loop | yes, still running | `Terminated` |
@@ -54,8 +54,8 @@ teardown.
 
 `Running` also sets `Ready=True`. A Pod carrying a `DeletionTimestamp` maps to
 `Terminating` from any non-terminal phase. When the served Pod is ABSENT: after
-`Bound`/`Terminating`, the claim deletes itself and the terminate finalizer runs;
-before `Bound`, it waits `placementGracePeriod` first.
+`Allocated`/`Terminating`, the claim deletes itself and the terminate finalizer runs;
+before `Allocated`, it waits `placementGracePeriod` first.
 
 The endpoint annotation is written on whichever path first knows the address, which
 differs by provider and is independent of phase. A provider that mints a connect URL
@@ -92,16 +92,16 @@ readiness — that is `applyState`'s job one tick later.
 
 That hold is short-lived by design. One poll tick later the same queued sandbox
 reads `Initializing`, because a provider that queues cannot tell queued from booting
-(see below). For that window the claim is `Provisioning` rather than `Bound`, so an
+(see below). For that window the claim is `Provisioning` rather than `Allocated`, so an
 orphan waits the grace period instead of being reclaimed at once — teardown still
 resolves the instance from `List()`, so nothing leaks.
 
 Important details:
 
-- `Bound` means an instance EXISTS at the provider, not that the workload is
+- `Allocated` means an instance EXISTS at the provider, not that the workload is
   ready. It is the teardown guard: a later Pod disappearance is trusted as real
   teardown, not cache lag, and is reclaimed with no grace period.
-- A booting instance is `Bound` too — just as real and just as billable as a
+- A booting instance is `Allocated` too — just as real and just as billable as a
   serving one. There is no `Initializing` claim phase; readiness lives on the Pod
   alone. Note `Pending` carries two reasons: the phase alone cannot separate
   "nothing exists yet" from "exists and booting", so the claim keys off
@@ -164,7 +164,7 @@ folded in by `List` (`StatusChecksPassed`).
   reason it could not launch. A capacity shortfall is an error
   (`ErrNoCapacity`/`ErrSpotCapacity`) that drives AZ/region/tier failover, not a
   pending instance. So an AWS instance that exists is always allocated; `pending`
-  vs `running`-without-checks are both "booting", and both are `Bound`. This is why
+  vs `running`-without-checks are both "booting", and both are `Allocated`. This is why
   `Provision` always returns `reserved` — the Pod can go straight to `Initializing`.
 - **No `Failed` case.** Impaired status checks and `StateReason` are not consumed,
   so an instance that failed to boot currently reads as `Terminated` (looks like a
@@ -231,7 +231,7 @@ only two signals and has to record a third fact itself.
   the provider what exists.
 - **Modal DOES queue**, unlike AWS: `Sandboxes.Create` returns an id immediately
   and the sandbox then waits for capacity, potentially for minutes on a large GPU
-  shape. It is `Bound` and billing throughout. So `Provision` returns
+  shape. It is `Allocated` and billing throughout. So `Provision` returns
   `reserved=false` for a fresh sandbox and the Pod holds at `Provisioning` until the
   first poll tick. An *adopted* sandbox has been observed, so a `running` one is
   known to be reserved. See below for why queued is not reported distinctly.

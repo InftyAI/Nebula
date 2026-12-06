@@ -47,7 +47,7 @@ func TestMarkPhase_RecordsWhenTeardownBegan(t *testing.T) {
 	pod.DeletionTimestamp = &deadline
 	pod.DeletionGracePeriodSeconds = ptr.To[int64](30)
 	nc := newClaim("c1", "p1", "default", "uid-1", "fake")
-	nc.Status.Phase = nebulav1alpha1.NodeClaimBound
+	nc.Status.Phase = nebulav1alpha1.NodeClaimAllocated
 	r, c := newClaimReconciler(t, []client.Object{pod, nc})
 
 	reconcileClaim(t, r, "c1")

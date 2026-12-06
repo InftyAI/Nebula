@@ -147,6 +147,13 @@ spec:
               NodeClaimStatus is the durable record reconciled against the provider by the
               poll loop.
             properties:
+              allocatedAt:
+                description: |-
+                  AllocatedAt is when this claim was first observed holding a chargeable instance — the
+                  instant billing began. Written once, in the same patch that opens LastAccruedAt, and never
+                  refreshed afterwards.
+                format: date-time
+                type: string
               costLabels:
                 additionalProperties:
                   type: string
@@ -243,9 +250,9 @@ spec:
                 type: string
               provisionedAt:
                 description: |-
-                  ProvisionedAt is when this claim was first observed holding a chargeable instance — the
-                  instant billing began. Written once, in the same patch that opens LastAccruedAt, and never
-                  refreshed afterwards.
+                  ProvisionedAt is AllocatedAt's name before the rename, kept for one release so claims
+                  written earlier migrate: the NodeClaim controller moves it into AllocatedAt and clears it.
+                  Read AllocatedAt; remove this with NodeClaimBoundDeprecated.
                 format: date-time
                 type: string
               terminatingAt:

@@ -12,7 +12,7 @@ import type { Instance, WaitingPod } from "../types";
 
 // Waiting comes first because it is the first step of an instance's life: a Pod still gated, with
 // no provider chosen and so no NodeClaim yet.
-const PHASES = ["Waiting", "Provisioning", "Bound", "Terminating", "Terminated"];
+const PHASES = ["Waiting", "Provisioning", "Allocated", "Terminating", "Terminated"];
 
 type Row =
   | { key: string; phase: "Waiting"; namespace: string; pod: string; pool: string; accelerator: string; since: string; waiting: WaitingPod }
@@ -77,7 +77,7 @@ function InstanceSheet({ r, onClose }: { r: Row; onClose: () => void }) {
             ]} />
             <SheetSection title="Timeline" items={[
               ["Created", when(claim.created)],
-              ["Provisioned", when(claim.provisionedAt)],
+              ["Allocated", when(claim.allocatedAt)],
             ]} />
           </>
         ) : (
@@ -148,7 +148,7 @@ export function Instances() {
   // The phases' colours across the app: Waiting a series hue (it is a phase, not a problem), the rest
   // their status.
   const phaseDot: Record<string, string> = {
-    Waiting: slot(6), Provisioning: "var(--accent)", Bound: "var(--good)", Terminating: "var(--text-3)", Terminated: "var(--border-strong)",
+    Waiting: slot(6), Provisioning: "var(--accent)", Allocated: "var(--good)", Terminating: "var(--text-3)", Terminated: "var(--border-strong)",
   };
   const rows = all.filter((r) => inPhase(r, phase) &&
     (!needle || `${r.namespace}/${r.pod} ${"claim" in r ? `${r.claim.name} ${r.claim.instanceID}` : ""}`.toLowerCase().includes(needle)));

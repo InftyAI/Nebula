@@ -839,7 +839,7 @@ func exitStatus(code int) string {
 //
 // A miss reports NOT ready. Not-ready is the safe default because it self-corrects — the
 // waiter promotes it within one budget — whereas a wrong Running does not, and flapped the
-// Pod while permanently latching its NodeClaim to Bound.
+// Pod while permanently latching its NodeClaim to Allocated.
 func (c *sdkClient) observeReady(id string, tags map[string]string) bool {
 	if tags[ProbeTagKey] != probeTagValue {
 		return true

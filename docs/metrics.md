@@ -92,7 +92,7 @@ What the external call cost, and how it failed.
 | `nebula_provision_duration_seconds{result}` | histogram | Latency of the `Provision` call alone. What lands here is provider-specific: AWS sweeps a region's availability zones inside the call, so a capacity shortage shows up as latency *here*; Modal builds the image inside it, so a build-cache miss does. Bucketed to 600s, the largest `ProvisionTimeout` — so `+Inf` means a call outran its own deadline. |
 | `nebula_instance_ready_duration_seconds` | histogram | The whole user-visible wait, from `CreatePod` to the first poll tick reporting `Running` — including provider-side queueing, image pull, GPU attach and up to one poll interval of detection lag. |
 | `nebula_teardown_duration_seconds` | histogram | The other end of an instance's life: from its Pod's deletion to its NodeClaim's release, so graceful termination through the virtual kubelet, the provider's `Terminate` and the backstop together. The same interval as the perf test's "NodeClaims gone" curve, measured on every teardown. Not observed for an instance that ended on its own, and skipped for a Pod gone before its claim saw it deleting, so the very fastest teardowns are under-sampled. A growing tail is a stuck finalizer. |
-| `nebula_nodeclaims{phase}` | gauge | The claims in each phase, by candidate, counted from the manager's cache at scrape time. `Bound` claims hold an instance. `phase=~"Provisioning\|Bound\|Terminating"` counts active claims, an upper bound on instances: a `Provisioning` claim may not have one yet and a `Terminating` one may have released it. A `Terminated` claim has none. Every replica exports the same counts, so aggregate across scrape targets with `max`, not `sum`. |
+| `nebula_nodeclaims{phase}` | gauge | The claims in each phase, by candidate, counted from the manager's cache at scrape time. `Allocated` claims hold an instance; series recorded before the rename call it `Bound`, so a range query across the upgrade should match `phase=~"Allocated\|Bound"`. `phase=~"Provisioning\|Allocated\|Terminating"` counts active claims, an upper bound on instances: a `Provisioning` claim may not have one yet and a `Terminating` one may have released it. A `Terminated` claim has none. Every replica exports the same counts, so aggregate across scrape targets with `max`, not `sum`. |
 | `nebula_nodeclaim_accelerators{phase}` | gauge | The GPUs those claims ask for, on the same labels: claims times `accelerator_count`, as a value so it can be summed (`sum by (accelerator)` is the GPU count by type). CPU-only claims export none. |
 
 `nebula_provision_failures_total` deliberately overlaps
@@ -213,7 +213,7 @@ query:
 
 ```
 NAME               PROVIDER   ACCELERATOR   PRICE/HR   EST_COST       PHASE
-nc-train-0         modal      H100:8        23.7000    148.12500000   Bound
+nc-train-0         modal      H100:8        23.7000    148.12500000   Allocated
 ```
 
 `EST_COST` carries eight decimals to the rate's four because each checkpoint measures its window
@@ -246,14 +246,15 @@ reprice a running instance. These are hand-maintained list prices: no committed-
 no private pricing, no gap between a Spot quote and the actual charge. Reconcile against the
 provider's billing export before anyone gets invoiced.
 
-**Which claims are charged.** Only `Bound` and `Terminating` hold an instance (see
+**Which claims are charged.** Only `Allocated` and `Terminating` hold an instance (see
 `NodeClaimPhase`), so only they accrue; a `Terminated` claim's `EST_COST` is its frozen final total.
 `Provisioning` is excluded, undercounting by about one poll interval per instance.
 
-`Terminating` bills only to *continue* a window that was already open, which `status.provisionedAt`
-records — the instant a claim was first seen holding a chargeable instance. Deleting a Pod promotes
-its claim straight from `Provisioning` to `Terminating`, so without that field the teardown of an
-instance that never existed would be charged at the full GPU rate.
+`Terminating` bills only to *continue* a window that was already open, which `status.lastAccruedAt`
+records — it is opened, together with `status.allocatedAt`, the instant a claim is first seen holding
+a chargeable instance. Deleting a Pod promotes its claim straight from `Provisioning` to `Terminating`,
+so without that check the teardown of an instance that never existed would be charged at the full GPU
+rate.
 
 An instance that ends on its own — a preemption, a crashed sandbox — reaches `Terminated` without
 passing through `Terminating`, and the loop will not touch it again. Teardown books the time since

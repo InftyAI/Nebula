@@ -142,13 +142,13 @@ func TestPool_PlacedCountsBoundClaims(t *testing.T) {
 		nebulav1alpha1.ProviderSpec{Name: "modal"},
 		nebulav1alpha1.ProviderSpec{Name: "runpod"})
 	// 2 bound on modal, 1 on runpod for this pool; 1 bound for another pool
-	// (ignored); 1 pending on modal for this pool (ignored — not Bound).
+	// (ignored); 1 pending on modal for this pool (ignored — not Allocated).
 	r, c := newPoolReconciler(t, []string{"modal", "runpod"},
 		pool,
-		poolClaim("a", "gpu", "modal", nebulav1alpha1.NodeClaimBound),
-		poolClaim("b", "gpu", "modal", nebulav1alpha1.NodeClaimBound),
-		poolClaim("c", "gpu", "runpod", nebulav1alpha1.NodeClaimBound),
-		poolClaim("x", "otherpool", "modal", nebulav1alpha1.NodeClaimBound),
+		poolClaim("a", "gpu", "modal", nebulav1alpha1.NodeClaimAllocated),
+		poolClaim("b", "gpu", "modal", nebulav1alpha1.NodeClaimAllocated),
+		poolClaim("c", "gpu", "runpod", nebulav1alpha1.NodeClaimAllocated),
+		poolClaim("x", "otherpool", "modal", nebulav1alpha1.NodeClaimAllocated),
 		poolClaim("pend", "gpu", "modal", nebulav1alpha1.NodeClaimProvisioning),
 	)
 

@@ -194,12 +194,12 @@ func renderHTMLReport(
 		Label: "Placement (Pod created → bound)", Colour: colourSync, Samples: s.placement,
 		Note: "Per Pod: the gate coming off plus the bind, arrival rate factored out.",
 	}, {
-		Label: "NodeClaims Bound", Colour: colourClaims, Samples: s.claims, Total: n, Curve: true,
+		Label: "NodeClaims Allocated", Colour: colourClaims, Samples: s.claims, Total: n, Curve: true,
 		Note: "The claim ledger catching up: placement decided and recorded.",
 	}, {
-		Label: "Provisioning (NodeClaim created → Bound)", Colour: colourClaims, Samples: s.provision,
+		Label: "Provisioning (NodeClaim created → Allocated)", Colour: colourClaims, Samples: s.provision,
 		Note: "Per claim: created until an instance exists. Contains the bind above, because a " +
-			"claim goes Bound off its Pod's status.",
+			"claim goes Allocated off its Pod's status.",
 	}}
 	// Measured from the delete, so these get their own clock and their own chart. Pods first
 	// because the delete lands there first, not because they finish first — which curve trails
@@ -225,12 +225,10 @@ func renderHTMLReport(
 			{Key: "all pods ready", Value: lastOf(s.ready, n),
 				Note: "Apply until the last Pod reported Ready: how long until N workloads are " +
 					"usable. Never ahead of all pods bound, and the batch is deleted only after this."},
-			// Named for the OBJECT: a Pod is bound to a node by the scheduler, while Bound is a
-			// NodeClaim PHASE already satisfied while the instance initializes (see desiredPhase).
 			{Key: "all pods bound", Value: lastOf(s.bound, n),
 				Note: "Apply until the last Pod was bound to the virtual node — the scheduling " +
 					"decision, not usability (all pods ready) and not the claim ledger " +
-					"(NodeClaims Bound)."},
+					"(NodeClaims Allocated)."},
 			{Key: "bind rate", Value: rate(len(s.bound), n, lastSample(s.bound), "workloads/s"),
 				Note: "Pods bound to the virtual node per second across that window."},
 			{Key: "teardown", Value: fmtDuration(drainTotal),
@@ -258,7 +256,7 @@ func renderHTMLReport(
 	case len(s.bound) < n || len(s.claims) < n || len(s.ready) < n:
 		// Ready named alongside the other two, not folded in: "bound but never Ready" is a
 		// provisioning or status problem, "never bound" is a placement one.
-		page.Verdict = fmt.Sprintf("INCOMPLETE — %d/%d pods bound, %d/%d claims Bound, %d/%d pods Ready%s",
+		page.Verdict = fmt.Sprintf("INCOMPLETE — %d/%d pods bound, %d/%d claims Allocated, %d/%d pods Ready%s",
 			len(s.bound), n, len(s.claims), n, len(s.ready), n, stalledSuffix(s.stalled))
 		page.VerdictBad = true
 	case d.remaining > 0:
@@ -441,8 +439,8 @@ func plainSummary(n int, s syncSamples, total, drainTotal time.Duration, d drain
 	fmt.Fprintf(&b, "Pods bound to %-18s   %s\n", fakeVirtualNode, stageLine(s.bound, n))
 	fmt.Fprintf(&b, "Pods Ready                         %s\n", stageLine(s.ready, n))
 	fmt.Fprintf(&b, "placement (Pod created → bound)    %s\n", spreadLine(s.placement))
-	fmt.Fprintf(&b, "NodeClaims Bound                   %s\n", stageLine(s.claims, n))
-	fmt.Fprintf(&b, "provisioning (NC created → Bound)  %s\n", spreadLine(s.provision))
+	fmt.Fprintf(&b, "NodeClaims Allocated               %s\n", stageLine(s.claims, n))
+	fmt.Fprintf(&b, "provisioning (NC → Allocated)      %s\n", spreadLine(s.provision))
 	fmt.Fprintf(&b, "teardown total                     %s\n", fmtDuration(drainTotal))
 	fmt.Fprintf(&b, "Pods gone                          %s\n", stageLine(d.podsGone, d.podsKnown))
 	fmt.Fprintf(&b, "NodeClaims gone                    %s\n", stageLine(d.gone, d.known))

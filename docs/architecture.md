@@ -275,19 +275,19 @@ Pod.status, written by pkg/vnode
 NodeClaim.status, written by NodeClaim controller
   present Pod, no instance yet       -> Provisioning
   present Pod, initializing instance -> Initializing
-  present Running Pod                -> Bound
+  present Running Pod                -> Allocated
   present deleting Pod               -> Terminating
   present terminal Pod               -> Terminated
-  absent after Bound/Terminating      -> delete self -> terminate finalizer
-  absent before Bound                 -> wait placementGracePeriod, then delete
+  absent after Allocated/Terminating -> delete self -> terminate finalizer
+  absent before Allocated            -> wait placementGracePeriod, then delete
 ```
 
 Important details:
 
-- `Bound` is the teardown guard. Once a claim has seen a Running Pod, a later Pod
+- `Allocated` is the teardown guard. Once a claim has seen a Running Pod, a later Pod
   disappearance is trusted as real teardown, not cache lag.
 - `Provisioning` and `Initializing` do not earn the guard. If the Pod is absent
-  before `Bound`, the controller waits `placementGracePeriod` (15 seconds) before
+  before `Allocated`, the controller waits `placementGracePeriod` (15 seconds) before
   deleting an orphaned claim.
 - `NodeClaimStatus.InstanceID` is recorded on a best-effort basis. The finalizer
   prefers it when present, but can still recover by matching provider instances
@@ -406,7 +406,7 @@ Reconcile behavior:
 
 - add the terminate finalizer before doing anything else;
 - fetch the served Pod by namespace/name and UID;
-- set coarse phase from the served Pod: `Provisioning`, `Bound`, `Terminating`, or
+- set coarse phase from the served Pod: `Provisioning`, `Allocated`, `Terminating`, or
   `Terminated`;
 - best-effort record `status.instanceID` by matching the provider instance by
   claim name;
@@ -435,7 +435,7 @@ Responsibilities:
 
 - validate environment-dependent provider availability and surface
   `Ready=False / UnknownProvider` when a referenced adapter is not registered;
-- compute `status.placed` from Bound NodeClaims per provider;
+- compute `status.placed` from Allocated NodeClaims per provider;
 - watch NodeClaims so placement counts update as instances come and go.
 
 Static spec rules are admission-time CEL validations. Examples: `Weighted`
@@ -562,13 +562,13 @@ spec:
   accelerator: A100-40GB:1
   poolRef: gpu-pool
 status:
-  phase: Bound
+  phase: Allocated
   instanceID: i-0123456789abcdef0
 ```
 
-Valid phases are `Provisioning`, `Bound`, `Terminating`, and `Terminated`. The
+Valid phases are `Provisioning`, `Allocated`, `Terminating`, and `Terminated`. The
 claim deliberately does not duplicate PodSpec and does not mirror fine-grained
-runtime status — `Bound` answers existence, not readiness.
+runtime status — `Allocated` answers existence, not readiness.
 
 ---
 

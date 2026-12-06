@@ -70,13 +70,13 @@ type PodReference struct {
 // The claim is a passive teardown ledger, not a status mirror: workload runtime
 // status (CPU/logs/restarts/readiness) belongs to the Pod (see pkg/vnode/status.go).
 // It tracks only what its own job needs, keyed off the served Pod: Provisioning
-// (no instance yet), Bound (an instance EXISTS — the guard the teardown backstop
-// trusts), Terminated (gone). Finer states like Preempted are absent because nothing
-// can detect them: InstanceState has no Preempted value, and an absent instance only
-// says it is gone, not why. Add a phase only when something actually sets it.
+// (no instance yet), Allocated (an instance EXISTS and holds its GPU — the guard the
+// teardown backstop trusts), Terminated (gone). Finer states like Preempted are absent
+// because nothing can detect them: InstanceState has no Preempted value, and an absent
+// instance only says it is gone, not why. Add a phase only when something actually sets it.
 //
 // The ledger's question is EXISTENCE, not readiness — a booting instance is just as
-// billable as a serving one, so both are Bound and readiness is left to the Pod.
+// billable as a serving one, so both are Allocated and readiness is left to the Pod.
 // (Hence no Initializing phase: a readiness distinction on an object that does not
 // track readiness.)
 type NodeClaimPhase string
@@ -84,30 +84,34 @@ type NodeClaimPhase string
 const (
 	// NodeClaimProvisioning: the served Pod has been observed but the external
 	// instance does not yet exist — provisioning is still allocating it. The claim
-	// does NOT earn the Bound teardown guard here: a Pod that vanishes while still
+	// does NOT earn the Allocated teardown guard here: a Pod that vanishes while still
 	// provisioning is treated as possible cache lag (grace window), not a real
 	// teardown, because we never confirmed an instance was actually created.
 	NodeClaimProvisioning NodeClaimPhase = "Provisioning"
 	// NOTE: there is deliberately no "Initializing" phase. It meant "exists but not
 	// reachable yet" and did NOT earn the teardown guard, which stranded a real,
 	// billable instance behind the grace window whenever its Pod vanished mid-boot.
-	// That state is now Bound; readiness lives on the Pod alone.
+	// That state is now Allocated; readiness lives on the Pod alone.
 	//
-	// NodeClaimBound: an external instance EXISTS at the provider. This is the durable
-	// guard the backstop trusts — a Bound claim whose Pod later disappears is a real
-	// teardown, not cache lag, so it is reclaimed immediately instead of after the
-	// grace window.
+	// NodeClaimAllocated: an external instance EXISTS at the provider and its GPU is
+	// committed. This is the durable guard the backstop trusts — an Allocated claim whose
+	// Pod later disappears is a real teardown, not cache lag, so it is reclaimed
+	// immediately instead of after the grace window.
 	//
 	// Existence, NOT readiness: a booting instance (EC2 "pending", or running with its
-	// 2/2 checks outstanding; a Modal sandbox whose probe has not passed) is Bound,
+	// 2/2 checks outstanding; a Modal sandbox whose probe has not passed) is Allocated,
 	// because it bills the same as one that is serving. Usability is the Pod's Ready
 	// condition.
-	NodeClaimBound NodeClaimPhase = "Bound"
+	NodeClaimAllocated NodeClaimPhase = "Allocated"
+	// NodeClaimBoundDeprecated is what Allocated was called before it was renamed. The
+	// NodeClaim controller rewrites it on the next reconcile; nothing else may set it.
+	// Remove it with Status.ProvisionedAt.
+	NodeClaimBoundDeprecated NodeClaimPhase = "Bound"
 	// NodeClaimTerminating: the served Pod is being deleted but the instance may not be
 	// reclaimed yet — teardown is in flight. Distinct from Terminated (already GONE):
 	// here the Pod object still exists (grace period draining, VK's DeletePod running,
 	// a finalizer pending), so the claim reads "going away" rather than being stranded
-	// on a stale Provisioning/Bound. A forward transition from ANY prior phase, since a
+	// on a stale Provisioning/Allocated. A forward transition from ANY prior phase, since a
 	// deleting Pod is on its way out regardless of provisioning progress. The claim
 	// self-deletes (firing the backstop) once the Pod object is fully gone.
 	NodeClaimTerminating NodeClaimPhase = "Terminating"
@@ -173,9 +177,15 @@ type NodeClaimStatus struct {
 	// +optional
 	EstimatedCostUSD string `json:"estimatedCostUSD,omitempty"`
 
-	// ProvisionedAt is when this claim was first observed holding a chargeable instance — the
+	// AllocatedAt is when this claim was first observed holding a chargeable instance — the
 	// instant billing began. Written once, in the same patch that opens LastAccruedAt, and never
 	// refreshed afterwards.
+	// +optional
+	AllocatedAt *metav1.Time `json:"allocatedAt,omitempty"`
+
+	// ProvisionedAt is AllocatedAt's name before the rename, kept for one release so claims
+	// written earlier migrate: the NodeClaim controller moves it into AllocatedAt and clears it.
+	// Read AllocatedAt; remove this with NodeClaimBoundDeprecated.
 	// +optional
 	ProvisionedAt *metav1.Time `json:"provisionedAt,omitempty"`
 

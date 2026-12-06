@@ -69,7 +69,7 @@ export function Overview() {
   const total = o.instances + o.waiting;
   const providerNames = state.providers.map((p) => p.name);
   // Waiting takes a series hue, not a status one: it is a phase, not a problem (slow waits are Issues).
-  const phaseColor = { Waiting: slot(6), Provisioning: "var(--accent)", Bound: "var(--good)", Terminating: "var(--text-3)" } as const;
+  const phaseColor = { Waiting: slot(6), Provisioning: "var(--accent)", Allocated: "var(--good)", Terminating: "var(--text-3)" } as const;
   const worst = issues.find((i) => i.tone === "critical") ?? issues[0];
   // Ranked by what each has cost since it started, not by its rate: the question is where the
   // money went, and a cheap instance running for a day can outspend a pricey new one.
@@ -112,7 +112,7 @@ export function Overview() {
           )} />
         <Kpi label="Instances" to="/instances" value={total}
           sub={total === 0 ? "None running" : (
-            <SegmentedBar compact parts={(["Waiting", "Provisioning", "Bound", "Terminating"] as const).map((p) => ({
+            <SegmentedBar compact parts={(["Waiting", "Provisioning", "Allocated", "Terminating"] as const).map((p) => ({
               key: p, value: p === "Waiting" ? o.waiting : o.byPhase[p] ?? 0, color: phaseColor[p],
             }))} />
           )} />
