@@ -199,6 +199,10 @@ func TestPlacement_UngatesAndRoutesAndCreatesClaim(t *testing.T) {
 	if nc.Spec.Accelerator != "H100:1" {
 		t.Fatalf("expected claim to record accelerator H100:1, got %q", nc.Spec.Accelerator)
 	}
+	// Created with the finalizer, not left for the NodeClaim controller to add later.
+	if !hasFinalizer(&nc) {
+		t.Fatalf("expected claim created with %s, got %v", nebulav1alpha1.TerminateInstanceFinalizer, nc.Finalizers)
+	}
 }
 
 func TestPlacement_FirstMatchingProviderWins(t *testing.T) {

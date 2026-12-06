@@ -115,8 +115,8 @@ func (r *NodeClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return r.reconcileDelete(ctx, &nc)
 	}
 
-	// Ensure the terminate finalizer is present before the claim is treated as
-	// placed, so a delete that races provisioning still triggers teardown.
+	// ensureClaim creates claims with the finalizer; this covers claims made before
+	// it did, and any whose finalizer was stripped by hand.
 	if !controllerutil.ContainsFinalizer(&nc, nebulav1alpha1.TerminateInstanceFinalizer) {
 		controllerutil.AddFinalizer(&nc, nebulav1alpha1.TerminateInstanceFinalizer)
 		if err := r.Update(ctx, &nc); err != nil {
