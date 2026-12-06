@@ -137,15 +137,6 @@ func (r *NodeClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		// ensureClaim creates the claim with no status. So this is a real teardown — delete
 		// the claim so its finalizer fires the backstop. Provisioning counts too: waiting
 		// on it delayed every workload deleted while its instance was still booting.
-		//
-		// An instance the virtual kubelet confirmed before this controller ever looked has no
-		// accrual anchor yet; open it first so the teardown is billed (see markPhase).
-		if stampAccrualStart(&nc) {
-			if err := r.patchStatus(ctx, &nc); err != nil {
-				return ctrl.Result{}, err
-			}
-			seedClaimBaseline(&nc)
-		}
 		log.Info("served Pod is gone after being observed placed; deleting claim to trigger teardown",
 			"pod", nc.Spec.PodRef.Name, "phase", nc.Status.Phase)
 		return ctrl.Result{}, r.deleteSelf(ctx, &nc)
@@ -355,15 +346,15 @@ func (r *NodeClaimReconciler) markPhase(ctx context.Context, nc *nebulav1alpha1.
 	if stampCostLabels(nc, pod) {
 		changed = true
 	}
-	// After the price and attribution, so no window is charged before we know who to charge it
-	// to, and BEFORE the phase moves on: the virtual kubelet records Allocated, and a Pod deleted
-	// before this reconcile would otherwise reach Terminating unanchored and bill no teardown. A
-	// finished Pod's instance is gone, so it opens nothing.
-	if phase != nebulav1alpha1.NodeClaimTerminated && stampAccrualStart(nc) {
-		changed = true
-	}
 	if phase != "" {
 		nc.Status.Phase = phase
+		changed = true
+	}
+	// Last, so it sees the phase and price set above, and in the same patch as the attribution,
+	// so no window is charged before we know who to charge it to. A Pod deleted or finished before
+	// this controller ever saw its claim Allocated opens no window: a known undercount, closed in
+	// the provision-first refactor by opening it where Allocated is written.
+	if stampAccrualStart(nc) {
 		changed = true
 	}
 	if changed {

@@ -934,79 +934,10 @@ func TestStampAccrualStart(t *testing.T) {
 // Deleting a claim that never got capacity must cost nothing, through the real reconcile.
 //
 // The path that made this a leak is not obvious from either half: a Provisioning claim is not
-// billable, but deleting its Pod promotes it straight past Allocated to Terminating (phaseFromPod
-// checks the deletion before the Allocated hold), and Terminating IS billable — so the same patch
+// billable, but deleting its Pod promotes it straight to Terminating, and Terminating IS billable —
+// so the same patch
 // opened the claim's first accrual window, and teardown was then charged at the full GPU rate for
 // an instance that never existed.
-// The virtual kubelet records Allocated; this controller opens accrual. A Pod deleted before the
-// controller's first look at the Allocated claim must still bill its teardown, so the window opens
-// before the phase moves on. A finished Pod's instance is gone, so it opens none.
-func TestMarkPhase_AllocatedClaimOpensItsWindowBeforeMovingOn(t *testing.T) {
-	cases := map[string]struct {
-		pod        func(*corev1.Pod)
-		wantPhase  nebulav1alpha1.NodeClaimPhase
-		wantAnchor bool
-	}{
-		"deleted before the first look": {
-			pod: func(p *corev1.Pod) {
-				now := metav1.Now()
-				p.DeletionTimestamp = &now
-				p.Finalizers = []string{"test.nebula.inftyai.com/hold"}
-			},
-			wantPhase: nebulav1alpha1.NodeClaimTerminating, wantAnchor: true,
-		},
-		"finished before the first look": {
-			pod:       func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded },
-			wantPhase: nebulav1alpha1.NodeClaimTerminated,
-		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			metrics.CostTotal.Reset()
-			pod := gpuPod("L4", 1, "64", "128Gi")
-			tc.pod(pod)
-			nc := newClaim("c1", "p1", "default", "uid-1", "fake")
-			nc.Spec.Accelerator = "L4:1"
-			nc.Spec.CapacityType = nebulav1alpha1.CapacityOnDemand
-			nc.Status.Phase = nebulav1alpha1.NodeClaimAllocated
-			pp := &pricedProvider{fakeProvider: &fakeProvider{name: "fake"}, rate: 12.9559}
-			r, c := newPricedReconciler(t, []client.Object{pod, nc}, pp)
-
-			reconcileClaim(t, r, "c1")
-
-			got := getClaim(t, c, "c1")
-			if got.Status.Phase != tc.wantPhase {
-				t.Fatalf("phase %q, want %q", got.Status.Phase, tc.wantPhase)
-			}
-			if (got.Status.LastAccruedAt != nil) != tc.wantAnchor {
-				t.Fatalf("accrual anchor %v, want one: %v", got.Status.LastAccruedAt, tc.wantAnchor)
-			}
-		})
-	}
-}
-
-// The same race with the Pod already gone: the controller's first look at an Allocated claim is
-// the Pod-absent path, which deletes it. Its teardown must still be billed.
-func TestReconcile_AllocatedClaimWithAGonePodOpensItsWindow(t *testing.T) {
-	metrics.CostTotal.Reset()
-	nc := newClaim("c1", "p1", "default", "uid-1", "fake")
-	nc.Spec.Accelerator = "L4:1"
-	nc.Status.Phase = nebulav1alpha1.NodeClaimAllocated
-	nc.Status.PriceUSDPerHour = "12.9559"
-	pp := &pricedProvider{fakeProvider: &fakeProvider{name: "fake"}, rate: 12.9559}
-	r, c := newPricedReconciler(t, []client.Object{nc}, pp)
-
-	reconcileClaim(t, r, "c1")
-
-	got := getClaim(t, c, "c1")
-	if got.DeletionTimestamp.IsZero() {
-		t.Fatal("a claim whose Pod is gone must be deleted")
-	}
-	if got.Status.LastAccruedAt == nil {
-		t.Fatal("deleted with no accrual anchor; its teardown would bill nothing")
-	}
-}
-
 func TestMarkPhase_TerminatingAProvisioningClaimOpensNoWindow(t *testing.T) {
 	metrics.CostTotal.Reset()
 
