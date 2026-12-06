@@ -120,14 +120,11 @@ const (
 // the external instance's lifecycle onto standard Pod status (pkg/vnode/status.go is
 // the only writer).
 //
-// They are public rather than private to pkg/vnode because they are a CONTRACT
-// between packages. The Pod phase is lossy — provisioning and booting both surface as
-// PodPending — so the reason is the only thing separating "no instance yet" from "an
-// instance exists and is coming up", and the NodeClaim controller keys its teardown
-// guard off exactly that (see desiredPhase). A rename on the writing side that the
-// reader missed would still compile, still pass tests, and silently leak paid
-// instances. They are also user-facing (operators match status.reason in jsonpath and
-// alerts), so the whole set lives here — not just the values with in-tree readers.
+// They are public rather than private to pkg/vnode because they are user-facing: the Pod
+// phase is lossy — provisioning and booting both surface as PodPending — so the reason is
+// the only thing separating "no instance yet" from "an instance exists and is coming up",
+// and operators match status.reason in jsonpath and alerts. Nothing in-tree reads them back:
+// the NodeClaim learns its instance from the provider (see vnode.recordInstance).
 const (
 	// PodReasonProvisioning: capacity has not been allocated yet. Stamped by CreatePod
 	// before it calls Provision, and HELD if Provision returns an id without reserving
@@ -141,10 +138,9 @@ const (
 	// (EC2 "pending"), running with reachability checks outstanding (<2/2, EC2's own
 	// "Initializing" term, which this mirrors), or a Modal sandbox whose probe has not
 	// passed. Distinct from Provisioning so a Pod stuck here points at a slow boot
-	// rather than a stuck allocation, and so the NodeClaim controller can tell an
-	// instance exists. VK stamps it only on EVIDENCE of existence: the provider
-	// observed the instance in List, or Provision reported it reserved (capacity
-	// committed, not merely requested). That is what makes it safe to key Allocated off.
+	// rather than a stuck allocation. VK stamps it only on EVIDENCE of existence: the
+	// provider observed the instance in List, or Provision reported it reserved (capacity
+	// committed, not merely requested).
 	PodReasonInitializing = "Initializing"
 	// PodReasonRunning: the provider reports the instance running.
 	PodReasonRunning = "Running"

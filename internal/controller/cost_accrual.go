@@ -221,7 +221,7 @@ func (a *CostAccrual) accrue(ctx context.Context, nc *nebulav1alpha1.NodeClaim) 
 //   - Phase. Only Allocated and Terminating hold an instance that exists (see NodeClaimPhase).
 //     Terminating bills only to CONTINUE what was already being charged, which an opened
 //     LastAccruedAt records — without it, deleting a Provisioning claim opens its FIRST window at
-//     teardown (see desiredPhase) and charges the reclaim of an instance that never existed.
+//     teardown (see phaseFromPod) and charges the reclaim of an instance that never existed.
 //     Provisioning is excluded and undercounts by roughly one poll tick, the same lag the phase
 //     itself carries.
 //   - Price. Empty means UNPRICED, not free (see Status.PriceUSDPerHour): no Pricer, or no

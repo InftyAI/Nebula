@@ -934,7 +934,7 @@ func TestStampAccrualStart(t *testing.T) {
 // Deleting a claim that never got capacity must cost nothing, through the real reconcile.
 //
 // The path that made this a leak is not obvious from either half: a Provisioning claim is not
-// billable, but deleting its Pod promotes it straight past Allocated to Terminating (desiredPhase
+// billable, but deleting its Pod promotes it straight past Allocated to Terminating (phaseFromPod
 // checks the deletion before the Allocated hold), and Terminating IS billable — so the same patch
 // opened the claim's first accrual window, and teardown was then charged at the full GPU rate for
 // an instance that never existed.

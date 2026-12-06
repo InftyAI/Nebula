@@ -124,7 +124,7 @@ func (r *NodeClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	if pod != nil {
-		// The workload is present: record what the Pod is the source of (see desiredPhase)
+		// The workload is present: record what the Pod is the source of (see phaseFromPod)
 		// and the bookkeeping that rides it, idempotently.
 		return ctrl.Result{}, r.markPhase(ctx, &nc, pod)
 	}
@@ -302,18 +302,20 @@ var phaseRank = map[nebulav1alpha1.NodeClaimPhase]int{
 	nebulav1alpha1.NodeClaimTerminated:   4,
 }
 
-// desiredPhase maps a present served Pod onto the part of the claim's lifecycle the Pod is the
-// source of: that it has been seen, and how it ends. Whether an instance exists and holds
-// capacity (Allocated) is the provider's to say, and the virtual kubelet records it from
-// Provision and List; nothing here infers it from the Pod's status.
+// phaseFromPod maps a present served Pod onto the phases the Pod is the source of: that it has
+// been seen, and how it ends.
 //
 //   - Terminal Pod (Failed/Succeeded) => Terminated. A restartPolicy:Never Pod lingers
 //     terminal rather than being deleted, so keying off existence alone would wedge the claim.
 //   - Pod being deleted => Terminating. Terminal wins: an already-gone instance is Terminated.
 //   - Otherwise => Provisioning, the record that the Pod was seen (see Reconcile's Pod-gone path).
 //
+// Allocated is not here: it is the instance's fact, recorded by the virtual kubelet from
+// Provision's answer and List (see vnode.recordInstance), never inferred from the Pod.
+// Terminated after bind is the instance's fact too, reaching the claim through the Pod VK fails.
+//
 // Returns "" when that would not move the claim forward (see phaseRank).
-func desiredPhase(nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) nebulav1alpha1.NodeClaimPhase {
+func phaseFromPod(nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) nebulav1alpha1.NodeClaimPhase {
 	want := nebulav1alpha1.NodeClaimProvisioning
 	switch {
 	case util.Finished(pod.Status.Phase):
@@ -327,13 +329,13 @@ func desiredPhase(nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) nebulav1alpha1.
 	return want
 }
 
-// markPhase reflects the served Pod into the claim's status: the phase desiredPhase maps it
+// markPhase reflects the served Pod into the claim's status: the phase phaseFromPod maps it
 // to, the teardown start, the price, the cost labels and the start of accrual, in one
 // idempotent write. A no-op writes nothing.
 func (r *NodeClaimReconciler) markPhase(ctx context.Context, nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) error {
-	// First, so desiredPhase ranks a claim written before the rename by its new name.
+	// First, so phaseFromPod ranks a claim written before the rename by its new name.
 	changed := migrateDeprecatedStatus(nc)
-	phase := desiredPhase(nc, pod)
+	phase := phaseFromPod(nc, pod)
 	if nc.Status.TerminatingAt == nil && !pod.DeletionTimestamp.IsZero() {
 		nc.Status.TerminatingAt = deletionRequestedAt(pod)
 		changed = true

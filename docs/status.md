@@ -14,7 +14,7 @@ Pod.status                    phase + reason + Ready condition
 
 provider.InstanceState + Provision's answer
         |  pkg/vnode recordInstance          (Allocated, instanceID)
-        |  internal/controller desiredPhase  (Provisioning, Terminating, Terminated, from the Pod)
+        |  internal/controller phaseFromPod  (Provisioning, Terminating, Terminated, from the Pod)
         v
 NodeClaim.status.phase        Provisioning | Allocated | Terminating | Terminated
 ```
