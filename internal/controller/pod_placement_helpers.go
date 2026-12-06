@@ -412,7 +412,9 @@ func requeueJitter(uid types.UID) time.Duration {
 // ensureClaim creates the NodeClaim for this placement if it does not already
 // exist. The claim is the durable teardown ledger (see NodeClaimReconciler): it
 // pins the Pod by UID, records the chosen provider and capacity tier, and labels
-// itself with the pool for status roll-up.
+// itself with the pool for status roll-up. It is created with
+// TerminateInstanceFinalizer already set, so no window exists in which a deleted
+// claim could drop the instance it was about to own.
 //
 // It returns ready=true only when a claim pinned to THIS Pod's UID exists, so the
 // caller may ungate. Two cases return ready=false with no error, telling the
@@ -427,7 +429,8 @@ func requeueJitter(uid types.UID) time.Duration {
 func (r *PodPlacementReconciler) ensureClaim(ctx context.Context, pod *corev1.Pod, pool *nebulav1alpha1.NodePool, p placement) (ready bool, err error) {
 	claim := &nebulav1alpha1.NodeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: util.ClaimName(pod.Namespace, pod.Name),
+			Name:       util.ClaimName(pod.Namespace, pod.Name),
+			Finalizers: []string{nebulav1alpha1.TerminateInstanceFinalizer},
 			Labels: map[string]string{
 				nebulav1alpha1.ManagedByLabel: nebulav1alpha1.ManagedByValue,
 				nebulav1alpha1.PoolLabel:      pool.Name,
