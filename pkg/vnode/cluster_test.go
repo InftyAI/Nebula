@@ -19,8 +19,10 @@ package vnode
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
@@ -166,5 +168,58 @@ func TestReconcileOnce_ReadsClaimsBeforeList(t *testing.T) {
 	NewHandler(fp, nil, nil, cluster).reconcileOnce(context.Background())
 	if cluster.claimsReads != 1 {
 		t.Fatalf("%d claim reads per tick, want 1", cluster.claimsReads)
+	}
+}
+
+func TestReconcileOnce_NeverRecordsARetiredInstance(t *testing.T) {
+	// A claim name outlives its instances: RunPod lists an EXITED pod until it is deleted, and
+	// Provision replaces it rather than adopting it. Recording the retired id would lock the
+	// claim out of its replacement, since an id is never replaced.
+	claim := nebulav1alpha1.NodeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "ns-p"},
+		Status:     nebulav1alpha1.NodeClaimStatus{Phase: nebulav1alpha1.NodeClaimProvisioning},
+	}
+	retired := provider.Instance{ID: "i-old", ClaimName: "ns-p", State: provider.InstanceTerminated}
+	cluster := openCluster()
+	cluster.claims = []nebulav1alpha1.NodeClaim{claim}
+	fp := &fakeProvider{list: []provider.Instance{retired}}
+	h := NewHandler(fp, nil, nil, cluster)
+
+	h.reconcileOnce(context.Background())
+	if len(cluster.patched) != 0 {
+		t.Fatalf("recorded %+v from a retired instance", cluster.patched[0].Status)
+	}
+
+	// Its replacement arrives, listed beside it, and is the one recorded.
+	fp.list = []provider.Instance{
+		{ID: "i-new", ClaimName: "ns-p", State: provider.InstancePending}, retired,
+	}
+	h.reconcileOnce(context.Background())
+	if len(cluster.patched) != 1 || cluster.patched[0].Status.InstanceID != "i-new" {
+		t.Fatalf("patched %v, want the replacement i-new", cluster.patched)
+	}
+}
+
+func TestReconcileOnce_NotifiesPodsBeforeWritingClaims(t *testing.T) {
+	// A slow or conflicting claim write must not hold up any Pod's status.
+	fp := &fakeProvider{provisionID: "inst-1"}
+	cluster := openCluster()
+	h := NewHandler(fp, nil, nil, cluster)
+	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	var notified atomic.Bool
+	h.NotifyPods(context.Background(), func(*corev1.Pod) { notified.Store(true) })
+	cluster.claims = []nebulav1alpha1.NodeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "default-p1"}}}
+	cluster.patchHook = func() {
+		if !notified.Load() {
+			t.Error("a claim was written before the tracked Pods were notified")
+		}
+	}
+	fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning}}
+
+	h.reconcileOnce(context.Background())
+	if len(cluster.patched) == 0 {
+		t.Fatal("the claim was never recorded")
 	}
 }

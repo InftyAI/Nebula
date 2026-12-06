@@ -985,6 +985,28 @@ func TestMarkPhase_AllocatedClaimOpensItsWindowBeforeMovingOn(t *testing.T) {
 	}
 }
 
+// The same race with the Pod already gone: the controller's first look at an Allocated claim is
+// the Pod-absent path, which deletes it. Its teardown must still be billed.
+func TestReconcile_AllocatedClaimWithAGonePodOpensItsWindow(t *testing.T) {
+	metrics.CostTotal.Reset()
+	nc := newClaim("c1", "p1", "default", "uid-1", "fake")
+	nc.Spec.Accelerator = "L4:1"
+	nc.Status.Phase = nebulav1alpha1.NodeClaimAllocated
+	nc.Status.PriceUSDPerHour = "12.9559"
+	pp := &pricedProvider{fakeProvider: &fakeProvider{name: "fake"}, rate: 12.9559}
+	r, c := newPricedReconciler(t, []client.Object{nc}, pp)
+
+	reconcileClaim(t, r, "c1")
+
+	got := getClaim(t, c, "c1")
+	if got.DeletionTimestamp.IsZero() {
+		t.Fatal("a claim whose Pod is gone must be deleted")
+	}
+	if got.Status.LastAccruedAt == nil {
+		t.Fatal("deleted with no accrual anchor; its teardown would bill nothing")
+	}
+}
+
 func TestMarkPhase_TerminatingAProvisioningClaimOpensNoWindow(t *testing.T) {
 	metrics.CostTotal.Reset()
 

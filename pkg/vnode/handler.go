@@ -718,7 +718,6 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 	for _, inst := range instances {
 		byClaim[inst.ClaimName] = inst
 	}
-	h.recordClaims(ctx, claims, byClaim)
 
 	h.mu.Lock()
 	trackedCount := len(h.tracked)
@@ -818,6 +817,9 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 			notify(p)
 		}
 	}
+
+	// Last, so a slow or conflicting claim write never delays a Pod's status.
+	h.recordClaims(ctx, claims, instances)
 }
 
 // claimsSnapshot lists this provider's claims for recordClaims. Nil on error, which skips
@@ -835,23 +837,47 @@ func (h *Handler) claimsSnapshot(ctx context.Context) []nebulav1alpha1.NodeClaim
 	return claims
 }
 
+// claimWriters bounds recordClaims' concurrent status writes. They share the manager's client
+// rate budget with every controller, so wider only queues inside this process.
+const claimWriters = 8
+
 // recordClaims carries this tick's List onto every claim of this provider, tracked or not:
 // the claim's instance facts come from the provider, and a claim can hold an instance its
 // Pod is not yet bound to. Only changes are written, so a steady fleet costs cache reads.
 // Failed writes are logged and redone next tick.
+//
+// Only live instances count. A claim name outlives its instances (RunPod lists an EXITED pod
+// until it is deleted, and Provision replaces it rather than adopting it), and recordInstance
+// never replaces an id, so recording a retired one would lock out its replacement for good.
 func (h *Handler) recordClaims(
-	ctx context.Context, claims []nebulav1alpha1.NodeClaim, byClaim map[string]provider.Instance,
+	ctx context.Context, claims []nebulav1alpha1.NodeClaim, instances []provider.Instance,
 ) {
+	live := make(map[string]provider.Instance, len(instances))
+	for _, inst := range instances {
+		if inst.State != provider.InstanceTerminated && inst.State != provider.InstanceFailed {
+			live[inst.ClaimName] = inst
+		}
+	}
 	log := logf.FromContext(ctx).WithName("vnode-poll").WithValues("provider", h.prov.Name())
+	sem := make(chan struct{}, claimWriters)
+	var wg sync.WaitGroup
 	for i := range claims {
-		inst, ok := byClaim[claims[i].Name]
+		inst, ok := live[claims[i].Name]
 		if !ok {
 			continue
 		}
-		if err := h.recordClaim(ctx, &claims[i], inst.ID, holdsCapacity(inst.State)); err != nil {
-			log.V(1).Info("could not record the instance on its NodeClaim", "claim", claims[i].Name, "error", err.Error())
-		}
+		nc := &claims[i]
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := h.recordClaim(ctx, nc, inst.ID, holdsCapacity(inst.State)); err != nil {
+				log.V(1).Info("could not record the instance on its NodeClaim", "claim", nc.Name, "error", err.Error())
+			}
+		}()
 	}
+	wg.Wait()
 }
 
 // recordClaim writes recordInstance's facts onto nc when they change anything. A conflict

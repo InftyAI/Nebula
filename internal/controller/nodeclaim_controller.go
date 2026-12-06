@@ -137,6 +137,15 @@ func (r *NodeClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		// ensureClaim creates the claim with no status. So this is a real teardown — delete
 		// the claim so its finalizer fires the backstop. Provisioning counts too: waiting
 		// on it delayed every workload deleted while its instance was still booting.
+		//
+		// An instance the virtual kubelet confirmed before this controller ever looked has no
+		// accrual anchor yet; open it first so the teardown is billed (see markPhase).
+		if stampAccrualStart(&nc) {
+			if err := r.patchStatus(ctx, &nc); err != nil {
+				return ctrl.Result{}, err
+			}
+			seedClaimBaseline(&nc)
+		}
 		log.Info("served Pod is gone after being observed placed; deleting claim to trigger teardown",
 			"pod", nc.Spec.PodRef.Name, "phase", nc.Status.Phase)
 		return ctrl.Result{}, r.deleteSelf(ctx, &nc)

@@ -211,8 +211,10 @@ type fakeCluster struct {
 	// claims is what Claims lists; patched records every PatchClaimStatus, in order.
 	claims      []nebulav1alpha1.NodeClaim
 	claimsReads int
+	patchMu     sync.Mutex // recordClaims patches concurrently
 	patched     []*nebulav1alpha1.NodeClaim
 	patchErr    error
+	patchHook   func()
 }
 
 func (f *fakeCluster) Claims(context.Context, string) ([]nebulav1alpha1.NodeClaim, error) {
@@ -228,9 +230,14 @@ func (f *fakeCluster) Claims(context.Context, string) ([]nebulav1alpha1.NodeClai
 }
 
 func (f *fakeCluster) PatchClaimStatus(_ context.Context, nc, _ *nebulav1alpha1.NodeClaim) error {
+	if f.patchHook != nil {
+		f.patchHook()
+	}
 	if f.patchErr != nil {
 		return f.patchErr
 	}
+	f.patchMu.Lock()
+	defer f.patchMu.Unlock()
 	f.patched = append(f.patched, nc.DeepCopy())
 	return nil
 }
