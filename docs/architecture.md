@@ -275,7 +275,7 @@ Pod.status, written by pkg/vnode
 NodeClaim.status, written by the virtual kubelet (facts about the instance)
   Provision returns an id            -> instanceID
   Provision returns Reserved         -> Allocated
-  List sees it Pending/Running       -> Allocated (and instanceID, if missing)
+  List sees that id Pending/Running  -> Allocated (and instanceID, if missing)
 
 NodeClaim.status, written by NodeClaim controller (what the Pod is the source of)
   present Pod                        -> Provisioning

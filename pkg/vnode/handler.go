@@ -840,38 +840,44 @@ func (h *Handler) claimsSnapshot(ctx context.Context) []nebulav1alpha1.NodeClaim
 // rate budget with every controller, so wider only queues inside this process.
 const claimWriters = 8
 
-// recordClaims carries this tick's List onto every claim of this provider, tracked or not:
-// the claim's instance facts come from the provider, and a claim can hold an instance its
-// Pod is not yet bound to. Only changes are written, so a steady fleet costs cache reads.
-// Failed writes are logged and redone next tick.
-//
-// Only live instances count. A claim name outlives its instances (RunPod lists an EXITED pod
-// until it is deleted, and Provision replaces it rather than adopting it), and recordInstance
-// never replaces an id, so recording a retired one would lock out its replacement for good.
+// recordClaims carries this tick's List onto the claims of the Pods this handler tracks. The id
+// is the one Provision returned (or re-adoption found), never read from List by claim name: a
+// name outlives its instance (RunPod lists an EXITED pod, a deleted kubernetes Pod drains), and
+// recordInstance never replaces an id. List only says whether that instance holds capacity.
+// Only changes are written; failed writes are redone next tick.
 func (h *Handler) recordClaims(
 	ctx context.Context, claims []nebulav1alpha1.NodeClaim, instances []provider.Instance,
 ) {
-	live := make(map[string]provider.Instance, len(instances))
+	byID := make(map[string]provider.Instance, len(instances))
 	for _, inst := range instances {
-		if inst.State != provider.InstanceTerminated && inst.State != provider.InstanceFailed {
-			live[inst.ClaimName] = inst
+		byID[inst.ID] = inst
+	}
+	h.mu.Lock()
+	ids := make(map[string]string, len(h.tracked))
+	for _, tp := range h.tracked {
+		if tp.instance != "" {
+			ids[tp.claimName] = tp.instance
 		}
 	}
+	h.mu.Unlock()
+
 	log := logf.FromContext(ctx).WithName("vnode-poll").WithValues("provider", h.prov.Name())
 	sem := make(chan struct{}, claimWriters)
 	var wg sync.WaitGroup
 	for i := range claims {
-		inst, ok := live[claims[i].Name]
+		id, ok := ids[claims[i].Name]
 		if !ok {
 			continue
 		}
+		inst, listed := byID[id]
+		allocated := listed && holdsCapacity(inst.State)
 		nc := &claims[i]
 		sem <- struct{}{}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := h.recordClaim(ctx, nc, inst.ID, holdsCapacity(inst.State)); err != nil {
+			if err := h.recordClaim(ctx, nc, id, allocated); err != nil {
 				log.V(1).Info("could not record the instance on its NodeClaim", "claim", nc.Name, "error", err.Error())
 			}
 		}()

@@ -117,9 +117,7 @@ func TestCreatePod_AFailedClaimWriteStillProvisions(t *testing.T) {
 	}
 }
 
-func TestReconcileOnce_RecordsEveryClaimOfTheProvider(t *testing.T) {
-	// None of these Pods is tracked: the facts come from List alone, which is what lets a
-	// claim record an instance its Pod is not bound to yet.
+func TestReconcileOnce_RecordsTrackedClaimsByTheirInstance(t *testing.T) {
 	claim := func(name string, phase nebulav1alpha1.NodeClaimPhase, id string) nebulav1alpha1.NodeClaim {
 		return nebulav1alpha1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
@@ -127,18 +125,24 @@ func TestReconcileOnce_RecordsEveryClaimOfTheProvider(t *testing.T) {
 		}
 	}
 	cluster := openCluster()
+	fp := &fakeProvider{}
+	h := NewHandler(fp, nil, nil, cluster)
+	for pod, id := range map[string]string{"booting": "i-b", "queued": "i-q", "steady": "i-s", "unlisted": "i-u"} {
+		h.store(testPod("ns", pod), "ns-"+pod, id, nil)
+	}
 	cluster.claims = []nebulav1alpha1.NodeClaim{
 		claim("ns-booting", nebulav1alpha1.NodeClaimProvisioning, ""),
 		claim("ns-queued", nebulav1alpha1.NodeClaimProvisioning, "i-q"),
 		claim("ns-steady", nebulav1alpha1.NodeClaimAllocated, "i-s"),
-		claim("ns-unlisted", nebulav1alpha1.NodeClaimProvisioning, ""),
+		claim("ns-unlisted", nebulav1alpha1.NodeClaimProvisioning, "i-u"),
+		claim("ns-untracked", nebulav1alpha1.NodeClaimProvisioning, ""),
 	}
-	fp := &fakeProvider{list: []provider.Instance{
+	fp.list = []provider.Instance{
 		{ID: "i-b", ClaimName: "ns-booting", State: provider.InstancePending},
 		{ID: "i-q", ClaimName: "ns-queued", State: provider.InstanceProvisioning},
 		{ID: "i-s", ClaimName: "ns-steady", State: provider.InstanceRunning},
-	}}
-	h := NewHandler(fp, nil, nil, cluster)
+		{ID: "i-x", ClaimName: "ns-untracked", State: provider.InstanceRunning},
+	}
 
 	h.reconcileOnce(context.Background())
 
@@ -148,7 +152,7 @@ func TestReconcileOnce_RecordsEveryClaimOfTheProvider(t *testing.T) {
 	}
 	if len(got) != 1 {
 		t.Fatalf("patched %v, want only ns-booting: a queued instance holds no capacity, a steady "+
-			"claim has nothing new, and an unlisted one has no facts", got)
+			"claim has nothing new, an unlisted one is not confirmed, an untracked one has no id", got)
 	}
 	if b := got["ns-booting"]; b.Phase != nebulav1alpha1.NodeClaimAllocated || b.InstanceID != "i-b" {
 		t.Fatalf("ns-booting recorded %+v, want Allocated with i-b", b)
@@ -171,32 +175,26 @@ func TestReconcileOnce_ReadsClaimsBeforeList(t *testing.T) {
 	}
 }
 
-func TestReconcileOnce_NeverRecordsARetiredInstance(t *testing.T) {
-	// A claim name outlives its instances: RunPod lists an EXITED pod until it is deleted, and
-	// Provision replaces it rather than adopting it. Recording the retired id would lock the
-	// claim out of its replacement, since an id is never replaced.
+func TestReconcileOnce_IgnoresAnotherInstanceUnderTheClaimName(t *testing.T) {
+	// A claim name outlives its instances: RunPod lists an EXITED pod until it is deleted, and a
+	// deleted kubernetes Pod lists NotReady while it drains. Recording that id would lock the
+	// claim out of its own instance, since an id is never replaced.
 	claim := nebulav1alpha1.NodeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "ns-p"},
 		Status:     nebulav1alpha1.NodeClaimStatus{Phase: nebulav1alpha1.NodeClaimProvisioning},
 	}
-	retired := provider.Instance{ID: "i-old", ClaimName: "ns-p", State: provider.InstanceTerminated}
 	cluster := openCluster()
 	cluster.claims = []nebulav1alpha1.NodeClaim{claim}
-	fp := &fakeProvider{list: []provider.Instance{retired}}
+	fp := &fakeProvider{list: []provider.Instance{
+		{ID: "i-new", ClaimName: "ns-p", State: provider.InstancePending},
+		{ID: "i-old", ClaimName: "ns-p", State: provider.InstanceNotReady},
+	}}
 	h := NewHandler(fp, nil, nil, cluster)
+	h.store(testPod("ns", "p"), "ns-p", "i-new", nil)
 
-	h.reconcileOnce(context.Background())
-	if len(cluster.patched) != 0 {
-		t.Fatalf("recorded %+v from a retired instance", cluster.patched[0].Status)
-	}
-
-	// Its replacement arrives, listed beside it, and is the one recorded.
-	fp.list = []provider.Instance{
-		{ID: "i-new", ClaimName: "ns-p", State: provider.InstancePending}, retired,
-	}
 	h.reconcileOnce(context.Background())
 	if len(cluster.patched) != 1 || cluster.patched[0].Status.InstanceID != "i-new" {
-		t.Fatalf("patched %v, want the replacement i-new", cluster.patched)
+		t.Fatalf("patched %v, want the tracked instance i-new", cluster.patched)
 	}
 }
 
