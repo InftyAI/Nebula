@@ -834,6 +834,11 @@ const (
 //
 // statusInitializing needs no case: it falls to the default, where every unrecognized
 // status maps to Pending so the poll loop keeps watching instead of going terminal early.
+//
+// KNOWN CONTRACT GAP: Pending and Running claim committed capacity, and the poll loop records
+// a claim Allocated from them, but a sandbox still queued for a GPU lands here too (and reads
+// Running without a probe). Harmless only while Provision blocks until placement; the
+// non-blocking Provision must first report a queued sandbox as InstanceProvisioning.
 func toState(modalStatus string) provider.InstanceState {
 	switch strings.ToLower(modalStatus) {
 	case statusRunning:

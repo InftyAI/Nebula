@@ -272,23 +272,30 @@ Pod.status, written by pkg/vnode
   List misses instance     -> Failed / Terminated
   DeletePod success        -> Succeeded / Terminated
 
-NodeClaim.status, written by NodeClaim controller
-  present Pod, no instance yet       -> Provisioning
-  present Pod, initializing instance -> Initializing
-  present Running Pod                -> Allocated
+NodeClaim.status, written by the virtual kubelet (facts about the instance)
+  Provision returns an id            -> instanceID
+  Provision returns Reserved         -> Allocated
+  List sees that id Pending/Running  -> Allocated (and instanceID, if missing)
+
+NodeClaim.status, written by NodeClaim controller (what the Pod is the source of)
+  present Pod                        -> Provisioning
   present deleting Pod               -> Terminating
   present terminal Pod               -> Terminated
-  absent after Allocated/Terminating -> delete self -> terminate finalizer
-  absent before Allocated            -> wait placementGracePeriod, then delete
+  absent after any phase             -> delete self -> terminate finalizer
+  absent before any phase            -> wait placementGracePeriod, then delete
 ```
 
 Important details:
 
-- `Allocated` is the teardown guard. Once a claim has seen a Running Pod, a later Pod
-  disappearance is trusted as real teardown, not cache lag.
-- `Provisioning` and `Initializing` do not earn the guard. If the Pod is absent
-  before `Allocated`, the controller waits `placementGracePeriod` (15 seconds) before
-  deleting an orphaned claim.
+- Phases only move forward (`Provisioning < Allocated < Terminating < Terminated`), so
+  the two writers cannot undo each other. The virtual kubelet's writes carry a
+  `resourceVersion` precondition and are redone next tick on conflict.
+- The claim's facts come from the provider, never from the Pod: the `instance-id`
+  annotation is for the Pod's readers and is not read back.
+- `Allocated` is the teardown guard: the instance exists, so a later Pod disappearance
+  is real teardown, not cache lag.
+- If the Pod is absent before the claim has any phase, the controller waits
+  `placementGracePeriod` (15 seconds) before deleting an orphaned claim.
 - `NodeClaimStatus.InstanceID` is recorded on a best-effort basis. The finalizer
   prefers it when present, but can still recover by matching provider instances
   by claim name through `List()`.
@@ -406,10 +413,9 @@ Reconcile behavior:
 
 - add the terminate finalizer before doing anything else;
 - fetch the served Pod by namespace/name and UID;
-- set coarse phase from the served Pod: `Provisioning`, `Allocated`, `Terminating`, or
-  `Terminated`;
-- best-effort record `status.instanceID` by matching the provider instance by
-  claim name;
+- set the phases the served Pod is the source of: `Provisioning` once seen, then
+  `Terminating` or `Terminated`, never moving a claim back (`Allocated` and
+  `status.instanceID` are the virtual kubelet's, from the provider);
 - when a previously observed Pod disappears, delete the claim so the finalizer
   runs teardown;
 - when a never-bound claim's Pod is absent, wait 15 seconds to protect against

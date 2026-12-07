@@ -110,7 +110,7 @@ type Handler struct {
 	// the Pod. Unlike blocklist, nil is NOT a no-op: provisioning refuses without it,
 	// because the alternative is enforcing a containment policy nobody has read (see
 	// poolFor and claimFor).
-	cluster ClusterReader
+	cluster Cluster
 
 	mu sync.Mutex
 
@@ -208,7 +208,7 @@ type placement struct {
 }
 
 // podMeta is the Pod metadata the virtual kubelet owns: the annotations it is the sole
-// writer of, both flowing outward to readers (operators, the NodeClaim controller) rather
+// writer of, both flowing outward to readers (operators, logship) rather
 // than in. Named fields rather than a map keyed by annotation because the set is fixed and
 // small, and the compiler should be the one that knows it.
 //
@@ -253,7 +253,7 @@ func (m podMeta) minus(done podMeta) podMeta {
 // recording) and client (the endpoint patch) may both be nil; cluster may not, for anything
 // that provisions — see poolFor and claimFor.
 func NewHandler(
-	prov provider.Provider, client kubernetes.Interface, blocklist Blocklister, cluster ClusterReader,
+	prov provider.Provider, client kubernetes.Interface, blocklist Blocklister, cluster Cluster,
 ) *Handler {
 	poll := prov.Capabilities().PollInterval
 	if poll <= 0 {
@@ -395,9 +395,8 @@ func (h *Handler) CreatePod(ctx context.Context, pod *corev1.Pod) error {
 		// VK's own accounting — not for a retry, which the store below suppresses.
 		h.markStatus(pod, corev1.PodFailed, reasonProvisionFailed, err.Error())
 		// Stored to SUPPRESS the create: tracked means GetPod returns non-nil, so VK takes the
-		// update branch instead of provisioning again.
-		//
-		// Safe only because Pod with empty instanceID will be terminated on the next poll tick.
+		// update branch instead of provisioning again. The entry leaves with the Pod (see
+		// DeletePod), which the placement controller reaps.
 		h.store(pod, claim, "", nil)
 		h.emit(pod)
 		return err
@@ -420,7 +419,7 @@ func (h *Handler) CreatePod(ctx context.Context, pod *corev1.Pod) error {
 	setEndpoint(pod, res.ConnectURL)
 	// The id travels the same way and for the same reason: stamped before store so the
 	// tracked copy carries it, published by the emit below, re-offered every tick until a
-	// write lands. Its reader is the NodeClaim controller (see InstanceIDAnnotation).
+	// write lands. For readers of the Pod (see InstanceIDAnnotation); the claim gets it below.
 	setInstanceID(pod, res.InstanceID)
 	h.store(pod, claim, res.InstanceID, place)
 
@@ -430,6 +429,12 @@ func (h *Handler) CreatePod(ctx context.Context, pod *corev1.Pod) error {
 	// without its credential. It does not gate the status: a Pod that provisioned is
 	// reported provisioned even if the Secret write failed.
 	h.persistCredential(ctx, pod, res.ConnectURL, res.ConnectToken)
+
+	// The fast path for the claim's facts, after the credential: that write is one-shot, and a
+	// slow patch here must not spend its deadline. The next poll tick records the same from List.
+	if err := h.recordClaim(ctx, nc, res.InstanceID, res.Reserved); err != nil {
+		log.Info("could not record the instance on its NodeClaim; the next poll tick will", "error", err.Error())
+	}
 
 	h.emit(pod)
 	return nil
@@ -696,6 +701,10 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 	h.mu.Lock()
 	listSeq := h.storeSeq
 	h.mu.Unlock()
+	// Before List, for the same reason as listSeq: a claim deleted and recreated while List is
+	// in flight then conflicts on its resourceVersion, instead of the new claim being written
+	// the old instance.
+	claims := h.claimsSnapshot(ctx)
 	instances, err := h.prov.List(ctx)
 	// The tick doubles as the credential probe: it runs on a cadence through the provider's
 	// auth path, so a token that dies mid-life shows up here every tick.
@@ -807,6 +816,88 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 			notify(p)
 		}
 	}
+
+	// Last, so a slow or conflicting claim write never delays a Pod's status.
+	h.recordClaims(ctx, claims, instances)
+}
+
+// claimsSnapshot lists this provider's claims for recordClaims. Nil on error, which skips
+// recording for this tick rather than the whole tick.
+func (h *Handler) claimsSnapshot(ctx context.Context) []nebulav1alpha1.NodeClaim {
+	if h.cluster == nil {
+		return nil
+	}
+	claims, err := h.cluster.Claims(ctx, h.prov.Name())
+	if err != nil {
+		logf.FromContext(ctx).WithName("vnode-poll").WithValues("provider", h.prov.Name()).
+			Error(err, "cannot list NodeClaims; their instance facts will not advance this tick")
+		return nil
+	}
+	return claims
+}
+
+// claimWriters bounds recordClaims' concurrent status writes. They share the manager's client
+// rate budget with every controller, so wider only queues inside this process.
+const claimWriters = 8
+
+// recordClaims carries this tick's List onto the claims of the Pods this handler tracks. The id
+// is the one Provision returned (or re-adoption found), never read from List by claim name: a
+// name outlives its instance (RunPod lists an EXITED pod, a deleted kubernetes Pod drains), and
+// recordInstance never replaces an id. List only says whether that instance holds capacity.
+// The claim must also serve the tracked Pod's UID, as claimFor checks: an entry outlives its Pod
+// when DeletePod fails, and a recreated Pod's claim takes the same name. Only changes are
+// written; failed writes are redone next tick.
+func (h *Handler) recordClaims(
+	ctx context.Context, claims []nebulav1alpha1.NodeClaim, instances []provider.Instance,
+) {
+	byID := make(map[string]provider.Instance, len(instances))
+	for _, inst := range instances {
+		byID[inst.ID] = inst
+	}
+	type served struct{ instance, podUID string }
+	h.mu.Lock()
+	tracked := make(map[string]served, len(h.tracked))
+	for _, tp := range h.tracked {
+		if tp.instance != "" && tp.pod.UID != "" {
+			tracked[tp.claimName] = served{tp.instance, string(tp.pod.UID)}
+		}
+	}
+	h.mu.Unlock()
+
+	log := logf.FromContext(ctx).WithName("vnode-poll").WithValues("provider", h.prov.Name())
+	sem := make(chan struct{}, claimWriters)
+	var wg sync.WaitGroup
+	for i := range claims {
+		t, ok := tracked[claims[i].Name]
+		if !ok || claims[i].Spec.PodRef.UID != t.podUID {
+			continue
+		}
+		id := t.instance
+		inst, listed := byID[id]
+		allocated := listed && holdsCapacity(inst.State)
+		nc := &claims[i]
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := h.recordClaim(ctx, nc, id, allocated); err != nil {
+				log.V(1).Info("could not record the instance on its NodeClaim", "claim", nc.Name, "error", err.Error())
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// recordClaim writes recordInstance's facts onto nc when they change anything. A conflict
+// means another writer moved the claim since the read, and the next tick recomputes from the
+// fresher copy.
+func (h *Handler) recordClaim(ctx context.Context, nc *nebulav1alpha1.NodeClaim, id string, allocated bool) error {
+	base := nc.DeepCopy()
+	if !recordInstance(nc, id, allocated) {
+		return nil
+	}
+	return h.cluster.PatchClaimStatus(ctx, nc, base)
 }
 
 // readyExpired maintains the not-usable clock and reports whether it has run past the
@@ -902,9 +993,8 @@ func setEndpoint(pod *corev1.Pod, endpoint string) {
 // is why persistMetadata falls back to trackedPod.instance. Anything that drops the
 // annotation from a tracked copy depends on that fallback to recover.
 //
-// It rides the Pod so the NodeClaim controller can record it from an object it already
-// has, instead of asking the provider for a full instance list on every reconcile (see
-// InstanceIDAnnotation). Same never-cleared rule as the endpoint.
+// It rides the Pod for the Pod's readers only (see InstanceIDAnnotation); the claim records
+// its own copy from the provider. Same never-cleared rule as the endpoint.
 func setInstanceID(pod *corev1.Pod, id string) {
 	setAnnotation(pod, nebulav1alpha1.InstanceIDAnnotation, id)
 }

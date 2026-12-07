@@ -207,6 +207,39 @@ type fakeCluster struct {
 	err        error // when set, every read fails with it
 	calls      int   // pool reads
 	claimCalls int
+
+	// claims is what Claims lists; patched records every PatchClaimStatus, in order.
+	claims      []nebulav1alpha1.NodeClaim
+	claimsReads int
+	patchMu     sync.Mutex // recordClaims patches concurrently
+	patched     []*nebulav1alpha1.NodeClaim
+	patchErr    error
+	patchHook   func()
+}
+
+func (f *fakeCluster) Claims(context.Context, string) ([]nebulav1alpha1.NodeClaim, error) {
+	f.claimsReads++
+	if f.err != nil {
+		return nil, f.err
+	}
+	out := make([]nebulav1alpha1.NodeClaim, len(f.claims))
+	for i := range f.claims {
+		f.claims[i].DeepCopyInto(&out[i])
+	}
+	return out, nil
+}
+
+func (f *fakeCluster) PatchClaimStatus(_ context.Context, nc, _ *nebulav1alpha1.NodeClaim) error {
+	if f.patchHook != nil {
+		f.patchHook()
+	}
+	if f.patchErr != nil {
+		return f.patchErr
+	}
+	f.patchMu.Lock()
+	defer f.patchMu.Unlock()
+	f.patched = append(f.patched, nc.DeepCopy())
+	return nil
 }
 
 func (f *fakeCluster) Pool(_ context.Context, name string) (*nebulav1alpha1.NodePool, error) {
@@ -579,7 +612,7 @@ func TestCreatePod_EmptyScopeDoesNotBlock(t *testing.T) {
 func TestCreatePod_BlocklistTTLFallsBackToDefault(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		cluster ClusterReader
+		cluster Cluster
 	}{{
 		name:    "pool sets no failover policy",
 		cluster: openCluster(),
@@ -1960,13 +1993,13 @@ func TestCreatePod_BlocklistRegionComesFromTheClaim(t *testing.T) {
 func TestCreatePod_FailsClosedWithoutClusterState(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		cluster func() ClusterReader
+		cluster func() Cluster
 		pod     func() *corev1.Pod
 	}{{
 		// A Pod that never went through placement: a scheduling gate can be removed by
 		// anyone who can patch the Pod, so reaching a virtual node proves nothing.
 		name:    "no pool label",
-		cluster: func() ClusterReader { return openCluster() },
+		cluster: func() Cluster { return openCluster() },
 		pod: func() *corev1.Pod {
 			pod := testPod("default", "p1")
 			delete(pod.Labels, nebulav1alpha1.PoolLabel)
@@ -1974,17 +2007,17 @@ func TestCreatePod_FailsClosedWithoutClusterState(t *testing.T) {
 		},
 	}, {
 		name:    "pool does not exist",
-		cluster: func() ClusterReader { return &fakeCluster{} },
+		cluster: func() Cluster { return &fakeCluster{} },
 		pod:     func() *corev1.Pod { return testPod("default", "p1") },
 	}, {
 		name:    "no reader wired",
-		cluster: func() ClusterReader { return nil },
+		cluster: func() Cluster { return nil },
 		pod:     func() *corev1.Pod { return testPod("default", "p1") },
 	}, {
 		// The claim is the ledger placement writes BEFORE it ungates, so its absence means
 		// this Pod's provisioning terms were never recorded — or never decided.
 		name: "claim does not exist",
-		cluster: func() ClusterReader {
+		cluster: func() Cluster {
 			c := openCluster()
 			c.claim = nil
 			return c
@@ -1994,7 +2027,7 @@ func TestCreatePod_FailsClosedWithoutClusterState(t *testing.T) {
 		// A same-named claim from a PRIOR Pod incarnation. Its region and tier were chosen
 		// for a different workload, so honouring it would provision on someone else's terms.
 		name: "claim names a different Pod",
-		cluster: func() ClusterReader {
+		cluster: func() Cluster {
 			c := openCluster()
 			c.claim.Spec.PodRef.UID = "pod-uid-stale"
 			return c

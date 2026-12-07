@@ -109,6 +109,7 @@ func NodeName(providerName string) string {
 // input that is not the workload's own shape is resolved from cluster state at provision
 // time rather than from the Pod (see Handler.poolFor and Handler.claimFor).
 // +kubebuilder:rbac:groups=nebula.inftyai.com,resources=nodepools;nodeclaims,verbs=get;list;watch
+// +kubebuilder:rbac:groups=nebula.inftyai.com,resources=nodeclaims/status,verbs=get;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;create;update;patch;delete
@@ -130,7 +131,7 @@ type Runner struct {
 	prov      provider.Provider
 	client    kubernetes.Interface
 	blocklist Blocklister
-	cluster   ClusterReader
+	cluster   Cluster
 	nodeName  string
 
 	// kubelet is the shared endpoint serving `kubectl logs` for every node. Nil is
@@ -145,7 +146,7 @@ type Runner struct {
 // the Pod, so a nil one leaves this node unable to provision at all (see Handler.poolFor).
 func NewRunner(
 	prov provider.Provider, client kubernetes.Interface, blocklist Blocklister,
-	kubelet *KubeletServer, cluster ClusterReader,
+	kubelet *KubeletServer, cluster Cluster,
 ) *Runner {
 	return &Runner{
 		prov:      prov,
