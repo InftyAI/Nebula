@@ -55,6 +55,16 @@ linters:
           - goconst
           - unparam
         path: _test\.go
+      # Copied from virtual-kubelet and kept as copied, so a diff against upstream stays readable
+      # (see pkg/podenv/README.md). resources.go and its tests are ours and still linted.
+      - linters:
+          - dupl
+          - goconst
+          - lll
+          - prealloc
+          - staticcheck
+          - unparam
+        path: pkg/podenv/(env|envvars|helper|env_test)\.go|pkg/podenv/expansion/
     paths:
       - third_party$
       - builtin$
