@@ -33,20 +33,16 @@ the drain finalizer do not. So one process discovers and ships every instance in
 restart replays each one from the beginning.
 
 It takes no arguments, and there are none to take: it lists Pods labelled
-`nebula.inftyai.com/enabled=true`, reads which provider each was placed on off its `spec.nodeSelector`
-(`nebula.inftyai.com/provider`), and reads the instance ID off the `nebula.inftyai.com/instance-id`
-annotation the virtual kubelet writes back once `Provision` returns one. A Pod without it is skipped,
-not an error.
-
-The annotation is the Pod owner's to edit, so it is checked before anything ships: the NodeClaim of
-the Pod's name must serve that exact Pod (`spec.podRef`, UID included), and the provider must confirm
-the instance is that claim's (for Modal, the sandbox's `nebula.inftyai.com/claim` tag). A Pod that
-fails either is logged as `NOT shipping` and never read.
+`nebula.inftyai.com/enabled=true`, and reads each one's provider and instance ID off the NodeClaim
+serving it (`spec.provider`, `status.instanceID`), which the virtual kubelet records from the
+provider. The claim must serve that exact Pod (`spec.podRef`, UID included), since two Pods can
+derive the same claim name. Nothing the Pod's owner can write names the instance, so a tenant cannot
+point logship at another tenant's. A Pod without a claim or an ID yet is skipped, not an error.
 
 ```console
 $ export MODAL_TOKEN_ID=ak-... MODAL_TOKEN_SECRET=as-...
 $ make run
-logship: watching Pods enabled nebula.inftyai.com/enabled instanceID nebula.inftyai.com/instance-id providers [modal]
+logship: watching Pods and NodeClaims enabled nebula.inftyai.com/enabled providers [modal]
 ```
 
 There is deliberately no way to name an instance — not to ship one, and not to read one either. A
@@ -132,9 +128,9 @@ Four things about a deployed one, in the order they bite:
   `nebula.inftyai.com` and the tenant IDs on the consumer's own:
 
   ```console
-  kubectl -n <namespace> get pod exp-1-sandbox-0 -o json | jq -r '
-    .metadata.annotations["nebula.inftyai.com/instance-id"],
-    .spec.nodeSelector["nebula.inftyai.com/provider"], (.metadata.labels)'
+  kubectl -n <namespace> get pod exp-1-sandbox-0 -o json | jq -r '.metadata.uid, (.metadata.labels)'
+  kubectl get nodeclaim <namespace>-exp-1-sandbox-0 -o json | jq -r '
+    .spec.podRef.uid, .spec.provider, .status.instanceID'
   ```
 
 In CloudWatch the record arrives one level down, under `log_processed`, with the agent's own identity

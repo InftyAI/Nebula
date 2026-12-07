@@ -17,10 +17,7 @@ limitations under the License.
 package main
 
 import (
-	"context"
-	"errors"
 	"sync"
-	"time"
 
 	"github.com/InftyAI/Nebula/components/logship/internal/emit"
 	"github.com/InftyAI/Nebula/components/logship/internal/modal"
@@ -59,7 +56,6 @@ var unsupported = map[string]bool{
 // One type because all three are the same lookup: the Pod said which provider it is on, and
 // everything else follows from resolving that once.
 type fleet struct {
-	ctx context.Context
 	set *provider.Set
 	sup *supervise.Supervisor
 
@@ -75,15 +71,10 @@ type fleet struct {
 	errf func(msg string, keysAndValues ...any)
 	logf func(msg string, keysAndValues ...any)
 
-	// skipped holds the instances already reported as unsupported, so each is said once. owned
-	// holds the ones the provider confirmed, so Owns runs once per instance, not per stream.
+	// skipped holds the instances already reported as unsupported, so each is said once.
 	mu      sync.Mutex
 	skipped map[supervise.Ref]bool
-	owned   map[supervise.Ref]bool
 }
-
-// ownsTimeout bounds one Owns call. A failure is a build failure, retried with backoff.
-const ownsTimeout = 30 * time.Second
 
 // Ensure starts copying an instance, after making room for it.
 //
@@ -110,7 +101,6 @@ func (f *fleet) Ensure(inst supervise.Instance) {
 func (f *fleet) Forget(ref supervise.Ref) {
 	f.mu.Lock()
 	delete(f.skipped, ref)
-	delete(f.owned, ref)
 	f.mu.Unlock()
 	f.sup.Forget(ref)
 }
@@ -146,9 +136,6 @@ func (f *fleet) streams(inst supervise.Instance) []string {
 func (f *fleet) build(inst supervise.Instance, stream string) (*ship.Pipeline, error) {
 	p, err := f.set.Get(inst.Provider)
 	if err != nil {
-		return nil, err
-	}
-	if err := f.verify(p, inst); err != nil {
 		return nil, err
 	}
 	src, err := p.Source(inst.ID, stream)
@@ -196,31 +183,4 @@ func (f *fleet) reserve(name string, instances int) bool {
 		return false
 	}
 	return true
-}
-
-// verify asks the provider whether the instance is the claim's, since the id came from an
-// annotation the Pod's owner can edit. Nothing is read from an instance before it says yes.
-func (f *fleet) verify(p provider.Provider, inst supervise.Instance) error {
-	f.mu.Lock()
-	done := f.owned[inst.Ref()]
-	f.mu.Unlock()
-	if done {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(f.ctx, ownsTimeout)
-	defer cancel()
-	if err := p.Owns(ctx, inst.ID, inst.Claim); err != nil {
-		if errors.Is(err, provider.ErrNotOwned) {
-			f.errf("NOT shipping: the instance on this Pod belongs to another claim",
-				"provider", inst.Provider, "instance", inst.ID, "pod", inst.Pod, "claim", inst.Claim, "err", err)
-		}
-		return err
-	}
-	f.mu.Lock()
-	if f.owned == nil {
-		f.owned = map[supervise.Ref]bool{}
-	}
-	f.owned[inst.Ref()] = true
-	f.mu.Unlock()
-	return nil
 }

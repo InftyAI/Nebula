@@ -87,8 +87,7 @@ func shipCluster(ctx context.Context, set *provider.Set) error {
 	}
 	f := newFleet(ctx, set)
 
-	logf("watching Pods", "enabled", nebulav1alpha1.EnabledLabel, "instanceID", nebulav1alpha1.InstanceIDAnnotation,
-		"providers", set.Names())
+	logf("watching Pods and NodeClaims", "enabled", nebulav1alpha1.EnabledLabel, "providers", set.Names())
 	w := &watch.Watcher{
 		Client:  client,
 		Dynamic: dyn,
@@ -105,7 +104,7 @@ func shipCluster(ctx context.Context, set *provider.Set) error {
 // newFleet wires the supervisor to the providers. Nothing is dialled here: a provider opens when the
 // first Pod on it arrives, so a cluster using one of them needs no credentials for the others.
 func newFleet(ctx context.Context, set *provider.Set) *fleet {
-	f := &fleet{ctx: ctx, set: set, sink: emit.New(os.Stdout), errf: errf, logf: logf}
+	f := &fleet{set: set, sink: emit.New(os.Stdout), errf: errf, logf: logf}
 	f.sup = supervise.New(ctx, supervise.Config{
 		Streams: f.streams,
 		Build:   f.build,
