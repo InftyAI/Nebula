@@ -337,18 +337,18 @@ func TestAnUnchangedIdIsNotAReplacement(t *testing.T) {
 	w := &Watcher{Fleet: &recorder{}}
 	first := modalRef("sb-1")
 
-	if old, ok := w.replace("ns/pod", first); ok {
+	if old, ok := w.replace("ns/pod", "uid-1", first); ok {
 		t.Errorf("first sighting displaced %v, want nothing", old)
 	}
-	if old, ok := w.replace("ns/pod", first); ok {
+	if old, ok := w.replace("ns/pod", "uid-1", first); ok {
 		t.Errorf("re-delivery displaced %v, want nothing", old)
 	}
-	if old, ok := w.replace("ns/pod", modalRef("sb-2")); !ok || old != first {
+	if old, ok := w.replace("ns/pod", "uid-1", modalRef("sb-2")); !ok || old != first {
 		t.Errorf("replacement displaced %v (ok=%t), want %v", old, ok, first)
 	}
 	// Asserted because the comparison is on the whole Ref: an unchanged id is not by itself what makes
 	// this a re-delivery.
-	if old, ok := w.replace("ns/pod", supervise.Ref{Provider: "aws", ID: "sb-2"}); !ok || old.Provider != "modal" {
+	if old, ok := w.replace("ns/pod", "uid-1", supervise.Ref{Provider: "aws", ID: "sb-2"}); !ok || old.Provider != "modal" {
 		t.Errorf("a second provider on the same id displaced %v (ok=%t), want the modal one", old, ok)
 	}
 }
@@ -398,5 +398,28 @@ func TestAPodAlreadyGoneIsNotStarted(t *testing.T) {
 	w.ensure(pod)
 	if len(rec.ensured) != 0 {
 		t.Fatalf("started %v for a Pod no longer in the cache", rec.ensured)
+	}
+}
+
+// A recreated Pod can be started before the old incarnation's delete arrives. That delete must
+// not stop the new Pod's streams, which would then restart from the beginning and ship twice.
+func TestAnOldIncarnationsDeleteSparesItsReplacement(t *testing.T) {
+	old := sandboxPod("exp-1-sandbox-0")
+	recreated := old.DeepCopy()
+	recreated.UID = "uid-recreated"
+	rec := &recorder{}
+	w := &Watcher{Fleet: rec, claims: claimStore(claimOf(old, "sb-old"))}
+	w.ensure(old)
+
+	w.claims = claimStore(claimOf(recreated, "sb-new"))
+	w.ensure(recreated)
+	w.forget(old)
+
+	if len(rec.forgot) != 1 || rec.forgot[0] != modalRef("sb-old") {
+		t.Fatalf("forgot %v, want only the old incarnation's sb-old", rec.forgot)
+	}
+	w.forget(recreated)
+	if len(rec.forgot) != 2 || rec.forgot[1] != modalRef("sb-new") {
+		t.Fatalf("forgot %v, want the replacement's own delete to stop sb-new", rec.forgot)
 	}
 }

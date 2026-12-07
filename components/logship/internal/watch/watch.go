@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
@@ -123,7 +124,10 @@ type Watcher struct {
 	// It exists to notice a REPLACED instance: re-provisioning gives the claim a new id, so the one it
 	// displaced gets no delete event of its own, and nothing else would ever forget it — a delete
 	// only ever names the instance the claim carries now.
-	shipped map[string]supervise.Ref
+	//
+	// The Pod's UID rides along so a recreated Pod's entry survives the old one's delete, which can
+	// arrive after the new Pod was already started.
+	shipped map[string]shippedEntry
 
 	// pods and claims are the informer caches, set by Run before either informer starts.
 	pods, claims cache.Store
@@ -208,7 +212,7 @@ func (w *Watcher) ensure(obj any) {
 	if !ok {
 		return
 	}
-	if old, ok := w.replace(podKey(pod), inst.Ref()); ok {
+	if old, ok := w.replace(podKey(pod), pod.UID, inst.Ref()); ok {
 		// This cuts the replaced instance's streams off mid-flight, losing whatever tail had not
 		// shipped — the same loss the drain finalizer will close. Stopping it anyway: the Pod no longer
 		// claims that instance, so leaving it running ships two instances' output under one pod name,
@@ -268,7 +272,7 @@ func (w *Watcher) forget(obj any) {
 	}
 	w.events.Lock()
 	defer w.events.Unlock()
-	started := w.drop(podKey(pod))
+	started := w.drop(podKey(pod), pod.UID)
 	if nc := w.claimOf(pod); serves(nc, pod) && nc.Status.InstanceID != "" {
 		if on := (supervise.Ref{Provider: nc.Spec.Provider, ID: nc.Status.InstanceID}); on != started {
 			w.Fleet.Forget(on)
@@ -279,27 +283,37 @@ func (w *Watcher) forget(obj any) {
 	}
 }
 
+type shippedEntry struct {
+	ref supervise.Ref
+	uid types.UID
+}
+
 // replace records the instance now on this Pod and returns the one it displaced, if there was one.
-func (w *Watcher) replace(key string, ref supervise.Ref) (supervise.Ref, bool) {
+// An entry of another UID is a previous incarnation's, whose instance is displaced just the same.
+func (w *Watcher) replace(key string, uid types.UID, ref supervise.Ref) (supervise.Ref, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.shipped == nil {
-		w.shipped = map[string]supervise.Ref{}
+		w.shipped = map[string]shippedEntry{}
 	}
-	old := w.shipped[key]
-	w.shipped[key] = ref
+	old := w.shipped[key].ref
+	w.shipped[key] = shippedEntry{ref: ref, uid: uid}
 	// The whole Ref, not the id: a Pod that changed providers displaced the old one just as surely, and
 	// comparing the pair covers that without a case for it.
 	return old, old.ID != "" && old != ref
 }
 
-// drop stops tracking the Pod, returning the instance it was started for.
-func (w *Watcher) drop(key string) supervise.Ref {
+// drop stops tracking the Pod, returning the instance it was started for. Only that incarnation's:
+// an entry of another UID belongs to the Pod that replaced it.
+func (w *Watcher) drop(key string, uid types.UID) supervise.Ref {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	started := w.shipped[key]
+	s, ok := w.shipped[key]
+	if !ok || s.uid != uid {
+		return supervise.Ref{}
+	}
 	delete(w.shipped, key)
-	return started
+	return s.ref
 }
 
 func podKey(pod *corev1.Pod) string { return pod.Namespace + "/" + pod.Name }
