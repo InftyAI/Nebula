@@ -1,7 +1,6 @@
 # Provisioning workflow: provision first, bind last
 
-Status: **in progress**. Landed: the NodeClaim is created with its finalizer (#183), `Bound` renamed
-to `Allocated` (#184). Everything else is not implemented yet.
+Status: **in progress**.
 
 How Nebula creates an instance for a Pod, and when the Pod is bound to it. It is the foundation
 for queueing support — priority, fairness and preemption all need a workload that survives a
@@ -177,13 +176,13 @@ Both used to be resolved after bind; the Provisioner now resolves them.
 - **The pull credential** moves as-is: `resolveRegistryAuth` already reads `imagePullSecrets`.
 - **Env** needs kubelet semantics. virtual-kubelet's resolver is
   `internal/podutils.PopulateEnvironmentVariables`, which Go will not let another module import, so
-  it is **copied** (`pkg/podenv`, #187) until virtual-kubelet releases
+  it is **copied** (`pkg/podenv`) until virtual-kubelet releases
   `nodeutil.PopulateEnvironmentVariables` (proposed upstream). The Provisioner calls it through the
   claim's virtual node, which already holds the Secret, ConfigMap and (empty) Service listers.
 - **One resolution only.** The PodController sets `SkipDownwardAPIResolution`: after bind it only
   adopts, so a second pass could only fail a Pod whose instance is already running. This also frees
   the copy from tracking virtual-kubelet's version.
-- Must keep working (#162): Secret and ConfigMap references, `metadata.*` fieldRefs, the Indexed Job
+- Must keep working: Secret and ConfigMap references, `metadata.*` fieldRefs, the Indexed Job
   completion index, service-link variables. None depends on the binding.
 - Depends on the binding: `spec.nodeName` is empty before bind, so the Provisioner sets it on its
   copy to the claim's virtual node first. `status.hostIP` / `status.podIP` have no value before
@@ -297,7 +296,7 @@ claim name; it now also feeds the claims whose Pods are not bound yet:
   poll writes the same fact if the waiter is lost to a restart or over the cap. Modal's waiter is
   today's mint wait (`CreateConnectToken`) moved off `Provision`; the `kubernetes` provider could
   watch its remote Pod. `Provision` itself stays one method.
-- The callback replaces `CreatePod`'s `recordClaim`, the fast path #185 added: `recordClaims` in the
+- The callback replaces `CreatePod`'s `recordClaim` fast path: `recordClaims` in the
   poll stays the only other writer of a claim's pre-bind facts. The end state should drop
   `recordClaims` and `claimsSnapshot` too, once the Provisioner and waiter own those facts: matching List by claim name is
   ambiguous when a name outlives its instance (RunPod EXITED, a draining `kubernetes` Pod).
@@ -353,7 +352,7 @@ Provisioner calls the non-blocking `Provision`; the poll loop writes unbound cla
 ungates on `Allocated`; `GetPod` adopts. The only adapter work is Modal's.
 
 - **User-visible rename.** `Bound` disappears from `kubectl get nodeclaims` and from the `phase` label
-  of the NodeClaim metrics (#173, #175); the dashboard's queries change in the same PR.
+  of the NodeClaim metrics; the dashboard's queries change in the same PR.
 - **Upgrade.** A startup migration rewrites existing claims: `Bound` → `Allocated`, `provisionedAt`
   → `allocatedAt`. For one release `provisionedAt` stays in the schema, deprecated, as a read
   fallback; the next release removes it.
