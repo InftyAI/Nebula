@@ -18,7 +18,6 @@ package v1
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -107,11 +106,7 @@ func (d *PodCustomDefaulter) Default(_ context.Context, pod *corev1.Pod) error {
 
 // +kubebuilder:webhook:path=/validate--v1-pod,mutating=false,failurePolicy=fail,sideEffects=None,groups="",resources=pods,verbs=create;update,versions=v1,name=vpod-v1.nebula.inftyai.com,admissionReviewVersions=v1
 
-// PodCustomValidator rejects an opted-in Pod the providers cannot run as written: they
-// launch one container and no init containers, expose at most one port (Modal's connect URL
-// routes to one; see modal.firstPort), and mount nothing from the cluster, so no volumes and
-// no service account. Admitting more would drop the rest silently. A host-network Pod is
-// refused for the same reason (see validatePod).
+// PodCustomValidator enforces the workload shape shared by external providers before placement.
 type PodCustomValidator struct{}
 
 var _ admission.Validator[*corev1.Pod] = &PodCustomValidator{}
@@ -177,20 +172,8 @@ func validatePod(pod *corev1.Pod) error {
 	if pod.Spec.NodeName != "" {
 		return nil // pre-bound: never placed, so never run by a provider (see needsPlacement)
 	}
-	if n := len(pod.Spec.Containers); n != 1 {
-		return fmt.Errorf("nebula runs exactly one container per Pod, got %d", n)
-	}
-	// Native sidecars are init containers too, so this rejects them as well.
-	if n := len(pod.Spec.InitContainers); n > 0 {
-		return fmt.Errorf("nebula does not run init containers, got %d", n)
-	}
-	if c := pod.Spec.Containers[0]; len(c.Ports) > 1 {
-		return fmt.Errorf("nebula exposes at most one port per Pod, container %q declares %d", c.Name, len(c.Ports))
-	}
-	// No provider runs it as written: Modal, RunPod and AWS drop the field, and the kubernetes
-	// provider's copy would put the real pod on its target node's own network.
-	if pod.Spec.HostNetwork {
-		return errors.New("nebula does not run host-network Pods: set spec.hostNetwork to false")
+	if err := util.ValidateExternalPodShape(&pod.Spec); err != nil {
+		return err
 	}
 	if err := validateAffinity(pod.Spec.Affinity); err != nil {
 		return err

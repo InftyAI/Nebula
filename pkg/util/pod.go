@@ -17,6 +17,9 @@ limitations under the License.
 package util
 
 import (
+	"errors"
+	"fmt"
+
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -43,4 +46,24 @@ func WorkloadKey(pod *corev1.Pod) string {
 		key += "/" + rev
 	}
 	return key
+}
+
+// ValidateExternalPodShape checks the Pod shape supported across Nebula providers.
+func ValidateExternalPodShape(spec *corev1.PodSpec) error {
+	if n := len(spec.Containers); n != 1 {
+		return fmt.Errorf("nebula runs exactly one container per Pod, got %d", n)
+	}
+	// Native sidecars are init containers too, so this rejects them as well.
+	if n := len(spec.InitContainers); n > 0 {
+		return fmt.Errorf("nebula does not run init containers, got %d", n)
+	}
+	if c := spec.Containers[0]; len(c.Ports) > 1 {
+		return fmt.Errorf("nebula exposes at most one port per Pod, container %q declares %d", c.Name, len(c.Ports))
+	}
+	// No provider runs it as written: Modal, RunPod and AWS drop the field, and the kubernetes
+	// provider's copy would put the real pod on its target node's own network.
+	if spec.HostNetwork {
+		return errors.New("nebula does not run host-network Pods: set spec.hostNetwork to false")
+	}
+	return nil
 }

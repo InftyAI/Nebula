@@ -89,7 +89,8 @@ type Provider interface {
 	// List returns every instance Nebula owns on this provider, in as few API calls as
 	// possible (ideally one). This is the engine of the poll loop: since no provider pushes
 	// events, preemption and termination are detected by an instance disappearing or
-	// changing state here.
+	// changing state here. A claim whose ownership or state could not be established
+	// can be returned with ErrObservationUnavailable so other claims can still advance.
 	List(ctx context.Context) ([]Instance, error)
 
 	// FindByClaim returns the instance for claimName that still holds resources (a stopped
@@ -167,6 +168,12 @@ type Provider interface {
 // every provider behaves the same and no adapter can quietly ignore one.
 type LogStreamer interface {
 	Logs(ctx context.Context, instanceID string) (io.ReadCloser, error)
+}
+
+// ClaimObserver is an optional scoped observation for adopting a Pod after a restart.
+// A nil result confirms absence only when the error is also nil.
+type ClaimObserver interface {
+	GetByClaim(ctx context.Context, claimName string) (*Instance, error)
 }
 
 // RegionAccelerators is OPTIONAL, for a provider whose regions do not all offer the same
@@ -450,7 +457,8 @@ type Instance struct {
 	Endpoint string
 	// Err, for InstanceFailed, is why, classified like a failed Provision: a provider sentinel
 	// (ErrNoCapacity, ErrSpec) decides what is blocked, in the provider's own words. Nil is the
-	// instance's own failure, which blocks nothing.
+	// instance's own failure, which blocks nothing. ErrObservationUnavailable means
+	// the claim could not be observed. Its state is unset and placement is unaffected.
 	Err error
 }
 
