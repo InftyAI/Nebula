@@ -369,9 +369,9 @@ timestamp rather than sorting, which keeps the output in the order the lines wer
 ## Permissions
 
 **Kubernetes, and nothing else.** Its own ServiceAccount and ClusterRole, narrower than the manager's:
-`get`/`list`/`watch` on Pods, read-only, no status writes, no CRDs — cluster-scoped only because
-instance Pods live one namespace per org. The drain finalizer will add NodeClaims and
-`patch` on `nodeclaims/finalizers`, leader election `coordination.k8s.io` leases, and the checkpoint
+`get`/`list`/`watch` on Pods and NodeClaims, read-only, no status writes — cluster-scoped only because
+instance Pods live one namespace per org. NodeClaims are read to check that a Pod's annotated
+instance is its own (see the README). The drain finalizer will add `patch` on `nodeclaims/finalizers`, leader election `coordination.k8s.io` leases, and the checkpoint
 whatever it stores cursors in; none of the three exists yet, so none is granted.
 
 **AWS and the node: none, structurally.** Writing to your own stdout is the least privilege a

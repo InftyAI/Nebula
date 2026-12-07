@@ -81,7 +81,7 @@ func run() error {
 // which is the whole of what the Deployment does. See this package's doc comment for why there is no
 // by-hand alternative.
 func shipCluster(ctx context.Context, set *provider.Set) error {
-	client, err := watch.NewClient()
+	client, dyn, err := watch.NewClient()
 	if err != nil {
 		return err
 	}
@@ -90,9 +90,10 @@ func shipCluster(ctx context.Context, set *provider.Set) error {
 	logf("watching Pods", "enabled", nebulav1alpha1.EnabledLabel, "instanceID", nebulav1alpha1.InstanceIDAnnotation,
 		"providers", set.Names())
 	w := &watch.Watcher{
-		Client: client,
-		Fleet:  f,
-		Log:    logf,
+		Client:  client,
+		Dynamic: dyn,
+		Fleet:   f,
+		Log:     logf,
 	}
 	if err := w.Run(ctx); err != nil {
 		return err
@@ -104,7 +105,7 @@ func shipCluster(ctx context.Context, set *provider.Set) error {
 // newFleet wires the supervisor to the providers. Nothing is dialled here: a provider opens when the
 // first Pod on it arrives, so a cluster using one of them needs no credentials for the others.
 func newFleet(ctx context.Context, set *provider.Set) *fleet {
-	f := &fleet{set: set, sink: emit.New(os.Stdout), errf: errf, logf: logf}
+	f := &fleet{ctx: ctx, set: set, sink: emit.New(os.Stdout), errf: errf, logf: logf}
 	f.sup = supervise.New(ctx, supervise.Config{
 		Streams: f.streams,
 		Build:   f.build,

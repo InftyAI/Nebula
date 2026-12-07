@@ -17,9 +17,14 @@ limitations under the License.
 package modal
 
 import (
+	"context"
 	"fmt"
 
+	sdk "github.com/modal-labs/modal-client/go"
+
+	"github.com/InftyAI/Nebula/components/logship/internal/provider"
 	"github.com/InftyAI/Nebula/components/logship/internal/ship"
+	nebulamodal "github.com/InftyAI/Nebula/pkg/provider/modal"
 )
 
 // Provider reads Modal sandbox logs. It implements the log provider port; see internal/provider.
@@ -28,6 +33,11 @@ import (
 // long-lived object rather than something built per instance.
 type Provider struct {
 	pool *Pool
+
+	// tags reads a sandbox's tags. Through the SDK rather than a Dial'd connection like the
+	// streams: unary calls need the SDK's rotating auth token.
+	tags  func(ctx context.Context, sandboxID string) (map[string]string, error)
+	close func()
 }
 
 // Open reads the tokens from the environment and builds the pool at its smallest useful size, one
@@ -41,7 +51,32 @@ func Open() (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Provider{pool: pool}, nil
+	client, err := sdk.NewClientWithOptions(&sdk.ClientParams{TokenID: creds.TokenID, TokenSecret: creds.TokenSecret})
+	if err != nil {
+		_ = pool.Close()
+		return nil, fmt.Errorf("modal client: %w", err)
+	}
+	tags := func(ctx context.Context, id string) (map[string]string, error) {
+		sb, err := client.Sandboxes.FromID(ctx, id, nil)
+		if err != nil {
+			return nil, err
+		}
+		return sb.GetTags(ctx, nil)
+	}
+	return &Provider{pool: pool, tags: tags, close: client.Close}, nil
+}
+
+// Owns checks the claim tag the manager's adapter stamps on every sandbox it creates
+// (nebulamodal.ClaimTagKey), the same tag it finds a claim's sandbox by.
+func (p *Provider) Owns(ctx context.Context, sandboxID, claim string) error {
+	tags, err := p.tags(ctx, sandboxID)
+	if err != nil {
+		return fmt.Errorf("reading the tags of sandbox %s: %w", sandboxID, err)
+	}
+	if got := tags[nebulamodal.ClaimTagKey]; got != claim {
+		return fmt.Errorf("sandbox %s is tagged for claim %q, not %q: %w", sandboxID, got, claim, provider.ErrNotOwned)
+	}
+	return nil
 }
 
 func (p *Provider) Streams() []string { return Descriptors }
@@ -77,4 +112,9 @@ func (p *Provider) Reserve(instances int) error {
 	return nil
 }
 
-func (p *Provider) Close() error { return p.pool.Close() }
+func (p *Provider) Close() error {
+	if p.close != nil {
+		p.close()
+	}
+	return p.pool.Close()
+}

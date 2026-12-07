@@ -38,6 +38,11 @@ It takes no arguments, and there are none to take: it lists Pods labelled
 annotation the virtual kubelet writes back once `Provision` returns one. A Pod without it is skipped,
 not an error.
 
+The annotation is the Pod owner's to edit, so it is checked before anything ships: the NodeClaim of
+the Pod's name must serve that exact Pod (`spec.podRef`, UID included), and the provider must confirm
+the instance is that claim's (for Modal, the sandbox's `nebula.inftyai.com/claim` tag). A Pod that
+fails either is logged as `NOT shipping` and never read.
+
 ```console
 $ export MODAL_TOKEN_ID=ak-... MODAL_TOKEN_SECRET=as-...
 $ make run

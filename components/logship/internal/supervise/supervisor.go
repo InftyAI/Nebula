@@ -49,8 +49,11 @@ type Instance struct {
 	// and never interpreted here; Config.Streams and Build are what route on it.
 	Provider string
 
-	ID     string
-	Pod    string
+	ID  string
+	Pod string
+	// Claim is the NodeClaim serving the Pod, which the provider must confirm owns ID before a
+	// line ships (see provider.Provider.Owns).
+	Claim  string
 	Labels map[string]string
 }
 
@@ -58,12 +61,16 @@ type Instance struct {
 // owns it, so two backends can mint the same string — see Instance.Provider. Keyed by the pair, that
 // collision is two tracked instances; keyed by the ID alone, the second Ensure was a silent no-op and
 // either Forget stopped the other one's streams.
+//
+// Claim is in the key too, so a Pod naming an instance that is not its own is tracked apart from
+// the real one: its Forget cannot stop the owner's streams, and its build fails provider.Owns.
 type Ref struct {
 	Provider string
 	ID       string
+	Claim    string
 }
 
-func (i Instance) Ref() Ref { return Ref{Provider: i.Provider, ID: i.ID} }
+func (i Instance) Ref() Ref { return Ref{Provider: i.Provider, ID: i.ID, Claim: i.Claim} }
 
 // Builder makes the pipeline for one stream of one instance.
 //

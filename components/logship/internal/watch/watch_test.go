@@ -24,10 +24,17 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
 	"github.com/InftyAI/Nebula/components/logship/internal/supervise"
+	"github.com/InftyAI/Nebula/pkg/util"
 )
 
 // sandboxPod is a Nebula sandbox Pod as it looks once the virtual kubelet has written the id back.
@@ -47,6 +54,7 @@ func sandboxPod(name, id string) *corev1.Pod {
 				"example.com/team-id":                 "t1",
 				"example.com/experiment-id":           "e1",
 			},
+			UID:         types.UID("uid-" + name),
 			Annotations: map[string]string{nebulav1alpha1.InstanceIDAnnotation: id},
 		},
 		Spec: corev1.PodSpec{NodeSelector: map[string]string{nebulav1alpha1.ProviderLabel: "modal"}},
@@ -122,10 +130,41 @@ func TestInstanceFor(t *testing.T) {
 	})
 }
 
-// modalRef is what a sandboxPod's instance is tracked under: the provider travels with the id, so a
-// Forget names both — see supervise.Ref.
-func modalRef(id string) supervise.Ref {
-	return supervise.Ref{Provider: "modal", ID: id}
+// modalRef is what a sandboxPod's instance is tracked under: the provider and the claim travel with
+// the id, so a Forget names all three — see supervise.Ref.
+func modalRef(pod *corev1.Pod, id string) supervise.Ref {
+	return supervise.Ref{Provider: "modal", ID: id, Claim: util.ClaimName(pod.Namespace, pod.Name)}
+}
+
+// claimFor is the NodeClaim the placement controller creates for pod, as the dynamic client
+// serves it.
+func claimFor(pod *corev1.Pod) *unstructured.Unstructured {
+	nc := &nebulav1alpha1.NodeClaim{
+		TypeMeta:   metav1.TypeMeta{APIVersion: nebulav1alpha1.GroupVersion.String(), Kind: "NodeClaim"},
+		ObjectMeta: metav1.ObjectMeta{Name: util.ClaimName(pod.Namespace, pod.Name)},
+		Spec: nebulav1alpha1.NodeClaimSpec{PodRef: nebulav1alpha1.PodReference{
+			Namespace: pod.Namespace, Name: pod.Name, UID: string(pod.UID),
+		}},
+	}
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(nc)
+	if err != nil {
+		panic(err)
+	}
+	return &unstructured.Unstructured{Object: obj}
+}
+
+func newDynamic(claims ...runtime.Object) *dynamicfake.FakeDynamicClient {
+	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{nodeClaims: "NodeClaimList"}, claims...)
+}
+
+// claimStore is the claim cache a Watcher reads when a test calls ensure without Run.
+func claimStore(claims ...*unstructured.Unstructured) cache.Store {
+	store := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	for _, c := range claims {
+		_ = store.Add(c)
+	}
+	return store
 }
 
 // recorder stands in for the Supervisor: the watch's contract is which calls it makes, not what the
@@ -133,6 +172,7 @@ func modalRef(id string) supervise.Ref {
 type recorder struct {
 	mu      sync.Mutex
 	ensured []string
+	claims  []string
 	forgot  []supervise.Ref
 }
 
@@ -140,6 +180,7 @@ func (r *recorder) Ensure(inst supervise.Instance) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.ensured = append(r.ensured, inst.ID)
+	r.claims = append(r.claims, inst.Claim)
 }
 
 func (r *recorder) Forget(ref supervise.Ref) {
@@ -169,20 +210,22 @@ func TestWatcherDrivesTheFleet(t *testing.T) {
 	// Present before the watch starts, so it arrives through the initial list rather than an event.
 	existing := sandboxPod("exp-1-sandbox-0", "sb-existing")
 	client := fake.NewSimpleClientset(existing)
+	pending := sandboxPod("exp-1-sandbox-1", "")
+	dyn := newDynamic(claimFor(existing), claimFor(pending))
 	rec := &recorder{}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	w := &Watcher{Client: client, Fleet: rec, Resync: time.Hour}
+	w := &Watcher{Client: client, Dynamic: dyn, Fleet: rec, Resync: time.Hour}
 	done := make(chan error, 1)
 	go func() { done <- w.Run(ctx) }()
 
+	// Possibly twice, once per informer: Ensure is idempotent, so a repeat is harmless.
 	rec.waitFor(t, "the existing pod to be ensured", func() bool {
-		return len(rec.ensured) == 1 && rec.ensured[0] == "sb-existing"
+		return len(rec.ensured) > 0 && rec.ensured[0] == "sb-existing"
 	})
 	// The ordinary path: a Pod is created before it has an id, and gains one when Provision returns.
-	pending := sandboxPod("exp-1-sandbox-1", "")
 	delete(pending.Annotations, nebulav1alpha1.InstanceIDAnnotation)
 	pods := client.CoreV1().Pods(pending.Namespace)
 	if _, err := pods.Create(ctx, pending, metav1.CreateOptions{}); err != nil {
@@ -205,7 +248,7 @@ func TestWatcherDrivesTheFleet(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec.waitFor(t, "the delete to forget it", func() bool {
-		return len(rec.forgot) == 1 && rec.forgot[0] == modalRef("sb-new")
+		return len(rec.forgot) == 1 && rec.forgot[0] == modalRef(provisioned, "sb-new")
 	})
 
 	cancel()
@@ -225,7 +268,7 @@ func TestAReplacedInstanceIsForgotten(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	w := &Watcher{Client: client, Fleet: rec, Resync: time.Hour}
+	w := &Watcher{Client: client, Dynamic: newDynamic(claimFor(pod)), Fleet: rec, Resync: time.Hour}
 	go func() { _ = w.Run(ctx) }()
 	rec.waitFor(t, "the first instance", func() bool {
 		return len(rec.ensured) > 0 && rec.ensured[0] == "sb-old"
@@ -236,7 +279,7 @@ func TestAReplacedInstanceIsForgotten(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec.waitFor(t, "the replaced instance to be forgotten", func() bool {
-		return len(rec.forgot) == 1 && rec.forgot[0] == modalRef("sb-old")
+		return len(rec.forgot) == 1 && rec.forgot[0] == modalRef(pod, "sb-old")
 	})
 	rec.waitFor(t, "the replacement to ship", func() bool {
 		for _, id := range rec.ensured {
@@ -253,7 +296,7 @@ func TestAReplacedInstanceIsForgotten(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec.waitFor(t, "the delete", func() bool {
-		return len(rec.forgot) == 2 && rec.forgot[1] == modalRef("sb-new")
+		return len(rec.forgot) == 2 && rec.forgot[1] == modalRef(pod, "sb-new")
 	})
 }
 
@@ -262,7 +305,8 @@ func TestAReplacedInstanceIsForgotten(t *testing.T) {
 // restart it from the beginning of its history.
 func TestAnUnchangedIdIsNotAReplacement(t *testing.T) {
 	w := &Watcher{Fleet: &recorder{}}
-	first := modalRef("sb-1")
+	pod := sandboxPod("pod", "")
+	first := modalRef(pod, "sb-1")
 
 	if old, ok := w.replace("ns/pod", first); ok {
 		t.Errorf("first sighting displaced %v, want nothing", old)
@@ -270,12 +314,12 @@ func TestAnUnchangedIdIsNotAReplacement(t *testing.T) {
 	if old, ok := w.replace("ns/pod", first); ok {
 		t.Errorf("re-delivery displaced %v, want nothing", old)
 	}
-	if old, ok := w.replace("ns/pod", modalRef("sb-2")); !ok || old != first {
+	if old, ok := w.replace("ns/pod", modalRef(pod, "sb-2")); !ok || old != first {
 		t.Errorf("replacement displaced %v (ok=%t), want %v", old, ok, first)
 	}
 	// Not reachable through a Pod, whose nodeSelector cannot change. Asserted because the comparison is
 	// on the whole Ref: an unchanged id is not by itself what makes this a re-delivery.
-	if old, ok := w.replace("ns/pod", supervise.Ref{Provider: "aws", ID: "sb-2"}); !ok || old.Provider != "modal" {
+	if old, ok := w.replace("ns/pod", supervise.Ref{Provider: "aws", ID: "sb-2", Claim: first.Claim}); !ok || old.Provider != "modal" {
 		t.Errorf("a second provider on the same id displaced %v (ok=%t), want the modal one", old, ok)
 	}
 }
@@ -283,14 +327,82 @@ func TestAnUnchangedIdIsNotAReplacement(t *testing.T) {
 // Instance Pod names are unique per org namespace, not per cluster: two orgs running the same
 // experiment name would otherwise evict each other's instances.
 func TestTwoOrgsCanRunTheSamePodName(t *testing.T) {
-	w := &Watcher{Fleet: &recorder{}}
 	a := sandboxPod("exp-1-sandbox-0", "sb-a")
 	b := sandboxPod("exp-1-sandbox-0", "sb-b")
 	b.Namespace = "org-00000000-0000-4000-8000-000000000002"
+	w := &Watcher{Fleet: &recorder{}, claims: claimStore(claimFor(a), claimFor(b))}
 
 	w.ensure(a)
 	w.ensure(b)
 	if got := w.Fleet.(*recorder).forgot; len(got) != 0 {
 		t.Errorf("forgot %v, want nothing: these are different Pods", got)
 	}
+}
+
+// The annotation is the Pod owner's to write, so a Pod is only shipped once the NodeClaim of its
+// name serves exactly it. The name alone would not do: team/x-job and team-x/job derive one claim.
+func TestAPodIsShippedOnlyForTheClaimThatServesIt(t *testing.T) {
+	victim := sandboxPod("job", "sb-victim")
+	victim.Namespace = "team-x"
+	attacker := sandboxPod("x-job", "sb-victim")
+	attacker.Namespace = "team"
+	if util.ClaimName(victim.Namespace, victim.Name) != util.ClaimName(attacker.Namespace, attacker.Name) {
+		t.Fatal("the two Pods must collide on the claim name for this test to mean anything")
+	}
+
+	for name, tc := range map[string]struct {
+		pod    *corev1.Pod
+		claims cache.Store
+	}{
+		"no claim yet":                         {pod: victim, claims: claimStore()},
+		"another Pod's claim of the same name": {pod: attacker, claims: claimStore(claimFor(victim))},
+		"a recreated Pod, old claim still there": {
+			pod:    func() *corev1.Pod { p := victim.DeepCopy(); p.UID = "uid-recreated"; return p }(),
+			claims: claimStore(claimFor(victim)),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := &recorder{}
+			w := &Watcher{Fleet: rec, claims: tc.claims}
+			w.ensure(tc.pod)
+			if len(rec.ensured) != 0 {
+				t.Fatalf("shipped %v", rec.ensured)
+			}
+		})
+	}
+
+	t.Run("its own claim", func(t *testing.T) {
+		rec := &recorder{}
+		w := &Watcher{Fleet: rec, claims: claimStore(claimFor(victim))}
+		w.ensure(victim)
+		if len(rec.ensured) != 1 || rec.claims[0] != "team-x-job" {
+			t.Fatalf("ensured %v for claims %v, want sb-victim for team-x-job", rec.ensured, rec.claims)
+		}
+	})
+}
+
+// A Pod seen before its claim is skipped, so the claim arriving must start it: nothing else would
+// until the next resync, ten minutes later.
+func TestAClaimArrivingLateStartsItsPod(t *testing.T) {
+	pod := sandboxPod("exp-1-sandbox-0", "sb-1")
+	dyn := newDynamic()
+	rec := &recorder{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w := &Watcher{Client: fake.NewSimpleClientset(pod), Dynamic: dyn, Fleet: rec, Resync: time.Hour}
+	go func() { _ = w.Run(ctx) }()
+
+	time.Sleep(50 * time.Millisecond)
+	rec.mu.Lock()
+	early := len(rec.ensured)
+	rec.mu.Unlock()
+	if early != 0 {
+		t.Fatalf("shipped %d instances before the claim existed", early)
+	}
+
+	if _, err := dyn.Resource(nodeClaims).Create(ctx, claimFor(pod), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	rec.waitFor(t, "the claim to start its Pod", func() bool { return len(rec.ensured) > 0 })
 }

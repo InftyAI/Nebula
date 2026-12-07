@@ -25,6 +25,7 @@ limitations under the License.
 package provider
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -51,6 +52,12 @@ type Provider interface {
 	// logs are simply absent.
 	Source(instanceID, stream string) (ship.Source, error)
 
+	// Owns reports whether instanceID is the instance the provider created for the NodeClaim named
+	// claim: nil if it is, an error wrapping ErrNotOwned if it is not, any other error if the
+	// backend could not say. The id comes from an annotation the Pod's owner can edit, so this is
+	// what keeps a Pod from naming another tenant's instance; see watch.
+	Owns(ctx context.Context, instanceID, claim string) error
+
 	// Reserve makes room for instances instances BEFORE any of their streams open, for a backend
 	// whose transport caps concurrent streams per connection. A backend with no such cap does
 	// nothing here.
@@ -63,6 +70,9 @@ type Provider interface {
 	// Close releases the backend's connections, once, at shutdown.
 	Close() error
 }
+
+// ErrNotOwned is Owns' answer for an instance that belongs to some other claim.
+var ErrNotOwned = errors.New("instance does not belong to this claim")
 
 // Factory opens one backend. Called at most once per process and only when a Pod needs that
 // backend: opening reads credentials and dials, and a cluster with nothing on a provider must not

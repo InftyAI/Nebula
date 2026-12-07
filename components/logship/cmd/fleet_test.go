@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"testing"
@@ -83,8 +84,21 @@ func TestRecordCarriesEveryPodLabel(t *testing.T) {
 	}
 }
 
-// stub is a log provider with one stream, whose instances have already ended.
-type stub struct{ reserved int }
+// stub is a log provider with one stream, whose instances have already ended. owns, when set,
+// answers Owns; nil confirms every instance.
+type stub struct {
+	reserved int
+	owns     func(id, claim string) error
+	asked    int
+}
+
+func (s *stub) Owns(_ context.Context, id, claim string) error {
+	s.asked++
+	if s.owns == nil {
+		return nil
+	}
+	return s.owns(id, claim)
+}
 
 func (s *stub) Streams() []string { return []string{"stdout"} }
 
@@ -109,6 +123,7 @@ func newTestFleet(t *testing.T, set *provider.Set) (*fleet, *[]string) {
 
 	var errs []string
 	f := &fleet{
+		ctx:  context.Background(),
 		set:  set,
 		sink: emit.New(io.Discard),
 		errf: func(msg string, _ ...any) { errs = append(errs, msg) },
@@ -188,5 +203,77 @@ func TestBuildRejectsAStreamTheProviderDoesNotHave(t *testing.T) {
 	inst := supervise.Instance{Provider: nebulaprovider.ProviderModal, ID: "sb-1"}
 	if _, err := f.build(inst, "stdlog"); err == nil {
 		t.Fatal("build accepted a stream the provider does not have")
+	}
+}
+
+func TestBuildShipsNothingFromAnInstanceItsClaimDoesNotOwn(t *testing.T) {
+	// The id came from an annotation the Pod's owner can edit: one naming another tenant's sandbox
+	// must not get a Source, whatever else is right about it.
+	p := &stub{owns: func(id, claim string) error {
+		return fmt.Errorf("sandbox %s is not %s's: %w", id, claim, provider.ErrNotOwned)
+	}}
+	set := provider.NewSet()
+	set.Register(nebulaprovider.ProviderModal, func() (provider.Provider, error) { return p, nil })
+	f, errs := newTestFleet(t, set)
+
+	inst := supervise.Instance{Provider: nebulaprovider.ProviderModal, ID: "sb-victim", Claim: "team-x-job"}
+	if _, err := f.build(inst, "stdout"); !errors.Is(err, provider.ErrNotOwned) {
+		t.Fatalf("build = %v, want ErrNotOwned", err)
+	}
+	if len(*errs) != 1 {
+		t.Errorf("%d errors reported, want the one saying why nothing ships", len(*errs))
+	}
+}
+
+func TestOwnershipIsAskedOncePerInstance(t *testing.T) {
+	// Two streams and every restart build again; the provider call is not worth repeating once it
+	// said yes, and a new incarnation is asked afresh.
+	p := &stub{}
+	set := provider.NewSet()
+	set.Register(nebulaprovider.ProviderModal, func() (provider.Provider, error) { return p, nil })
+	f, _ := newTestFleet(t, set)
+
+	inst := supervise.Instance{Provider: nebulaprovider.ProviderModal, ID: "sb-1", Claim: "ns-p"}
+	for range 3 {
+		if _, err := f.build(inst, "stdout"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p.asked != 1 {
+		t.Errorf("asked %d times, want 1", p.asked)
+	}
+	f.Forget(inst.Ref())
+	if _, err := f.build(inst, "stdout"); err != nil {
+		t.Fatal(err)
+	}
+	if p.asked != 2 {
+		t.Errorf("asked %d times after Forget, want 2", p.asked)
+	}
+}
+
+func TestAFailedOwnershipCheckIsRetriedNotCached(t *testing.T) {
+	// The provider being unreachable says nothing about the instance: the build fails, the
+	// supervisor retries it, and the next answer is asked for again.
+	calls := 0
+	p := &stub{owns: func(string, string) error {
+		calls++
+		if calls == 1 {
+			return errors.New("unavailable")
+		}
+		return nil
+	}}
+	set := provider.NewSet()
+	set.Register(nebulaprovider.ProviderModal, func() (provider.Provider, error) { return p, nil })
+	f, errs := newTestFleet(t, set)
+
+	inst := supervise.Instance{Provider: nebulaprovider.ProviderModal, ID: "sb-1", Claim: "ns-p"}
+	if _, err := f.build(inst, "stdout"); err == nil {
+		t.Fatal("build succeeded while the provider could not answer")
+	}
+	if len(*errs) != 0 {
+		t.Errorf("an outage was reported as a foreign instance: %v", *errs)
+	}
+	if _, err := f.build(inst, "stdout"); err != nil {
+		t.Fatalf("retry: %v", err)
 	}
 }

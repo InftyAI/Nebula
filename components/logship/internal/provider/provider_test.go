@@ -17,6 +17,7 @@ limitations under the License.
 package provider
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -34,8 +35,9 @@ func (s *stub) Streams() []string { return []string{"stdout"} }
 func (s *stub) Source(string, string) (ship.Source, error) {
 	return nil, fmt.Errorf("not used here")
 }
-func (s *stub) Reserve(int) error { return nil }
-func (s *stub) Close() error      { s.closed++; return nil }
+func (s *stub) Owns(context.Context, string, string) error { return nil }
+func (s *stub) Reserve(int) error                          { return nil }
+func (s *stub) Close() error                               { s.closed++; return nil }
 
 func (s *stub) factory() Factory {
 	return func() (Provider, error) {
