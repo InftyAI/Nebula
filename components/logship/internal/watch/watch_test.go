@@ -308,29 +308,26 @@ func TestAReplacedInstanceIsForgotten(t *testing.T) {
 }
 
 // A Pod seen before its claim is skipped, so the claim arriving must start it: nothing else would
-// until the next resync, ten minutes later.
+// until the next resync, ten minutes later. Driven handler by handler, so the order is certain.
 func TestAClaimArrivingLateStartsItsPod(t *testing.T) {
 	pod := sandboxPod("exp-1-sandbox-0")
-	dyn := newDynamic()
+	pods := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	_ = pods.Add(pod)
+	claims := claimStore()
 	rec := &recorder{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	w := &Watcher{Fleet: rec, pods: pods, claims: claims}
 
-	w := &Watcher{Client: fake.NewSimpleClientset(pod), Dynamic: dyn, Fleet: rec, Resync: time.Hour}
-	go func() { _ = w.Run(ctx) }()
-
-	time.Sleep(50 * time.Millisecond)
-	rec.mu.Lock()
-	early := len(rec.ensured)
-	rec.mu.Unlock()
-	if early != 0 {
-		t.Fatalf("shipped %d instances before the claim existed", early)
+	w.ensure(pod)
+	if len(rec.ensured) != 0 {
+		t.Fatalf("shipped %v before the claim existed", rec.ensured)
 	}
 
-	if _, err := dyn.Resource(nodeClaims).Create(ctx, unstructuredOf(claimOf(pod, "sb-1")), metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
+	nc := unstructuredOf(claimOf(pod, "sb-1"))
+	_ = claims.Add(nc)
+	w.claimChanged(nc)
+	if !rec.has("sb-1") {
+		t.Fatalf("ensured %v, want the claim's arrival to start sb-1", rec.ensured)
 	}
-	rec.waitFor(t, "the claim to start its Pod", func() bool { return rec.has("sb-1") })
 }
 
 // An unchanged id must not be read as a replacement: the informers re-deliver the same objects on
