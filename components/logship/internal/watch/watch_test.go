@@ -372,3 +372,34 @@ func TestTwoOrgsCanRunTheSamePodName(t *testing.T) {
 		t.Errorf("ensured %v, forgot %v, want both shipped and nothing forgotten", rec.ensured, rec.forgot)
 	}
 }
+
+// Deleting a Pod that never passed the claim check must not stop anyone's streams, though it
+// derives the real owner's claim name and its claim names the owner's instance.
+func TestDeletingARejectedPodForgetsNothing(t *testing.T) {
+	victim := sandboxPod("job")
+	victim.Namespace = "team-x"
+	attacker := sandboxPod("x-job")
+	attacker.Namespace = "team"
+	rec := &recorder{}
+	w := &Watcher{Fleet: rec, claims: claimStore(claimOf(victim, "sb-victim"))}
+
+	w.ensure(victim)
+	w.ensure(attacker)
+	w.forget(attacker)
+	if len(rec.ensured) != 1 || len(rec.forgot) != 0 {
+		t.Fatalf("ensured %v, forgot %v, want only the victim shipped and nothing forgotten", rec.ensured, rec.forgot)
+	}
+}
+
+// A claim event can hand ensure a Pod whose delete was already handled. Starting it then would
+// leave streams no delete event remains to stop.
+func TestAPodAlreadyGoneIsNotStarted(t *testing.T) {
+	pod := sandboxPod("exp-1-sandbox-0")
+	rec := &recorder{}
+	w := &Watcher{Fleet: rec, claims: claimStore(claimOf(pod, "sb-1")), pods: cache.NewStore(cache.MetaNamespaceKeyFunc)}
+
+	w.ensure(pod)
+	if len(rec.ensured) != 0 {
+		t.Fatalf("started %v for a Pod no longer in the cache", rec.ensured)
+	}
+}

@@ -113,7 +113,9 @@ type Watcher struct {
 	// Log matches supervise's, so cmd passes the same function to both. Nil is silent.
 	Log func(msg string, keysAndValues ...any)
 
-	mu sync.Mutex
+	// events serializes ensure and forget across the two informers; mu guards shipped alone.
+	events sync.Mutex
+	mu     sync.Mutex
 
 	// shipped is the instance each Pod was last started for, keyed namespace/name because instance Pod
 	// names repeat across the one-namespace-per-org layout.
@@ -188,6 +190,20 @@ func (w *Watcher) ensure(obj any) {
 	if !ok {
 		return
 	}
+	// Serialized with forget, and from the cache rather than the event: the two informers deliver
+	// independently, so a claim event can carry a Pod whose delete was already handled, and streams
+	// started for it would have no delete left to stop them.
+	w.events.Lock()
+	defer w.events.Unlock()
+	if w.pods != nil {
+		cur, exists, err := w.pods.GetByKey(podKey(pod))
+		if err != nil || !exists {
+			return
+		}
+		if pod, ok = cur.(*corev1.Pod); !ok {
+			return
+		}
+	}
 	inst, ok := instanceFor(pod, w.claimOf(pod))
 	if !ok {
 		return
@@ -250,6 +266,8 @@ func (w *Watcher) forget(obj any) {
 	if !ok {
 		return
 	}
+	w.events.Lock()
+	defer w.events.Unlock()
 	started := w.drop(podKey(pod))
 	if nc := w.claimOf(pod); serves(nc, pod) && nc.Status.InstanceID != "" {
 		if on := (supervise.Ref{Provider: nc.Spec.Provider, ID: nc.Status.InstanceID}); on != started {
