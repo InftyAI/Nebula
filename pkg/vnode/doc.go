@@ -23,7 +23,7 @@ limitations under the License.
 // the single source of truth for the workload's SHAPE, and nothing more: every
 // provisioning input that constrains rather than describes it is read from
 // cluster state the workload's owner cannot patch — the NodePool for policy, the
-// NodeClaim for the capacity tier and region placement chose (see ClusterReader).
+// NodeClaim for the capacity tier and region placement chose (see Cluster).
 // Instance identity is derived deterministically from the Pod (ClaimName), so a
 // provider whose List reports the claim tag can recover and reclaim an instance
 // across a controller restart without a durable ledger.

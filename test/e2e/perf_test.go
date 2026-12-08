@@ -240,8 +240,8 @@ type syncSamples struct {
 	bound   []time.Duration // Pod bound to the virtual node
 	// ready is the Pod's Ready condition turning True, which is the only stage here that
 	// says the workload can actually be USED: bound means the scheduler is done with it,
-	// and a NodeClaim reaches Allocated while the instance is merely known to exist (see
-	// desiredPhase — Initializing counts). So a batch can clear every other stage with
+	// and a NodeClaim reaches Allocated while the instance is merely known to exist, booting
+	// included (see vnode.recordInstance). So a batch can clear every other stage with
 	// every Pod still booting, and the teardown below would then be timing a delete that
 	// races provisioning rather than one against a settled fleet.
 	//
@@ -255,9 +255,9 @@ type syncSamples struct {
 	// placement is per Pod, bound − created: the gate coming off plus the bind.
 	placement []time.Duration
 	// provision is per NodeClaim, Allocated − created: created until an instance is known to
-	// exist. Not the provider call alone — a claim goes Allocated off its served POD's status
-	// (desiredPhase: Running, or the Initializing reason the vnode sets), so this window
-	// contains the bind and overlaps placement rather than following it.
+	// exist. Not the provider call alone — the virtual kubelet records Allocated from
+	// Provision's answer, and CreatePod only runs for a bound Pod, so this window contains
+	// the bind and overlaps placement rather than following it.
 	provision []time.Duration
 	// podNames is every Pod this batch was OBSERVED to have, which the teardown poll needs:
 	// deletion is fast at the head of the queue, so a Pod (and its claim) can be gone before

@@ -96,21 +96,13 @@ const (
 	EndpointAnnotation = "nebula.inftyai.com/endpoint"
 
 	// InstanceIDAnnotation carries the provider's id for the external instance backing
-	// this Pod. Written by the virtual kubelet as soon as Provision returns an id — which
-	// is the only place it is ever learned, since VK otherwise holds it in memory — and
-	// never cleared.
+	// this Pod, for whoever reads the Pod (logship, operators). Written by the virtual
+	// kubelet as soon as Provision returns an id, and never cleared.
 	//
-	// It exists so the NodeClaim controller can record status.InstanceID from the Pod it
-	// has already fetched. Before this it asked the PROVIDER, listing every instance and
-	// matching on claim name, on every reconcile until the id resolved: correct, but a
-	// provider API call per reconcile per claim, which against a real backend means
-	// hundreds of DescribeInstances/list calls for one large batch, into APIs that rate
-	// limit. The id is a fact VK already knows, so it flows outward on the Pod like the
-	// endpoint does rather than being searched for.
-	//
-	// The claim's own copy is still the durable one: teardown runs after the Pod is gone,
-	// so it reads status.InstanceID, falling back to List-by-claim-name when the id never
-	// made it across.
+	// Outward only: nothing reads it back into the NodeClaim. The workload's owner can write
+	// a Pod's annotations, so the claim's status.InstanceID comes from the provider instead
+	// (Provision's answer, then List), and teardown, which runs after the Pod is gone, reads
+	// that, falling back to List-by-claim-name.
 	InstanceIDAnnotation = "nebula.inftyai.com/instance-id"
 
 	// TerminateInstanceFinalizer is held by every NodeClaim to guarantee teardown. VK
@@ -128,14 +120,11 @@ const (
 // the external instance's lifecycle onto standard Pod status (pkg/vnode/status.go is
 // the only writer).
 //
-// They are public rather than private to pkg/vnode because they are a CONTRACT
-// between packages. The Pod phase is lossy — provisioning and booting both surface as
-// PodPending — so the reason is the only thing separating "no instance yet" from "an
-// instance exists and is coming up", and the NodeClaim controller keys its teardown
-// guard off exactly that (see desiredPhase). A rename on the writing side that the
-// reader missed would still compile, still pass tests, and silently leak paid
-// instances. They are also user-facing (operators match status.reason in jsonpath and
-// alerts), so the whole set lives here — not just the values with in-tree readers.
+// They are public rather than private to pkg/vnode because they are user-facing: the Pod
+// phase is lossy — provisioning and booting both surface as PodPending — so the reason is
+// the only thing separating "no instance yet" from "an instance exists and is coming up",
+// and operators match status.reason in jsonpath and alerts. Nothing in-tree reads them back:
+// the NodeClaim learns its instance from the provider (see vnode.recordInstance).
 const (
 	// PodReasonProvisioning: capacity has not been allocated yet. Stamped by CreatePod
 	// before it calls Provision, and HELD if Provision returns an id without reserving
@@ -149,10 +138,9 @@ const (
 	// (EC2 "pending"), running with reachability checks outstanding (<2/2, EC2's own
 	// "Initializing" term, which this mirrors), or a Modal sandbox whose probe has not
 	// passed. Distinct from Provisioning so a Pod stuck here points at a slow boot
-	// rather than a stuck allocation, and so the NodeClaim controller can tell an
-	// instance exists. VK stamps it only on EVIDENCE of existence: the provider
-	// observed the instance in List, or Provision reported it reserved (capacity
-	// committed, not merely requested). That is what makes it safe to key Allocated off.
+	// rather than a stuck allocation. VK stamps it only on EVIDENCE of existence: the
+	// provider observed the instance in List, or Provision reported it reserved (capacity
+	// committed, not merely requested).
 	PodReasonInitializing = "Initializing"
 	// PodReasonRunning: the provider reports the instance running.
 	PodReasonRunning = "Running"

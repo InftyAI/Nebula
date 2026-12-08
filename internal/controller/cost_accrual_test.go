@@ -652,7 +652,7 @@ nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="no
 // The whole chain --cost-labels exists for, through a real reconcile: a label on the served Pod
 // reaches the claim's status, and the window charged later comes out under it. Nothing is stamped
 // by hand here, so the two halves are only connected if markPhase picks the attribution up and
-// opens the accrual anchor in the SAME write it records the phase and price with.
+// opens the accrual anchor in the SAME write it records the price with.
 func TestMarkPhase_StampsAttributionThatIsThenBooked(t *testing.T) {
 	t.Cleanup(func() { metrics.ConfigureCostForTest(nil) })
 	metrics.ConfigureCostForTest([]string{"example.com/org-id"})
@@ -660,12 +660,11 @@ func TestMarkPhase_StampsAttributionThatIsThenBooked(t *testing.T) {
 
 	pod := gpuPod("H100", 1, "1", "1Gi")
 	pod.Labels["example.com/org-id"] = "acme"
-	withInstanceID(pod, "sb-1")
-
 	nc := newClaim("c1", "p1", "default", "uid-1", "fake")
 	nc.Spec.Accelerator = "H100:1"
 	nc.Spec.Region = "us-east-1"
 	nc.Spec.CapacityType = nebulav1alpha1.CapacityOnDemand
+	nc.Status.Phase = nebulav1alpha1.NodeClaimAllocated // recorded by the virtual kubelet
 
 	// Status writes are counted, not merely observed: a window charged before the attribution
 	// explaining it is durable is spend nobody can bill, so the four fields must land together.
@@ -749,12 +748,11 @@ func TestMarkPhase_SeedsBaseline(t *testing.T) {
 	metrics.CostTotal.Reset()
 
 	pod := gpuPod("H100", 1, "1", "1Gi")
-	withInstanceID(pod, "sb-1")
-
 	nc := newClaim("c1", "p1", "default", "uid-1", "fake")
 	nc.Spec.Accelerator = "H100:1"
 	nc.Spec.Region = "us-east-1"
 	nc.Spec.CapacityType = nebulav1alpha1.CapacityOnDemand
+	nc.Status.Phase = nebulav1alpha1.NodeClaimAllocated // recorded by the virtual kubelet
 
 	refuse := true
 	writes := 0
@@ -936,8 +934,8 @@ func TestStampAccrualStart(t *testing.T) {
 // Deleting a claim that never got capacity must cost nothing, through the real reconcile.
 //
 // The path that made this a leak is not obvious from either half: a Provisioning claim is not
-// billable, but deleting its Pod promotes it straight past Allocated to Terminating (desiredPhase
-// checks the deletion before the Allocated hold), and Terminating IS billable — so the same patch
+// billable, but deleting its Pod promotes it straight to Terminating, and Terminating IS billable —
+// so the same patch
 // opened the claim's first accrual window, and teardown was then charged at the full GPU rate for
 // an instance that never existed.
 func TestMarkPhase_TerminatingAProvisioningClaimOpensNoWindow(t *testing.T) {
