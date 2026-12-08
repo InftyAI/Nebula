@@ -181,9 +181,9 @@ spec:
                 type: object
               endpoint:
                 description: |-
-                  Endpoint is the address the provider returned at create (Modal's connect URL), written
-                  with InstanceID because no later call may return it. Empty for a provider that returns
-                  none (AWS, kubernetes); the Pod's endpoint annotation carries every provider's.
+                  Endpoint is the instance's reachable address: the one the provider returned at create
+                  (Modal's connect URL, which no later call returns), or the one it reports once booted
+                  (AWS's public DNS name). The source of the Pod's endpoint annotation, which only copies it.
                 type: string
               estimatedCostUSD:
                 description: |-

@@ -208,8 +208,8 @@ func TestReconcileOnce_NotifiesPodsBeforeWritingClaims(t *testing.T) {
 	}
 }
 
-// Only the instance the claim records gets an address, and a recorded one is never replaced:
-// a re-ask is an adopt, which returns none.
+// Only the instance the claim records gets an address, and an empty one never clears it: a
+// re-ask and Modal's Get return none.
 func TestRecordEndpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name, recorded, had, id, url, want string
@@ -218,7 +218,9 @@ func TestRecordEndpoint(t *testing.T) {
 		{name: "records", recorded: "i-1", id: "i-1", url: "https://a", want: "https://a", changed: true},
 		{name: "no address", recorded: "i-1", id: "i-1", want: ""},
 		{name: "another instance", recorded: "i-1", id: "i-2", url: "https://a", want: ""},
-		{name: "kept", recorded: "i-1", had: "https://a", id: "i-1", url: "https://b", want: "https://a"},
+		{name: "kept", recorded: "i-1", had: "https://a", id: "i-1", want: "https://a"},
+		{name: "unchanged", recorded: "i-1", had: "https://a", id: "i-1", url: "https://a", want: "https://a"},
+		{name: "moved", recorded: "i-1", had: "https://a", id: "i-1", url: "https://b", want: "https://b", changed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			nc := &nebulav1alpha1.NodeClaim{}

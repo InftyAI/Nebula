@@ -61,17 +61,17 @@ condition's message says what the Provisioner is waiting on. A Pod carrying a
 Pod is ABSENT: once the claim has any phase, it deletes itself and the terminate
 finalizer runs; before that, it waits `placementGracePeriod` first.
 
-The endpoint annotation is written on whichever path first knows the address, which
-differs by provider and is independent of phase. A provider that mints a connect URL
-at create time (Modal) has it from `Provision`, which records it on the NodeClaim
-(`status.endpoint`) with the instance id, after the Secret holding the matching bearer
-token was written; the virtual node copies it onto the Pod when it adopts the instance, so
-the endpoint is on the Pod before it is `Running`, and a restart before the bind loses
-nothing. A provider whose address only
-exists once the instance boots (AWS's public DNS name) reports it through `List()`, so
-the poll loop publishes it. Nothing ever clears the annotation: once written it stays
-for the Pod's life, which is what lets the two paths coexist and what makes the address
-survive a manager restart.
+The instance's address lives on its NodeClaim (`status.endpoint`); the Pod's endpoint
+annotation is a copy, so a reader that must trust it reads the claim, which only Nebula
+writes. It is recorded on whichever path first knows the address, which differs by
+provider and is independent of phase. A provider that mints a connect URL at create time
+(Modal) has it from `Provision`, which records it with the instance id, after the Secret
+holding the matching bearer token was written; the virtual node copies it onto the Pod
+when it adopts the instance, so the endpoint is on the Pod before it is `Running`, and a
+restart before the bind loses nothing. A provider whose address only exists once the
+instance boots (AWS's public DNS name) reports it through `List()`: the poll loop writes it
+to the claim, and onto the Pod only once that write succeeds, so the Pod lags it by one
+tick. An address that moves replaces the old one; an empty report never clears it.
 
 `Provision` returns `(id, reserved, error)`. `reserved` means the provider committed
 capacity, not merely accepted the request: AWS always does (`CreateFleet` with

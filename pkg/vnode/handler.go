@@ -479,17 +479,15 @@ func (h *Handler) GetPod(ctx context.Context, namespace, name string) (*corev1.P
 		return nil, notFound
 	}
 
-	// Modal reports no address on Get, so its create-time one comes from the claim.
-	endpoint := inst.Endpoint
-	if endpoint == "" {
-		endpoint = nc.Status.Endpoint
-	}
+	// From the claim alone: an address observed but not yet written there reaches the Pod
+	// with the next tick's claim write (see recordEndpoints).
+	endpoint := nc.Status.Endpoint
 	place := &placement{region: nc.Spec.Region, tier: nc.Spec.CapacityType}
 	if nc.CreationTimestamp.After(h.startedAt) {
 		place.provisioningAt = nc.CreationTimestamp.Time
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
-	applyState(pod, inst.State, endpoint, h.nowFn())
+	applyState(pod, inst.State, inst.Endpoint, h.nowFn())
 	setEndpoint(pod, endpoint)
 	setInstanceID(pod, inst.ID)
 	h.store(pod, claim, inst.ID, place)
@@ -590,6 +588,7 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 	// failed are placements to block once the lock is released: the TTL comes from the
 	// pod's NodePool, and that read does not belong under h.mu.
 	var failed []failedPlacement
+	var observed []observedEndpoint
 	updated, finished, gone := 0, 0, 0
 	for _, tp := range h.tracked {
 		inst, present := byClaim[tp.claimName]
@@ -628,9 +627,13 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 				break
 			}
 			applyState(tp.pod, state, inst.Endpoint, h.nowFn())
-			// The observed address, for a provider that cannot know it before boot.
-			// Empty for one that published at create, which must not clear it.
-			setEndpoint(tp.pod, inst.Endpoint)
+			// Empty for a provider that published at create, which must not clear it.
+			if ep := inst.Endpoint; ep != "" && ep != tp.pod.Annotations[nebulav1alpha1.EndpointAnnotation] &&
+				tp.pod.UID != "" {
+				observed = append(observed, observedEndpoint{
+					pod: tp.pod.DeepCopy(), claim: tp.claimName, instance: tp.instance, endpoint: ep,
+				})
+			}
 			h.observeReady(tp, state)
 		}
 		// Log before -> after every tick: a differing pair is the lifecycle moving
@@ -683,8 +686,56 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 		}
 	}
 
-	// Last, so a slow or conflicting claim write never delays a Pod's status.
+	// After the emits, so a slow or conflicting claim write never delays a Pod's status.
+	h.recordEndpoints(ctx, observed)
 	h.recordClaims(ctx, claims, instances)
+}
+
+// observedEndpoint is an address the poll loop saw that the tracked Pod does not carry yet.
+// pod is a copy, for its UID.
+type observedEndpoint struct {
+	pod                       *corev1.Pod
+	claim, instance, endpoint string
+}
+
+// recordEndpoints writes each observed address onto its claim, and only then onto the tracked
+// Pod, which the next tick emits: the claim is the source (see NodeClaimStatus.Endpoint), so the
+// Pod never shows an address its claim lacks. A failed write is retried by the next tick, which
+// observes the same difference.
+func (h *Handler) recordEndpoints(ctx context.Context, observed []observedEndpoint) {
+	log := logf.FromContext(ctx).WithName("vnode-poll").WithValues("provider", h.prov.Name())
+	sem := make(chan struct{}, claimWriters)
+	var wg sync.WaitGroup
+	for _, o := range observed {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := h.recordObservedEndpoint(ctx, o); err != nil {
+				log.V(1).Info("could not record the endpoint on its NodeClaim", "claim", o.claim, "error", err.Error())
+				return
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if tp, ok := h.tracked[key(o.pod.Namespace, o.pod.Name)]; ok && tp.instance == o.instance {
+				setEndpoint(tp.pod, o.endpoint)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (h *Handler) recordObservedEndpoint(ctx context.Context, o observedEndpoint) error {
+	nc, err := h.claimFor(ctx, o.pod, o.claim)
+	if err != nil {
+		return err
+	}
+	base := nc.DeepCopy()
+	if !recordEndpoint(nc, o.instance, o.endpoint) {
+		return nil
+	}
+	return h.cluster.PatchClaimStatus(ctx, nc, base)
 }
 
 // claimsSnapshot lists this provider's claims for recordClaims. Nil on error, which skips

@@ -1147,10 +1147,12 @@ func TestNotify_PersistsEndpointAnnotationOnce(t *testing.T) {
 		ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning, Endpoint: dns,
 	}}
 
-	// First tick: endpoint appears -> one patch.
+	// The tick that observes the endpoint records it on the claim; the next one emits the copy.
 	h.reconcileOnce(context.Background())
-	if patches != 1 {
-		t.Fatalf("expected exactly one patch when the endpoint first appears, got %d", patches)
+	before := patches
+	h.reconcileOnce(context.Background())
+	if patches != before+1 {
+		t.Fatalf("expected exactly one patch once the claim records the endpoint, got %d", patches-before)
 	}
 
 	// The annotation landed on the API-server object.
@@ -1162,10 +1164,10 @@ func TestNotify_PersistsEndpointAnnotationOnce(t *testing.T) {
 		t.Fatalf("expected endpoint persisted to API server, got %q", live.Annotations[nebulav1alpha1.EndpointAnnotation])
 	}
 
-	// Second tick with the same endpoint: deduped, no additional patch.
+	// Another tick with the same endpoint: deduped, no additional patch.
 	h.reconcileOnce(context.Background())
-	if patches != 1 {
-		t.Fatalf("an unchanged endpoint must not re-patch; got %d patches", patches)
+	if patches != before+1 {
+		t.Fatalf("an unchanged endpoint must not re-patch; got %d patches", patches-before)
 	}
 }
 
@@ -2299,5 +2301,36 @@ func TestLiteralEnv(t *testing.T) {
 		if _, err := literalEnv(pod(c)); err == nil {
 			t.Errorf("%s: an unresolved reference was accepted", name)
 		}
+	}
+}
+
+// An address observed after boot goes to the claim first, and onto the Pod only once the claim
+// records it: a failed claim write leaves the Pod without it, and the next tick retries.
+func TestPoll_ObservedEndpointGoesToTheClaimFirst(t *testing.T) {
+	const dns = "ec2-1-2-3-4.compute-1.amazonaws.com"
+	fp := &fakeProvider{provisionID: "inst-1"}
+	cluster := openCluster()
+	h := NewHandler(fp, nil, nil, cluster)
+	pod := testPod("default", "p1")
+	provisionAndAdopt(t, h, pod)
+	fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning, Endpoint: dns}}
+	annotated := func() string {
+		got, _ := h.GetPod(context.Background(), "default", "p1")
+		return got.Annotations[nebulav1alpha1.EndpointAnnotation]
+	}
+
+	cluster.patchErr = errors.New("conflict")
+	h.reconcileOnce(context.Background())
+	if ep := annotated(); ep != "" {
+		t.Fatalf("the Pod shows %q, which its claim does not record", ep)
+	}
+
+	cluster.patchErr = nil
+	h.reconcileOnce(context.Background())
+	if nc, _ := cluster.Claim(context.Background(), "default-p1"); nc.Status.Endpoint != dns {
+		t.Fatalf("claim endpoint = %q, want %q", nc.Status.Endpoint, dns)
+	}
+	if ep := annotated(); ep != dns {
+		t.Fatalf("Pod endpoint = %q, want the claim's %q", ep, dns)
 	}
 }

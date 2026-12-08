@@ -116,11 +116,11 @@ func recordInstance(nc *nebulav1alpha1.NodeClaim, id string, allocated bool) boo
 	return changed
 }
 
-// recordEndpoint records a create-time address on the claim, for GetPod to put on the Pod: no
-// later call returns it. Only for the instance the claim records, and never overwritten,
-// since a re-ask (an adopt) returns none.
+// recordEndpoint records the instance's address on the claim, returning whether it changed:
+// the create-time one from Provision, or one the poll loop observed. Only for the instance the
+// claim records, and an empty url never clears it, since a re-ask or a Get may return none.
 func recordEndpoint(nc *nebulav1alpha1.NodeClaim, id, url string) bool {
-	if url == "" || nc.Status.InstanceID != id || nc.Status.Endpoint != "" {
+	if url == "" || nc.Status.InstanceID != id || nc.Status.Endpoint == url {
 		return false
 	}
 	nc.Status.Endpoint = url
