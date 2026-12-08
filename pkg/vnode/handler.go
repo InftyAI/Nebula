@@ -479,18 +479,14 @@ func (h *Handler) GetPod(ctx context.Context, namespace, name string) (*corev1.P
 		return nil, notFound
 	}
 
-	// Modal reports no address on Get, so its create-time one comes from the claim.
-	endpoint := inst.Endpoint
-	if endpoint == "" {
-		endpoint = nc.Status.Endpoint
-	}
 	place := &placement{region: nc.Spec.Region, tier: nc.Spec.CapacityType}
 	if nc.CreationTimestamp.After(h.startedAt) {
 		place.provisioningAt = nc.CreationTimestamp.Time
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
-	applyState(pod, inst.State, endpoint, h.nowFn())
-	setEndpoint(pod, endpoint)
+	// From the claim once a poll has recorded the instance; until then from this live Get.
+	applyState(pod, inst.State, inst.Endpoint, h.nowFn())
+	applyClaim(pod, &nc.Status, h.nowFn())
 	setInstanceID(pod, inst.ID)
 	h.store(pod, claim, inst.ID, place)
 	log.Info("adopted instance", "instanceID", inst.ID, "state", inst.State)
@@ -567,10 +563,6 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 	h.mu.Lock()
 	listSeq := h.storeSeq
 	h.mu.Unlock()
-	// Before List, for the same reason as listSeq: a claim deleted and recreated while List is
-	// in flight then conflicts on its resourceVersion, instead of the new claim being written
-	// the old instance.
-	claims := h.claimsSnapshot(ctx)
 	instances, err := h.prov.List(ctx)
 	// The tick doubles as the credential probe: it runs on a cadence through the provider's
 	// auth path, so a token that dies mid-life shows up here every tick.
@@ -586,62 +578,59 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 
 	h.mu.Lock()
 	trackedCount := len(h.tracked)
-	emit := make([]*corev1.Pod, 0, trackedCount)
 	// failed are placements to block once the lock is released: the TTL comes from the
-	// pod's NodePool, and that read does not belong under h.mu.
+	// pod's NodePool, and that read does not belong under h.mu. observed go to their claims
+	// then, for the same reason.
 	var failed []failedPlacement
+	observed := make([]observation, 0, trackedCount)
 	updated, finished, gone := 0, 0, 0
 	for _, tp := range h.tracked {
 		inst, present := byClaim[tp.claimName]
-		before := statusSignature(tp.pod)
+		o := observation{claim: tp.claimName, instance: tp.instance}
 		switch {
 		// No reverse for a terminal or deleting pod.
 		case util.Finished(tp.pod.Status.Phase) || !tp.pod.DeletionTimestamp.IsZero():
 			finished++
+			continue
 		case !present && tp.storeSeq > listSeq:
 			// Stored while List was in flight; the next tick decides.
+			continue
 		case !present:
 			gone++
-			applyState(tp.pod, provider.InstanceTerminated, "", h.nowFn())
+			o.state = provider.InstanceTerminated
+			o.reason, o.message = endOf(o.state)
 		case inst.State == provider.InstanceFailed && inst.Err != nil:
 			// A failure the provider gave a reason for: the Provision error path, arriving
-			// late, so classified and blocked alike. Failing the Pod is once only, as Finished
-			// freezes it above.
+			// late, so classified and blocked alike.
 			updated++
 			err := fmt.Errorf("external instance failed: %w", inst.Err)
 			log.Info("external instance failed; failing the pod",
 				"pod", key(tp.pod.Namespace, tp.pod.Name), "instanceID", tp.instance, "error", err.Error())
-			applyClassifiedFailure(tp.pod, err.Error(), h.nowFn())
+			o.instance, o.state = inst.ID, inst.State
+			o.reason, o.message = reasonProvisionFailed, err.Error()
 			failed = append(failed, failedPlacement{
 				pod: tp.pod.DeepCopy(), claim: tp.claimName, region: inst.Region, err: err,
 			})
 		default:
 			updated++
-			state := inst.State
-			if waited, over := h.readyExpired(tp, state); over {
+			// inst.ID, not tp.instance: List is matched by claim name, which a stray shares.
+			o.instance, o.state, o.endpoint = inst.ID, inst.State, inst.Endpoint
+			if waited, over := h.readyExpired(tp, inst.State); over {
 				// Failing the Pod is the whole action: teardown follows from the
 				// terminal phase, via the reap (see readyExpired).
 				log.Info("readiness deadline exceeded; failing the pod",
 					"pod", key(tp.pod.Namespace, tp.pod.Name), "instanceID", tp.instance,
 					"waited", waited.Round(time.Second).String(), "deadline", h.readyDeadline.String())
-				applyReadinessTimeout(tp.pod, waited, h.nowFn())
-				break
+				o.reason = reasonReadinessTimeout
+				o.message = fmt.Sprintf("external instance was not ready for %s", waited.Round(time.Second))
+			} else if inst.State == provider.InstanceFailed || inst.State == provider.InstanceTerminated {
+				o.reason, o.message = endOf(inst.State)
 			}
-			applyState(tp.pod, state, inst.Endpoint, h.nowFn())
-			// The observed address, for a provider that cannot know it before boot.
-			// Empty for one that published at create, which must not clear it.
-			setEndpoint(tp.pod, inst.Endpoint)
-			h.observeReady(tp, state)
+			h.observeReady(tp, inst.State)
 		}
-		// Log before -> after every tick: a differing pair is the lifecycle moving
-		// (Provisioning -> Initializing -> Running, or -> Terminated), an equal pair
-		// confirms the pod is still being observed rather than stuck.
-		log.V(1).Info("observed pod status",
-			"pod", key(tp.pod.Namespace, tp.pod.Name), "before", before,
-			"after", statusSignature(tp.pod))
-		emit = append(emit, tp.pod.DeepCopy())
+		o.pod = tp.pod.DeepCopy()
+		observed = append(observed, o)
 	}
-	notify := h.notify
 	h.mu.Unlock()
 
 	for _, b := range failed {
@@ -655,6 +644,11 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 			b.err = provider.WithTier(nc.Spec.CapacityType, b.err)
 		}
 		h.recordBlock(ctx, b.pod, b.region, blocklistTTLOf(pool), b.err)
+	}
+	// Before the emits, so a status reaches the Pod on the tick that observed it. Only a change
+	// writes, which an instance makes a handful of times in its life.
+	for _, o := range observed {
+		h.recordObservation(ctx, o)
 	}
 
 	// V(1) so a healthy steady state stays quiet. updated, finished and gone split the tracked
@@ -677,93 +671,60 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 	// It is NOT free at fleet scale, though: each emit is one rate-limited Enqueue on VK's
 	// status queue, so N tracked pods offer N items per tick and the queue has to be sized
 	// above that (see podQueueRate).
+	h.mu.Lock()
+	emit := make([]*corev1.Pod, 0, len(h.tracked))
+	for _, tp := range h.tracked {
+		emit = append(emit, tp.pod.DeepCopy())
+	}
+	notify := h.notify
+	h.mu.Unlock()
 	if notify != nil {
 		for _, p := range emit {
 			notify(p)
 		}
 	}
-
-	// Last, so a slow or conflicting claim write never delays a Pod's status.
-	h.recordClaims(ctx, claims, instances)
 }
 
-// claimsSnapshot lists this provider's claims for recordClaims. Nil on error, which skips
-// recording for this tick rather than the whole tick.
-func (h *Handler) claimsSnapshot(ctx context.Context) []nebulav1alpha1.NodeClaim {
-	if h.cluster == nil {
-		return nil
+// observation is what the poll loop saw of a tracked Pod's instance this tick, with the instance
+// that reported it. pod is a copy, for claimFor's UID check.
+type observation struct {
+	pod             *corev1.Pod
+	claim, instance string
+	state           provider.InstanceState
+	endpoint        string
+	// reason and message are set once the instance has ended (see NodeClaimStatus.Reason).
+	reason, message string
+}
+
+// recordObservation writes what the poll loop saw onto the claim, and only then derives the
+// tracked Pod's status from the claim: the Pod copies it (see NodeClaimStatus.InstanceState), so
+// it never reports what the claim lacks. A failed write leaves the Pod as it was, and the next
+// tick, observing the same difference, redoes it.
+func (h *Handler) recordObservation(ctx context.Context, o observation) {
+	nc, err := h.claimFor(ctx, o.pod, o.claim)
+	if err == nil {
+		base := nc.DeepCopy()
+		if applyObservation(nc, o) {
+			err = h.cluster.PatchClaimStatus(ctx, nc, base)
+		}
 	}
-	claims, err := h.cluster.Claims(ctx, h.prov.Name())
+	log := logf.FromContext(ctx).WithName("vnode-poll").WithValues(
+		"provider", h.prov.Name(), "pod", key(o.pod.Namespace, o.pod.Name))
 	if err != nil {
-		logf.FromContext(ctx).WithName("vnode-poll").WithValues("provider", h.prov.Name()).
-			Error(err, "cannot list NodeClaims; their instance facts will not advance this tick")
-		return nil
+		log.V(1).Info("could not record the instance on its NodeClaim", "claim", o.claim, "error", err.Error())
+		return
 	}
-	return claims
-}
-
-// claimWriters bounds recordClaims' concurrent status writes. They share the manager's client
-// rate budget with every controller, so wider only queues inside this process.
-const claimWriters = 8
-
-// recordClaims carries this tick's List onto the claims of the Pods this handler tracks. The id
-// is the one Provision returned (or re-adoption found), never read from List by claim name: a
-// name outlives its instance (RunPod lists an EXITED pod, a deleted kubernetes Pod drains), and
-// recordInstance never replaces an id. List only says whether that instance holds capacity.
-// The claim must also serve the tracked Pod's UID, as claimFor checks: an entry outlives its Pod
-// when DeletePod fails, and a recreated Pod's claim takes the same name. Only changes are
-// written; failed writes are redone next tick.
-func (h *Handler) recordClaims(
-	ctx context.Context, claims []nebulav1alpha1.NodeClaim, instances []provider.Instance,
-) {
-	byID := make(map[string]provider.Instance, len(instances))
-	for _, inst := range instances {
-		byID[inst.ID] = inst
-	}
-	type served struct{ instance, podUID string }
 	h.mu.Lock()
-	tracked := make(map[string]served, len(h.tracked))
-	for _, tp := range h.tracked {
-		if tp.instance != "" && tp.pod.UID != "" {
-			tracked[tp.claimName] = served{tp.instance, string(tp.pod.UID)}
-		}
+	defer h.mu.Unlock()
+	tp, ok := h.tracked[key(o.pod.Namespace, o.pod.Name)]
+	if !ok || tp.instance != nc.Status.InstanceID {
+		return
 	}
-	h.mu.Unlock()
-
-	log := logf.FromContext(ctx).WithName("vnode-poll").WithValues("provider", h.prov.Name())
-	sem := make(chan struct{}, claimWriters)
-	var wg sync.WaitGroup
-	for i := range claims {
-		t, ok := tracked[claims[i].Name]
-		if !ok || claims[i].Spec.PodRef.UID != t.podUID {
-			continue
-		}
-		id := t.instance
-		inst, listed := byID[id]
-		allocated := listed && holdsCapacity(inst.State)
-		nc := &claims[i]
-		sem <- struct{}{}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if err := h.recordClaim(ctx, nc, id, allocated); err != nil {
-				log.V(1).Info("could not record the instance on its NodeClaim", "claim", nc.Name, "error", err.Error())
-			}
-		}()
-	}
-	wg.Wait()
-}
-
-// recordClaim writes recordInstance's facts onto nc when they change anything. A conflict
-// means another writer moved the claim since the read, and the next tick recomputes from the
-// fresher copy.
-func (h *Handler) recordClaim(ctx context.Context, nc *nebulav1alpha1.NodeClaim, id string, allocated bool) error {
-	base := nc.DeepCopy()
-	if !recordInstance(nc, id, allocated) {
-		return nil
-	}
-	return h.cluster.PatchClaimStatus(ctx, nc, base)
+	// before -> after: a differing pair is the lifecycle moving (Provisioning -> Initializing ->
+	// Running, or -> Terminated), an equal pair confirms the pod is still observed, not stuck.
+	before := statusSignature(tp.pod)
+	applyClaim(tp.pod, &nc.Status, h.nowFn())
+	log.V(1).Info("observed pod status", "before", before, "after", statusSignature(tp.pod))
 }
 
 // readyExpired maintains the not-usable clock and reports whether it has run past the

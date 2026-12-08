@@ -17,11 +17,10 @@ limitations under the License.
 package vnode
 
 import (
-	"context"
-	"sync/atomic"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
@@ -79,137 +78,7 @@ func TestRecordInstance(t *testing.T) {
 	}
 }
 
-func TestReconcileOnce_RecordsTrackedClaimsByTheirInstance(t *testing.T) {
-	claim := func(name string, phase nebulav1alpha1.NodeClaimPhase, id string) nebulav1alpha1.NodeClaim {
-		return nebulav1alpha1.NodeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: name},
-			Spec:       nebulav1alpha1.NodeClaimSpec{PodRef: nebulav1alpha1.PodReference{UID: testPodUID}},
-			Status:     nebulav1alpha1.NodeClaimStatus{Phase: phase, InstanceID: id},
-		}
-	}
-	cluster := openCluster()
-	fp := &fakeProvider{}
-	h := NewHandler(fp, nil, nil, cluster)
-	for pod, id := range map[string]string{"booting": "i-b", "queued": "i-q", "steady": "i-s", "unlisted": "i-u"} {
-		h.store(testPod("ns", pod), "ns-"+pod, id, nil)
-	}
-	cluster.claims = []nebulav1alpha1.NodeClaim{
-		claim("ns-booting", nebulav1alpha1.NodeClaimProvisioning, ""),
-		claim("ns-queued", nebulav1alpha1.NodeClaimProvisioning, "i-q"),
-		claim("ns-steady", nebulav1alpha1.NodeClaimAllocated, "i-s"),
-		claim("ns-unlisted", nebulav1alpha1.NodeClaimProvisioning, "i-u"),
-		claim("ns-untracked", nebulav1alpha1.NodeClaimProvisioning, ""),
-	}
-	fp.list = []provider.Instance{
-		{ID: "i-b", ClaimName: "ns-booting", State: provider.InstancePending},
-		{ID: "i-q", ClaimName: "ns-queued", State: provider.InstanceProvisioning},
-		{ID: "i-s", ClaimName: "ns-steady", State: provider.InstanceRunning},
-		{ID: "i-x", ClaimName: "ns-untracked", State: provider.InstanceRunning},
-	}
-
-	h.reconcileOnce(context.Background())
-
-	got := map[string]nebulav1alpha1.NodeClaimStatus{}
-	for _, nc := range cluster.patched {
-		got[nc.Name] = nc.Status
-	}
-	if len(got) != 1 {
-		t.Fatalf("patched %v, want only ns-booting: a queued instance holds no capacity, a steady "+
-			"claim has nothing new, an unlisted one is not confirmed, an untracked one has no id", got)
-	}
-	if b := got["ns-booting"]; b.Phase != nebulav1alpha1.NodeClaimAllocated || b.InstanceID != "i-b" {
-		t.Fatalf("ns-booting recorded %+v, want Allocated with i-b", b)
-	}
-}
-
-func TestReconcileOnce_ReadsClaimsBeforeList(t *testing.T) {
-	// A claim recreated while List is in flight must be patched from the copy read before List,
-	// whose resourceVersion then conflicts, never written the old incarnation's instance.
-	cluster := openCluster()
-	fp := &fakeProvider{}
-	fp.listHook = func() {
-		if cluster.claimsReads == 0 {
-			t.Error("List ran before the claims were read")
-		}
-	}
-	NewHandler(fp, nil, nil, cluster).reconcileOnce(context.Background())
-	if cluster.claimsReads != 1 {
-		t.Fatalf("%d claim reads per tick, want 1", cluster.claimsReads)
-	}
-}
-
-func TestReconcileOnce_IgnoresAnotherInstanceUnderTheClaimName(t *testing.T) {
-	// A claim name outlives its instances: RunPod lists an EXITED pod until it is deleted, and a
-	// deleted kubernetes Pod lists NotReady while it drains. Recording that id would lock the
-	// claim out of its own instance, since an id is never replaced.
-	claim := nebulav1alpha1.NodeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "ns-p"},
-		Spec:       nebulav1alpha1.NodeClaimSpec{PodRef: nebulav1alpha1.PodReference{UID: testPodUID}},
-		Status:     nebulav1alpha1.NodeClaimStatus{Phase: nebulav1alpha1.NodeClaimProvisioning},
-	}
-	cluster := openCluster()
-	cluster.claims = []nebulav1alpha1.NodeClaim{claim}
-	fp := &fakeProvider{list: []provider.Instance{
-		{ID: "i-new", ClaimName: "ns-p", State: provider.InstancePending},
-		{ID: "i-old", ClaimName: "ns-p", State: provider.InstanceNotReady},
-	}}
-	h := NewHandler(fp, nil, nil, cluster)
-	h.store(testPod("ns", "p"), "ns-p", "i-new", nil)
-
-	h.reconcileOnce(context.Background())
-	if len(cluster.patched) != 1 || cluster.patched[0].Status.InstanceID != "i-new" {
-		t.Fatalf("patched %v, want the tracked instance i-new", cluster.patched)
-	}
-}
-
-func TestReconcileOnce_IgnoresAClaimOfARecreatedPod(t *testing.T) {
-	// DeletePod failed, so the old Pod's entry is still tracked when a recreated Pod's claim
-	// takes the same name. The old instance must not be recorded on it.
-	claim := nebulav1alpha1.NodeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "ns-p"},
-		Spec:       nebulav1alpha1.NodeClaimSpec{PodRef: nebulav1alpha1.PodReference{UID: "uid-new"}},
-		Status:     nebulav1alpha1.NodeClaimStatus{Phase: nebulav1alpha1.NodeClaimProvisioning},
-	}
-	cluster := openCluster()
-	cluster.claims = []nebulav1alpha1.NodeClaim{claim}
-	fp := &fakeProvider{list: []provider.Instance{{ID: "i-old", ClaimName: "ns-p", State: provider.InstanceRunning}}}
-	h := NewHandler(fp, nil, nil, cluster)
-	h.store(testPod("ns", "p"), "ns-p", "i-old", nil)
-
-	h.reconcileOnce(context.Background())
-	if len(cluster.patched) != 0 {
-		t.Fatalf("recorded %+v from the previous Pod's instance", cluster.patched[0].Status)
-	}
-}
-
-func TestReconcileOnce_NotifiesPodsBeforeWritingClaims(t *testing.T) {
-	// A slow or conflicting claim write must not hold up any Pod's status.
-	fp := &fakeProvider{provisionID: "inst-1"}
-	cluster := openCluster()
-	h := NewHandler(fp, nil, nil, cluster)
-	provisionAndAdopt(t, h, testPod("default", "p1"))
-	cluster.patched = nil
-	var notified atomic.Bool
-	h.NotifyPods(context.Background(), func(*corev1.Pod) { notified.Store(true) })
-	cluster.claims = []nebulav1alpha1.NodeClaim{{
-		ObjectMeta: metav1.ObjectMeta{Name: "default-p1"},
-		Spec:       nebulav1alpha1.NodeClaimSpec{PodRef: nebulav1alpha1.PodReference{UID: testPodUID}},
-	}}
-	cluster.patchHook = func() {
-		if !notified.Load() {
-			t.Error("a claim was written before the tracked Pods were notified")
-		}
-	}
-	fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning}}
-
-	h.reconcileOnce(context.Background())
-	if len(cluster.patched) == 0 {
-		t.Fatal("the claim was never recorded")
-	}
-}
-
-// Only the instance the claim records gets an address, and a recorded one is never replaced:
-// a re-ask is an adopt, which returns none.
+// Only the instance the claim records gets an address, and an empty one never clears it.
 func TestRecordEndpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name, recorded, had, id, url, want string
@@ -218,7 +87,9 @@ func TestRecordEndpoint(t *testing.T) {
 		{name: "records", recorded: "i-1", id: "i-1", url: "https://a", want: "https://a", changed: true},
 		{name: "no address", recorded: "i-1", id: "i-1", want: ""},
 		{name: "another instance", recorded: "i-1", id: "i-2", url: "https://a", want: ""},
-		{name: "kept", recorded: "i-1", had: "https://a", id: "i-1", url: "https://b", want: "https://a"},
+		{name: "kept", recorded: "i-1", had: "https://a", id: "i-1", want: "https://a"},
+		{name: "unchanged", recorded: "i-1", had: "https://a", id: "i-1", url: "https://a", want: "https://a"},
+		{name: "moved", recorded: "i-1", had: "https://a", id: "i-1", url: "https://b", want: "https://b", changed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			nc := &nebulav1alpha1.NodeClaim{}
@@ -227,5 +98,55 @@ func TestRecordEndpoint(t *testing.T) {
 				t.Fatalf("recordEndpoint = %v, endpoint %q; want %v, %q", got, nc.Status.Endpoint, tc.changed, tc.want)
 			}
 		})
+	}
+}
+
+// Ready follows the instance, an ending is written once and freezes the record, and another
+// instance's report changes nothing.
+func TestApplyObservation(t *testing.T) {
+	nc := &nebulav1alpha1.NodeClaim{}
+	nc.Status.InstanceID = "i-1"
+	cond := func(typ string) *metav1.Condition { return meta.FindStatusCondition(nc.Status.Conditions, typ) }
+
+	if applyObservation(nc, observation{instance: "i-2", state: provider.InstanceRunning}) {
+		t.Fatal("another instance's report changed the claim")
+	}
+	if !applyObservation(nc, observation{instance: "i-1", state: provider.InstancePending}) ||
+		cond(nebulav1alpha1.NodeClaimConditionReady).Reason != nebulav1alpha1.PodReasonInitializing {
+		t.Fatalf("Ready = %+v, want False/Initializing", cond(nebulav1alpha1.NodeClaimConditionReady))
+	}
+	if !applyObservation(nc, observation{instance: "i-1", state: provider.InstanceRunning}) ||
+		!meta.IsStatusConditionTrue(nc.Status.Conditions, nebulav1alpha1.NodeClaimConditionReady) {
+		t.Fatalf("Ready = %+v, want True", cond(nebulav1alpha1.NodeClaimConditionReady))
+	}
+	if applyObservation(nc, observation{instance: "i-1", state: provider.InstanceRunning}) {
+		t.Fatal("an unchanged report changed the claim")
+	}
+	ended := observation{instance: "i-1", state: provider.InstanceTerminated,
+		reason: nebulav1alpha1.PodReasonTerminated, message: "gone"}
+	if !applyObservation(nc, ended) || nc.Status.Phase != nebulav1alpha1.NodeClaimTerminated ||
+		cond(nebulav1alpha1.NodeClaimConditionReady).Reason != nebulav1alpha1.PodReasonTerminated {
+		t.Fatalf("phase %q, Ready %+v; want Terminated, False/Terminated",
+			nc.Status.Phase, cond(nebulav1alpha1.NodeClaimConditionReady))
+	}
+	if applyObservation(nc, observation{instance: "i-1", state: provider.InstanceRunning}) ||
+		meta.IsStatusConditionTrue(nc.Status.Conditions, nebulav1alpha1.NodeClaimConditionReady) {
+		t.Fatal("a later report revived an ended instance")
+	}
+}
+
+// A claim ended from the Pod (CreatePod, DeletePod) keeps a live Ready reason; the Pod already
+// reports the ending, so the claim must not rewrite it as that live state.
+func TestApplyClaim_PodEndedClaimLeavesThePodAlone(t *testing.T) {
+	st := &nebulav1alpha1.NodeClaimStatus{Phase: nebulav1alpha1.NodeClaimTerminated}
+	meta.SetStatusCondition(&st.Conditions, metav1.Condition{
+		Type: nebulav1alpha1.NodeClaimConditionReady, Status: metav1.ConditionFalse,
+		Reason: nebulav1alpha1.PodReasonInitializing,
+	})
+	pod := &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodSucceeded, Reason: nebulav1alpha1.PodReasonTerminated}}
+
+	applyClaim(pod, st, metav1.Now())
+	if pod.Status.Phase != corev1.PodSucceeded || pod.Status.Reason != nebulav1alpha1.PodReasonTerminated {
+		t.Fatalf("Pod became %s/%s, want it left Succeeded/Terminated", pod.Status.Phase, pod.Status.Reason)
 	}
 }

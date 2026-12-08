@@ -30,6 +30,7 @@ import (
 	"github.com/virtual-kubelet/virtual-kubelet/errdefs"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -233,27 +234,13 @@ type fakeCluster struct {
 	calls      int   // pool reads
 	claimCalls int
 
-	// claims is what Claims lists; patched records every PatchClaimStatus, in order.
-	claims      []nebulav1alpha1.NodeClaim
-	claimsReads int
-	patchMu     sync.Mutex // recordClaims patches concurrently
-	patched     []*nebulav1alpha1.NodeClaim
-	patchErr    error
-	patchHook   func()
+	// patched records every PatchClaimStatus, in order.
+	patchMu   sync.Mutex
+	patched   []*nebulav1alpha1.NodeClaim
+	patchErr  error
+	patchHook func()
 	// patchCtxErr is the ctx error the last successful patch ran under.
 	patchCtxErr error
-}
-
-func (f *fakeCluster) Claims(context.Context, string) ([]nebulav1alpha1.NodeClaim, error) {
-	f.claimsReads++
-	if f.err != nil {
-		return nil, f.err
-	}
-	out := make([]nebulav1alpha1.NodeClaim, len(f.claims))
-	for i := range f.claims {
-		f.claims[i].DeepCopyInto(&out[i])
-	}
-	return out, nil
 }
 
 func (f *fakeCluster) PatchClaimStatus(ctx context.Context, nc, _ *nebulav1alpha1.NodeClaim) error {
@@ -2299,5 +2286,173 @@ func TestLiteralEnv(t *testing.T) {
 		if _, err := literalEnv(pod(c)); err == nil {
 			t.Errorf("%s: an unresolved reference was accepted", name)
 		}
+	}
+}
+
+// An address observed after boot goes to the claim first, and onto the Pod only once the claim
+// records it: a failed claim write leaves the Pod without it, and the next tick retries.
+func TestPoll_ObservedEndpointGoesToTheClaimFirst(t *testing.T) {
+	const dns = "ec2-1-2-3-4.compute-1.amazonaws.com"
+	fp := &fakeProvider{provisionID: "inst-1"}
+	cluster := openCluster()
+	h := NewHandler(fp, nil, nil, cluster)
+	provisionAndAdopt(t, h, testPod("default", "p1"))
+	fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning, Endpoint: dns}}
+	annotated := func() string {
+		got, _ := h.GetPod(context.Background(), "default", "p1")
+		return got.Annotations[nebulav1alpha1.EndpointAnnotation]
+	}
+
+	cluster.patchErr = errors.New("conflict")
+	h.reconcileOnce(context.Background())
+	if ep := annotated(); ep != "" {
+		t.Fatalf("the Pod shows %q, which its claim does not record", ep)
+	}
+
+	cluster.patchErr = nil
+	h.reconcileOnce(context.Background())
+	if nc, _ := cluster.Claim(context.Background(), "default-p1"); nc.Status.Endpoint != dns {
+		t.Fatalf("claim endpoint = %q, want %q", nc.Status.Endpoint, dns)
+	}
+	if ep := annotated(); ep != dns {
+		t.Fatalf("Pod endpoint = %q, want the claim's %q", ep, dns)
+	}
+}
+
+// List is matched by claim name, so a stray instance under the same name must not hand the
+// claim its address: the recorded instance's identity has to match.
+func TestPoll_StrayInstanceEndpointIsNotRecorded(t *testing.T) {
+	fp := &fakeProvider{provisionID: "inst-1"}
+	cluster := openCluster()
+	h := NewHandler(fp, nil, nil, cluster)
+	provisionAndAdopt(t, h, testPod("default", "p1"))
+	fp.list = []provider.Instance{{
+		ID: "inst-stray", ClaimName: "default-p1", State: provider.InstanceRunning, Endpoint: "10.0.0.9",
+	}}
+
+	h.reconcileOnce(context.Background())
+	if nc, _ := cluster.Claim(context.Background(), "default-p1"); nc.Status.Endpoint != "" {
+		t.Fatalf("claim recorded the stray's endpoint %q", nc.Status.Endpoint)
+	}
+	got, _ := h.GetPod(context.Background(), "default", "p1")
+	if got.Annotations[nebulav1alpha1.EndpointAnnotation] != "" {
+		t.Fatal("the Pod shows the stray's endpoint")
+	}
+}
+
+// A Pod from before the claim held endpoints already carries the address; the claim still
+// gets it.
+func TestPoll_RecordsTheEndpointAPodAlreadyCarries(t *testing.T) {
+	const dns = "ec2-1-2-3-4.compute-1.amazonaws.com"
+	fp := &fakeProvider{provisionID: "inst-1"}
+	cluster := openCluster()
+	h := NewHandler(fp, nil, nil, cluster)
+	pod := testPod("default", "p1")
+	provisionAndAdopt(t, h, pod)
+	setEndpoint(pod, dns)
+	if err := h.UpdatePod(context.Background(), pod); err != nil {
+		t.Fatalf("UpdatePod: %v", err)
+	}
+	fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning, Endpoint: dns}}
+
+	h.reconcileOnce(context.Background())
+	if nc, _ := cluster.Claim(context.Background(), "default-p1"); nc.Status.Endpoint != dns {
+		t.Fatalf("claim endpoint = %q, want %q", nc.Status.Endpoint, dns)
+	}
+}
+
+// The instance's state goes to the claim first, and the Pod's status is derived from what the
+// claim records: a failed claim write leaves the Pod where it was.
+func TestPoll_InstanceStateGoesToTheClaimFirst(t *testing.T) {
+	fp := &fakeProvider{provisionID: "inst-1"}
+	cluster := openCluster()
+	h := NewHandler(fp, nil, nil, cluster)
+	provisionAndAdopt(t, h, testPod("default", "p1"))
+	fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning}}
+	phase := func() corev1.PodPhase {
+		got, _ := h.GetPod(context.Background(), "default", "p1")
+		return got.Status.Phase
+	}
+
+	cluster.patchErr = errors.New("conflict")
+	h.reconcileOnce(context.Background())
+	if p := phase(); p == corev1.PodRunning {
+		t.Fatal("the Pod reports Running, which its claim does not record")
+	}
+
+	cluster.patchErr = nil
+	h.reconcileOnce(context.Background())
+	if nc, _ := cluster.Claim(context.Background(), "default-p1"); !meta.IsStatusConditionTrue(
+		nc.Status.Conditions, nebulav1alpha1.NodeClaimConditionReady) {
+		t.Fatalf("claim conditions = %+v, want Ready", nc.Status.Conditions)
+	}
+	if p := phase(); p != corev1.PodRunning {
+		t.Fatalf("Pod phase = %s, want the claim's Running", p)
+	}
+}
+
+// How an instance ends is recorded on the claim, with Phase Terminated, and the Pod reports it
+// as its own reason.
+func TestPoll_EndingIsRecordedOnTheClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		list       []provider.Instance
+		deadline   time.Duration
+		wantReason string
+	}{
+		{name: "gone", wantReason: nebulav1alpha1.PodReasonTerminated},
+		{name: "failed", wantReason: nebulav1alpha1.PodReasonFailed,
+			list: []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceFailed}}},
+		{name: "failed with a cause", wantReason: nebulav1alpha1.PodReasonProvisionFailed,
+			list: []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceFailed,
+				Err: errors.New("no capacity")}}},
+		{name: "never ready", wantReason: nebulav1alpha1.PodReasonReadinessTimeout, deadline: time.Nanosecond,
+			list: []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstancePending}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := &fakeProvider{provisionID: "inst-1"}
+			cluster := openCluster()
+			h := NewHandler(fp, nil, &recordingBlocklist{}, cluster)
+			h.readyDeadline = tc.deadline
+			provisionAndAdopt(t, h, testPod("default", "p1"))
+			fp.list = tc.list
+			// Two ticks: the readiness clock starts on the first and expires on the second.
+			h.reconcileOnce(context.Background())
+			h.reconcileOnce(context.Background())
+
+			nc, _ := cluster.Claim(context.Background(), "default-p1")
+			ready := meta.FindStatusCondition(nc.Status.Conditions, nebulav1alpha1.NodeClaimConditionReady)
+			if nc.Status.Phase != nebulav1alpha1.NodeClaimTerminated || ready == nil ||
+				ready.Status != metav1.ConditionFalse || ready.Reason != tc.wantReason {
+				t.Fatalf("claim %s, Ready %+v; want Terminated, False/%q", nc.Status.Phase, ready, tc.wantReason)
+			}
+			got, _ := h.GetPod(context.Background(), "default", "p1")
+			if got.Status.Phase != corev1.PodFailed || got.Status.Reason != tc.wantReason {
+				t.Fatalf("Pod %s/%q, want Failed/%q", got.Status.Phase, got.Status.Reason, tc.wantReason)
+			}
+		})
+	}
+}
+
+// After a restart the claim is the record: an adopted Pod reports what it holds.
+func TestGetPod_AdoptsTheStateTheClaimRecords(t *testing.T) {
+	fp := &fakeProvider{list: []provider.Instance{
+		{ID: "inst-9", ClaimName: "default-p1", State: provider.InstancePending},
+	}}
+	cluster := recordedClaim(openCluster(), "default", "p1", "inst-9")
+	meta.SetStatusCondition(&cluster.claim.Status.Conditions, metav1.Condition{
+		Type: nebulav1alpha1.NodeClaimConditionReady, Status: metav1.ConditionTrue,
+		Reason: nebulav1alpha1.PodReasonRunning,
+	})
+	cluster.claim.Status.Endpoint = "10.0.0.7"
+	h := NewHandler(fp, nil, nil, cluster)
+
+	got, err := h.GetPod(context.Background(), "default", "p1")
+	if err != nil {
+		t.Fatalf("GetPod: %v", err)
+	}
+	if got.Status.Phase != corev1.PodRunning || got.Annotations[nebulav1alpha1.EndpointAnnotation] != "10.0.0.7" {
+		t.Fatalf("adopted %s at %q, want the claim's Running at 10.0.0.7",
+			got.Status.Phase, got.Annotations[nebulav1alpha1.EndpointAnnotation])
 	}
 }

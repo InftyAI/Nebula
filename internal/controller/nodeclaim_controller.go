@@ -61,8 +61,9 @@ const placementGracePeriod = 15 * time.Second
 
 // NodeClaimReconciler reconciles a NodeClaim object.
 //
-// Ownership model: the Provisioner creates the instance, the virtual kubelet terminates it on
-// DeletePod, and workload status is the POD's job. The claim's job here is to be a durable,
+// Ownership model: the Provisioner creates the instance, the virtual kubelet records its state on
+// the claim and terminates it on DeletePod. What this controller adds is what only the Pod knows
+// (that it was seen, that it is being deleted, its price and cost labels), and a durable,
 // cluster-scoped TEARDOWN BACKSTOP.
 //
 // Why a backstop is needed: VK's teardown is edge-triggered and its tracking in-memory, so a
@@ -98,9 +99,8 @@ const inFlightRequeue = 2 * time.Second
 
 // Reconcile drives the claim's own lifecycle: hold the terminate finalizer,
 // track whether the served Pod exists, self-delete when it is gone (guarded
-// against cache lag), and run the teardown backstop on the deletion path. It
-// does NOT mirror the Pod's workload status — the Pod is the source of truth for
-// that.
+// against cache lag), and run the teardown backstop on the deletion path. The
+// instance's state is the virtual kubelet's to record, not this controller's.
 func (r *NodeClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -313,16 +313,16 @@ var phaseRank = map[nebulav1alpha1.NodeClaimPhase]int{
 }
 
 // phaseFromPod maps a present served Pod onto the phases the Pod is the source of: that it has
-// been seen, and how it ends.
+// been seen, and that it is being deleted.
 //
-//   - Terminal Pod (Failed/Succeeded) => Terminated. A restartPolicy:Never Pod lingers
-//     terminal rather than being deleted, so keying off existence alone would wedge the claim.
-//   - Pod being deleted => Terminating. Terminal wins: an already-gone instance is Terminated.
+//   - Pod being deleted => Terminating.
 //   - Otherwise => Provisioning, the record that the Pod was seen (see Reconcile's Pod-gone path).
+//   - Terminal Pod (Failed/Succeeded) => Terminated, for the endings no instance report stands
+//     behind: CreatePod failing a Pod with nothing to adopt, DeletePod, and a claim from before
+//     the poll loop recorded endings. An ending the poll loop saw is on the claim already.
 //
-// Allocated is not here: it is the instance's fact, recorded from Provision's answer (see
-// vnode.Handler.Provision) and List (see vnode.recordInstance), never inferred from the Pod.
-// Terminated after bind is the instance's fact too, reaching the claim through the Pod VK fails.
+// Allocated and Terminated are the instance's facts, recorded by Provision (see
+// vnode.recordInstance) and the poll loop (see vnode.applyObservation), never inferred from the Pod.
 //
 // Returns "" when that would not move the claim forward (see phaseRank).
 func phaseFromPod(nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) nebulav1alpha1.NodeClaimPhase {

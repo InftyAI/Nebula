@@ -245,7 +245,8 @@ Follow one GPU Pod from creation to teardown:
 8. **Observe by polling.** Each virtual node periodically calls `provider.List()`
    and matches instances back to tracked Pods by claim name. The default cadence
    is 15 seconds; providers can override it through `Capabilities.PollInterval`.
-   Observed instance state is projected onto Pod status and endpoint metadata.
+   Observed instance state and address are recorded on the NodeClaim, and the Pod's
+   status and endpoint annotation are derived from what the claim records.
 
 9. **Fail over on provision errors.** When `Provision` fails, the handler asks the
    provider to classify the error into a `BlockScope`, using the accelerator and
@@ -268,28 +269,26 @@ Follow one GPU Pod from creation to teardown:
 
 ### Status Flow
 
-Pod status and NodeClaim status come from different sources. The Pod is the
-runtime surface users watch. The NodeClaim is the coarse ledger that protects
-teardown.
+The NodeClaim records the instance; the Pod, the runtime surface users watch, is derived
+from it. See [status.md](status.md) for the full mapping.
 
 ```
-Pod.status, written by pkg/vnode
-  CreatePod (nothing to adopt) -> Failed / ProvisionFailed
-  List sees Pending        -> Pending / Initializing
-  List sees Running        -> Running / Ready=True / endpoint annotation
-  List sees Failed         -> Failed / Failed
-  List misses instance     -> Failed / Terminated
-  DeletePod success        -> Succeeded / Terminated
-
 NodeClaim.status, written by the virtual kubelet (facts about the instance)
-  Provision returns an id            -> instanceID
+  Provision returns an id            -> instanceID (and a create-time endpoint)
   Provision returns Reserved         -> Allocated
-  List sees that id Pending/Running  -> Allocated (and instanceID, if missing)
+  List sees the recorded id          -> Ready condition, endpoint
+  List sees it end, or misses it     -> Terminated, with Ready's reason saying how
+  readiness deadline passes          -> Terminated, Ready reason ReadinessTimeout
+
+Pod.status, written by pkg/vnode
+  from the claim                     -> phase, reason, Ready, endpoint annotation
+  CreatePod (nothing to adopt)       -> Failed / ProvisionFailed
+  DeletePod success                  -> Succeeded / Terminated
 
 NodeClaim.status, written by NodeClaim controller (what the Pod is the source of)
   present Pod                        -> Provisioning
   present deleting Pod               -> Terminating
-  present terminal Pod               -> Terminated
+  present terminal Pod               -> Terminated (CreatePod and DeletePod endings)
   absent after any phase             -> delete self -> terminate finalizer
   absent before any phase            -> wait placementGracePeriod, then delete
 ```

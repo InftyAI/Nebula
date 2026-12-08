@@ -88,11 +88,11 @@ const (
 	// name, an IP, or a URL, in the provider's own form). It is the only way to reach
 	// the workload, and PodIP cannot hold it — the API server validates PodIP as a
 	// literal IP and rejects a DNS name, the common AWS case — so it rides an
-	// annotation. The virtual kubelet writes it as soon as it knows the address, which
-	// is NOT tied to the phase: a provider that mints a connect URL at create time
-	// (Modal) publishes it at adoption, before Running; one whose address only exists
-	// after boot (AWS) publishes from the poll loop. Absent until then, never cleared.
-	// This one flows outward — VK writes, operators read.
+	// annotation. A copy of NodeClaimStatus.Endpoint, set once the claim records it and
+	// NOT tied to the phase: a create-time address (Modal) arrives at adoption, before
+	// Running; one that only exists after boot (AWS) arrives from the poll loop. Absent
+	// until then, never cleared. A reader that must trust it reads the claim: the Pod's
+	// owner can rewrite annotations.
 	EndpointAnnotation = "nebula.inftyai.com/endpoint"
 
 	// InstanceIDAnnotation carries the provider's id for the external instance backing

@@ -22,6 +22,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
@@ -46,8 +48,6 @@ import (
 type Cluster interface {
 	Pool(ctx context.Context, name string) (*nebulav1alpha1.NodePool, error)
 	Claim(ctx context.Context, name string) (*nebulav1alpha1.NodeClaim, error)
-	// Claims lists every NodeClaim placed on one provider.
-	Claims(ctx context.Context, providerName string) ([]nebulav1alpha1.NodeClaim, error)
 	// PatchClaimStatus writes nc's status as a patch against base, failing with a conflict if
 	// the claim changed since base was read: several writers move a claim's phase, and a patch
 	// built on a stale cache read must not move it back.
@@ -80,14 +80,6 @@ func (c *cachedCluster) Claim(ctx context.Context, name string) (*nebulav1alpha1
 	return &claim, nil
 }
 
-func (c *cachedCluster) Claims(ctx context.Context, providerName string) ([]nebulav1alpha1.NodeClaim, error) {
-	var list nebulav1alpha1.NodeClaimList
-	if err := c.client.List(ctx, &list, client.MatchingLabels{nebulav1alpha1.ProviderLabel: providerName}); err != nil {
-		return nil, err
-	}
-	return list.Items, nil
-}
-
 func (c *cachedCluster) PatchClaimStatus(ctx context.Context, nc, base *nebulav1alpha1.NodeClaim) error {
 	return c.client.Status().Patch(ctx, nc, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
@@ -116,25 +108,44 @@ func recordInstance(nc *nebulav1alpha1.NodeClaim, id string, allocated bool) boo
 	return changed
 }
 
-// recordEndpoint records a create-time address on the claim, for GetPod to put on the Pod: no
-// later call returns it. Only for the instance the claim records, and never overwritten,
-// since a re-ask (an adopt) returns none.
+// applyObservation records what the poll loop saw of the claim's instance, returning whether it
+// changed the claim: its Ready condition, its address (see recordEndpoint) and how it ended.
+// Only for the instance the claim records. An ending is written once, as Phase Terminated with
+// Ready's reason, and freezes the record, so a later report cannot revive an ended instance.
+func applyObservation(nc *nebulav1alpha1.NodeClaim, o observation) bool {
+	if nc.Status.InstanceID != o.instance || nc.Status.Phase == nebulav1alpha1.NodeClaimTerminated {
+		return false
+	}
+	changed := recordEndpoint(nc, o.instance, o.endpoint)
+	ready := metav1.Condition{Type: nebulav1alpha1.NodeClaimConditionReady, Status: metav1.ConditionFalse}
+	switch {
+	case o.reason != "":
+		ready.Reason, ready.Message = o.reason, o.message
+		nc.Status.Phase = nebulav1alpha1.NodeClaimTerminated
+		changed = true
+	case o.state != "":
+		ready.Reason, ready.Message = readyReason(o.state)
+		if o.state == provider.InstanceRunning {
+			ready.Status = metav1.ConditionTrue
+		}
+	default:
+		return changed
+	}
+	if meta.SetStatusCondition(&nc.Status.Conditions, ready) {
+		changed = true
+	}
+	return changed
+}
+
+// recordEndpoint records the instance's address on the claim, returning whether it changed:
+// the create-time one from Provision, or one the poll loop observed. Only for the instance the
+// claim records, and an empty url never clears it: a re-ask and Modal's List return none.
 func recordEndpoint(nc *nebulav1alpha1.NodeClaim, id, url string) bool {
-	if url == "" || nc.Status.InstanceID != id || nc.Status.Endpoint != "" {
+	if url == "" || nc.Status.InstanceID != id || nc.Status.Endpoint == url {
 		return false
 	}
 	nc.Status.Endpoint = url
 	return true
-}
-
-// holdsCapacity reports whether an instance in this state has its capacity committed: it
-// exists and is booting or serving. Provisioning is an instance still waiting for capacity.
-func holdsCapacity(state provider.InstanceState) bool {
-	switch state {
-	case provider.InstancePending, provider.InstanceRunning, provider.InstanceNotReady:
-		return true
-	}
-	return false
 }
 
 // poolFor resolves the NodePool a Pod is placed against — the trusted source for the pool's
