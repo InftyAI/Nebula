@@ -344,9 +344,7 @@ func TestGetContainerLogs_StreamsTrackedPod(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}
 	lp := newLoggingProvider(fp, "hello from the sandbox\n")
 	h := NewHandler(lp, nil, nil, openCluster())
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	rc, err := h.GetContainerLogs(context.Background(), "default", "p1", "main", vkapi.ContainerLogOpts{})
 	if err != nil {
@@ -371,9 +369,7 @@ func TestGetContainerLogs_StreamsTrackedPod(t *testing.T) {
 func TestGetContainerLogs_IgnoresContainerName(t *testing.T) {
 	lp := newLoggingProvider(&fakeProvider{provisionID: "inst-1"}, "out\n")
 	h := NewHandler(lp, nil, nil, openCluster())
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	for _, container := range []string{"", "main", "not-a-container"} {
 		rc, err := h.GetContainerLogs(context.Background(), "default", "p1", container, vkapi.ContainerLogOpts{})
@@ -397,9 +393,7 @@ func TestGetContainerLogs_NotFoundCases(t *testing.T) {
 	// No log support at all — a legitimate configuration, not an internal error.
 	t.Run("provider does not stream logs", func(t *testing.T) {
 		h := NewHandler(&fakeProvider{provisionID: "inst-1"}, nil, nil, openCluster())
-		if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-			t.Fatalf("CreatePod: %v", err)
-		}
+		provisionAndAdopt(t, h, testPod("default", "p1"))
 		_, err := h.GetContainerLogs(context.Background(), "default", "p1", "main", vkapi.ContainerLogOpts{})
 		assertNotFound(t, err)
 	})
@@ -411,14 +405,13 @@ func TestGetContainerLogs_NotFoundCases(t *testing.T) {
 		assertNotFound(t, err)
 	})
 
-	// Tracked with no instance id: what a rejected Provision leaves behind. Nothing to
+	// Tracked with no instance id: what CreatePod leaves for a Pod it failed. Nothing to
 	// read, and asking the provider for instance "" is meaningless.
 	t.Run("tracked without an instance", func(t *testing.T) {
-		fp := &fakeProvider{provisionErr: errors.New("no capacity")}
-		lp := newLoggingProvider(fp, "x\n")
+		lp := newLoggingProvider(&fakeProvider{}, "x\n")
 		h := NewHandler(lp, nil, nil, openCluster())
 		if err := h.CreatePod(context.Background(), testPod("default", "p1")); err == nil {
-			t.Fatal("CreatePod: expected the provision rejection to surface")
+			t.Fatal("CreatePod: expected the Pod failed")
 		}
 		_, err := h.GetContainerLogs(context.Background(), "default", "p1", "main", vkapi.ContainerLogOpts{})
 		assertNotFound(t, err)
@@ -434,9 +427,7 @@ func TestGetContainerLogs_ProviderErrorIsNotNotFound(t *testing.T) {
 	lp := newLoggingProvider(&fakeProvider{provisionID: "inst-1"}, "")
 	lp.logsErr = errors.New("provider API unreachable")
 	h := NewHandler(lp, nil, nil, openCluster())
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	_, err := h.GetContainerLogs(context.Background(), "default", "p1", "main", vkapi.ContainerLogOpts{})
 	if err == nil {
@@ -455,9 +446,7 @@ func TestGetContainerLogs_ProviderErrorIsNotNotFound(t *testing.T) {
 func TestGetContainerLogs_AppliesOpts(t *testing.T) {
 	lp := newLoggingProvider(&fakeProvider{provisionID: "inst-1"}, "a\nb\nc\n")
 	h := NewHandler(lp, nil, nil, openCluster())
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	rc, err := h.GetContainerLogs(context.Background(), "default", "p1", "main", vkapi.ContainerLogOpts{Tail: 1})
 	if err != nil {

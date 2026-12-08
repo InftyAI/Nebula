@@ -628,6 +628,37 @@ func TestReconcileDelete_ListErrorRetries(t *testing.T) {
 	}
 }
 
+// Teardown must not look for the instance while its create may still be answering: it would
+// find nothing, drop the finalizer, and leak what the create then makes.
+func TestReconcileDelete_WaitsForAnInFlightProvision(t *testing.T) {
+	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
+	deleteClaim(t, claim)
+	prov := &fakeProvider{name: "fake", list: []provider.Instance{{ID: "inst-1", ClaimName: "default-p1"}}}
+	r, c := newClaimReconciler(t, []client.Object{claim}, prov)
+	r.InFlight = NewInFlight()
+	r.InFlight.start("c1")
+
+	if res := reconcileClaim(t, r, "c1"); res.RequeueAfter != inFlightRequeue {
+		t.Fatalf("RequeueAfter = %v, want %v while in flight", res.RequeueAfter, inFlightRequeue)
+	}
+	if len(prov.terminated) != 0 || len(prov.findRegions) != 0 {
+		t.Fatalf("teardown reached the provider while in flight: terminated %v, lookups %d",
+			prov.terminated, len(prov.findRegions))
+	}
+	if !hasFinalizer(getClaim(t, c, "c1")) {
+		t.Fatal("expected the finalizer kept while in flight")
+	}
+
+	r.InFlight.done("c1")
+	reconcileClaim(t, r, "c1")
+	if len(prov.terminated) != 1 || prov.terminated[0] != "inst-1" {
+		t.Fatalf("expected Terminate(inst-1) once the Provision answered, got %v", prov.terminated)
+	}
+	if claimExists(t, c, "c1") {
+		t.Fatal("expected the claim gone after teardown")
+	}
+}
+
 func TestClaimsForPod_DerivesTheClaimName(t *testing.T) {
 	// One Pod event enqueues exactly one request, named the way ensureClaim named the
 	// claim — no cluster-wide List, so the cost does not grow with the number of claims.

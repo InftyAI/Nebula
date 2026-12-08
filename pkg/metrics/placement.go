@@ -58,30 +58,17 @@ const (
 )
 
 var (
-	// PlacementDecisions counts Pods actually placed, by the candidate they landed on.
-	// It carries the same labels as the provisioning metrics on purpose: the two are
-	// joinable without label surgery, so "placed on Spot but never provisioned" is one
-	// query rather than a correlation exercise. The tier breakdown is the money
-	// question — a fleet quietly sliding from Spot to OnDemand is a cost regression
-	// with no error anywhere.
-	PlacementDecisions = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "nebula_placement_decisions_total",
-		Help: "Pods placed, by provider, region, capacity type, accelerator type and accelerator count.",
-	}, candidateLabels)
-
-	// PlacementWaitDuration measures from Pod creation to the gate being removed: the
-	// user-visible queue time BEFORE provisioning starts, which
-	// nebula_instance_ready_duration_seconds then continues from. Together they cover
-	// the whole path from `kubectl apply` to a Running instance.
+	// PlacementWaitDuration measures from Pod creation to the gate coming off, which happens
+	// only once the provider has committed capacity: so it is the wait for capacity, refusals
+	// and failover included. Where Pods land is ProvisionAttempts{result="allocated"}, not this
+	// histogram's _count.
 	//
-	// Unlike the ready duration, this one has no restart gap: the start timestamp is
-	// the Pod's own creationTimestamp, so a placement that happens after a manager
-	// restart still reports the true total wait. Buckets span three orders of
-	// magnitude because the honest range does: an unblocked Pod is placed in
-	// milliseconds, while one waiting out a failover block waits the blocklist TTL.
+	// Timed from the Pod's own creationTimestamp, so it has no restart gap. Buckets span three
+	// orders of magnitude: an unblocked Pod waits one Provision call, a blocked one the
+	// blocklist TTL.
 	PlacementWaitDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name: "nebula_placement_wait_duration_seconds",
-		Help: "Time from Pod creation to placement (scheduling gate removal), by provider, region, " +
+		Help: "Time from Pod creation to the scheduling gate being removed, by provider, region, " +
 			"capacity type, accelerator type and accelerator count.",
 		Buckets: []float64{0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800},
 	}, candidateLabels)
@@ -116,17 +103,15 @@ var (
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(
-		PlacementDecisions,
 		PlacementWaitDuration,
 		PlacementDeferrals,
 		CandidateSkips,
 	)
 }
 
-// ObservePlacement records one Pod placed onto the candidate l describes, having
-// waited waited since it was created.
+// ObservePlacement records one Pod ungated onto the candidate l describes, waited after it
+// was created.
 func ObservePlacement(l Labels, waited time.Duration) {
-	PlacementDecisions.WithLabelValues(l.values()...).Inc()
 	PlacementWaitDuration.WithLabelValues(l.values()...).Observe(waited.Seconds())
 }
 

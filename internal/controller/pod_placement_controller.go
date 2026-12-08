@@ -52,19 +52,15 @@ const staleClaimRequeue = 5 * time.Second
 // breaks the herd apart while staying stable across a Pod's own retries.
 const blockRequeueJitter = 30 * time.Second
 
-// PodPlacementReconciler is the middle of the placement flow: it turns a gated,
-// opted-in Pod into a placed one. The webhook holds the Pod SchedulingGated
-// until a provider is chosen; this controller chooses one, records the decision
-// on a NodeClaim (the durable teardown ledger), stamps the routing nodeSelector
-// and capacity-type annotation onto the Pod, and removes the gate. The scheduler
-// then binds the ungated Pod to that provider's virtual node, where the virtual
-// kubelet provisions the external instance.
+// PodPlacementReconciler chooses where a gated, opted-in Pod is provisioned and records the
+// decision on a NodeClaim, the attempt's durable record. It leaves the gate on: the
+// Provisioner provisions the claim and removes the gate once it is Allocated, and a refused
+// claim's deletion brings the Pod back here for the next candidate.
 //
 // Policy (v1): "first matching provider". Within the pool's provider list, pick
 // the first whose catalog offers the requested GPU type. The richer optimizer
 // (LowestPrice/Weighted, capacity-tier fallback, blocklist) is a later swap-in
-// behind selectPlacement; the surrounding flow (gate, NodeClaim, ungate) is what
-// this controller owns and does not change.
+// behind selectPlacement.
 type PodPlacementReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
@@ -124,6 +120,11 @@ func (r *PodPlacementReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if !needsPlacement(&pod) {
 		return ctrl.Result{}, nil
 	}
+	// One attempt at a time: while this Pod's claim exists the Provisioner owns it, and a refused
+	// one re-queues the Pod here once it is deleted (see SetupWithManager).
+	if live, err := r.hasClaim(ctx, &pod); err != nil || live {
+		return ctrl.Result{}, err
+	}
 
 	pool, err := r.poolFor(ctx, &pod)
 	if err != nil {
@@ -160,35 +161,25 @@ func (r *PodPlacementReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, r.setGatedReason(ctx, &pod, deferred.message)
 	}
 
-	// Create the NodeClaim BEFORE ungating: the claim is the durable teardown
-	// ledger, so it must exist before the Pod can bind and provision. Idempotent
-	// on a fixed, Pod-derived name, so a retry after a crash between create and
-	// ungate adopts the existing claim rather than making a second.
-	ready, err := r.ensureClaim(ctx, &pod, pool, placement)
+	// The claim is the attempt: the Provisioner provisions it while the Pod stays gated, and
+	// removes the gate once it is Allocated.
+	ready, created, err := r.ensureClaim(ctx, &pod, pool, placement)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if !ready {
-		// A stale claim for a prior same-named Pod still exists. Do NOT ungate
-		// against the wrong ledger; wait for the NodeClaim backstop to reap it,
-		// then a requeue re-creates the claim with this Pod's UID.
+		// A stale claim for a prior same-named Pod still exists; wait for the NodeClaim
+		// backstop to reap it, then a requeue creates this Pod's.
 		metrics.RecordDeferral(pool.Name, metrics.DeferStaleClaim)
 		log.Info("waiting for a stale NodeClaim to be reclaimed before placing",
 			"pod", pod.Name, "claim", util.ClaimName(pod.Namespace, pod.Name))
 		return ctrl.Result{RequeueAfter: staleClaimRequeue}, nil
 	}
-
-	// Stamp the routing decision and release the Pod to the scheduler.
-	if err := r.place(ctx, &pod, placement); err != nil {
-		return ctrl.Result{}, err
+	if created {
+		log.Info("created NodeClaim; provisioning", "pod", pod.Name,
+			"claim", util.ClaimName(pod.Namespace, pod.Name), "provider", placement.provider,
+			"capacityType", placement.capacityType, "region", placement.region)
 	}
-	// Counted only after the Update lands, which is also what keeps it from
-	// double-counting: a reconcile driven by a stale cache would see the gate still
-	// present, redo the walk, and then fail this Update on a resourceVersion conflict —
-	// returning above rather than reaching here.
-	metrics.ObservePlacement(placementLabels(&pod, placement), time.Since(pod.CreationTimestamp.Time))
-	log.Info("placed Pod", "pod", pod.Name, "provider", placement.provider,
-		"capacityType", placement.capacityType, "region", placement.region)
 	return ctrl.Result{}, nil
 }
 
@@ -247,6 +238,10 @@ func (r *PodPlacementReconciler) provider(name string) (provider.Provider, bool)
 // SchedulingGated, which kubectl's STATUS column keys on. A strategic-merge patch keyed on the
 // condition type leaves the other conditions alone, and an unchanged message is not rewritten.
 func (r *PodPlacementReconciler) setGatedReason(ctx context.Context, pod *corev1.Pod, message string) error {
+	return setGatedReason(ctx, r.Client, pod, message)
+}
+
+func setGatedReason(ctx context.Context, c client.Client, pod *corev1.Pod, message string) error {
 	for _, c := range pod.Status.Conditions {
 		if c.Type == corev1.PodScheduled && c.Message == message {
 			return nil
@@ -263,7 +258,7 @@ func (r *PodPlacementReconciler) setGatedReason(ctx context.Context, pod *corev1
 	if err != nil {
 		return err
 	}
-	if err := r.Status().Patch(ctx, pod, client.RawPatch(types.StrategicMergePatchType, patch)); err != nil {
+	if err := c.Status().Patch(ctx, pod, client.RawPatch(types.StrategicMergePatchType, patch)); err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	return nil

@@ -207,6 +207,14 @@ func (c *sdkClient) CreateSandbox(ctx context.Context, spec SandboxSpec) (string
 	mintStart := time.Now()
 	cred, err := c.mintCredential(ctx, sb, firstPort(spec.Ports))
 	if err != nil {
+		// The retry would adopt this sandbox, and an adopt carries no credential: it must be
+		// gone so the retry creates one that has. Its own budget: ctx may be what expired.
+		termCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if terr := c.TerminateSandbox(termCtx, sb.SandboxID); terr != nil {
+			log.Error(terr, "could not terminate a sandbox whose credential mint failed",
+				"sandboxID", sb.SandboxID)
+		}
 		return "", Credential{}, err
 	}
 	log.V(1).Info("modal connect credential minted", "sandboxID", sb.SandboxID,
@@ -325,10 +333,9 @@ func (c *sdkClient) registrySecret(ctx context.Context, kv map[string]string) (*
 //
 // A failure is REPORTED, never swallowed into a zero credential. Minting is one-shot with
 // no read-back, so a dropped error loses the credential of a sandbox that exists and is
-// billing — silently, since a caller handed an empty pair has nothing to log. The Pod fails
-// terminally and its owner recreates it — the only recovery, since this sandbox can never be
-// given a credential. The API error is passed through, because it is what decides the
-// blocklist scope (see mintError).
+// billing — silently, since a caller handed an empty pair has nothing to log. CreateSandbox
+// terminates the sandbox, since it can never be given a credential. The API error is passed
+// through, because it is what decides the blocklist scope (see mintError).
 func (c *sdkClient) mintCredential(ctx context.Context, sb *modal.Sandbox, port int) (Credential, error) {
 	creds, err := sb.CreateConnectToken(ctx, &modal.SandboxCreateConnectTokenParams{
 		Port: port,
@@ -789,7 +796,7 @@ func (c *sdkClient) observe(ctx context.Context, sb *modal.Sandbox) (Sandbox, er
 	}
 
 	// No endpoint is read back. The sandbox's reachable address is its connect URL,
-	// minted at create and already persisted on the Pod's endpoint annotation, so
+	// minted at create and already recorded on the NodeClaim and the Pod, so
 	// re-deriving it per tick would be a round trip for a value the API server holds.
 	//
 	// A sandbox whose mint failed reports no address at all, and that stays a FACT

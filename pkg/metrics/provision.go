@@ -33,6 +33,15 @@ const (
 	ResultFailure = "failure"
 )
 
+// Outcome values for nebula_provision_attempts_total: how one attempt (one NodeClaim) ended,
+// which is what failover acts on. A call's own success or failure is the result label above.
+const (
+	AttemptAllocated = "allocated" // capacity committed and the Pod released to bind
+	AttemptRefused   = "refused"   // a blockable no: the claim is deleted and the next candidate tried
+	AttemptFailed    = "failed"    // a no that blocks nothing: the same claim is retried
+	AttemptLost      = "lost"      // a re-ask found another instance than the claim records: a fresh claim is made
+)
+
 // Reason values for the failure label. This is a deliberately COARSE, closed set:
 // it is a metric label, so it must stay bounded no matter what text a provider API
 // returns. The fine-grained detail stays where it is already available (the Pod's
@@ -54,28 +63,28 @@ const (
 )
 
 var (
-	// ProvisionAttempts counts provisioning attempts by outcome. Rate of the
-	// result="failure" series over the total is the provisioning error rate; the
-	// per-region/accelerator breakdown is what tells you WHERE it is failing.
+	// ProvisionAttempts counts attempts by how they ended. Not the call count, which is
+	// ProvisionDuration's _count: an attempt the provider accepts but has not allocated ends
+	// later, and refused and failed differ in what happens next.
 	ProvisionAttempts = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nebula_provision_attempts_total",
-		Help: "Total external instance provisioning attempts, by provider, region, capacity type, " +
-			"accelerator type, accelerator count and outcome.",
+		Help: "Provisioning attempts by outcome (allocated, refused, failed, lost), by provider, region, " +
+			"capacity type, accelerator type and accelerator count.",
 	}, withExtra("result"))
 
-	// ProvisionFailures breaks failures down by coarse cause. It deliberately
-	// overlaps ProvisionAttempts{result="failure"} rather than adding a reason label
-	// there: reason is only meaningful on failure, and carrying it on the attempts
-	// counter would multiply the success series by a label that is constant for
-	// them.
+	// ProvisionFailures breaks failed provider calls down by coarse cause, a reason label
+	// ProvisionAttempts does not carry: it is meaningless for an allocated attempt.
 	ProvisionFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "nebula_provision_failures_total",
 		Help: "Failed provisioning attempts by coarse cause " +
 			"(capacity, quota, auth, unsupported_accelerator, timeout, other).",
 	}, withExtra("reason"))
 
-	// ProvisionDuration measures the provider's Provision call alone — not the
-	// wait for the instance to become usable. What lands here is provider-specific
+	// ProvisionDuration measures the provider's Provision call alone — its latency, not the
+	// wait for the instance to become usable, and not the attempt count (see
+	// ProvisionAttempts). Only a call that creates is observed: re-asking about an instance
+	// already recorded would file an adopt's latency as a create's. What lands here is
+	// provider-specific
 	// and worth knowing per provider: AWS sweeps a region's availability zones
 	// inside the call (so a capacity shortage shows up as latency HERE), Modal
 	// builds the image inside it (so a cache miss does).
@@ -91,21 +100,19 @@ var (
 		Buckets: []float64{0.5, 1, 2.5, 5, 10, 20, 30, 45, 60, 90, 120, 180, 300, 420, 600},
 	}, withExtra("result"))
 
-	// InstanceReadyDuration measures the whole user-visible wait: from the moment
-	// CreatePod starts provisioning to the first poll tick that reports the instance
-	// Running. It therefore includes the Provision call, any provider-side queueing
-	// for capacity, image pull, GPU attach, container boot, and up to one poll
-	// interval of detection lag — which is the honest number, because that is what a
-	// user waits.
+	// InstanceReadyDuration measures the whole user-visible wait: from the creation of the
+	// NodeClaim the Pod landed on to the first poll tick that reports the instance Running.
+	// It therefore includes the wait for a Provisioner worker, the Provision call, any
+	// provider-side queueing for capacity, the bind, image pull, GPU attach, container boot,
+	// and up to one poll interval of detection lag — which is the honest number, because that
+	// is what a user waits.
 	//
-	// Only observed ONCE per Pod, on the first transition to Running, and never for
-	// an instance re-adopted after a restart (the original start time is gone, and a
-	// duration measured from re-adoption would understate it wildly). Buckets run to
-	// 30min because a queueing provider on a large GPU shape genuinely takes that
-	// long.
+	// Only observed ONCE per Pod, on the first transition to Running, and only for a claim
+	// made since the manager started: an older one may have been Running for days. Buckets
+	// run to 30min because a queueing provider on a large GPU shape genuinely takes that long.
 	InstanceReadyDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name: "nebula_instance_ready_duration_seconds",
-		Help: "Time from the start of provisioning to the instance first reporting Running, " +
+		Help: "Time from NodeClaim creation to the instance first reporting Running, " +
 			"by provider, region, capacity type, accelerator type and accelerator count.",
 		Buckets: []float64{5, 10, 20, 30, 45, 60, 90, 120, 180, 300, 600, 900, 1800},
 	}, candidateLabels)
@@ -138,9 +145,8 @@ func init() {
 }
 
 // ObserveProvision records one completed provisioning attempt: its outcome, its
-// latency, and — when it failed — the coarse cause. It is the single call the
-// virtual kubelet makes on both the success and failure paths, so the attempt and
-// failure counters cannot drift out of step.
+// latency, and — when it failed — the coarse cause. One call for both, so the duration
+// count and the failure counter cannot drift out of step.
 //
 // err nil means success. d is the duration of the Provision call itself.
 func ObserveProvision(l Labels, d time.Duration, err error) {
@@ -148,11 +154,15 @@ func ObserveProvision(l Labels, d time.Duration, err error) {
 	if err != nil {
 		result = ResultFailure
 	}
-	ProvisionAttempts.WithLabelValues(l.values(result)...).Inc()
 	ProvisionDuration.WithLabelValues(l.values(result)...).Observe(d.Seconds())
 	if err != nil {
 		ProvisionFailures.WithLabelValues(l.values(FailureReason(err))...).Inc()
 	}
+}
+
+// RecordAttempt records how one attempt ended; outcome is one of the Attempt* values.
+func RecordAttempt(l Labels, outcome string) {
+	ProvisionAttempts.WithLabelValues(l.values(outcome)...).Inc()
 }
 
 // ObserveReady records the end-to-end wait for an instance to reach Running.

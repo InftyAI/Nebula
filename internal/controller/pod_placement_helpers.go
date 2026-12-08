@@ -29,10 +29,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
@@ -303,27 +306,6 @@ func servesAcceleratorIn(prov provider.Provider, accel, region string) bool {
 	return !ok || ra.ServesAcceleratorIn(accel, region)
 }
 
-// placementLabels renders the metric label set for a completed placement. It mirrors
-// the virtual kubelet's Handler.metricLabels field for field — that symmetry is the
-// point, not a coincidence: the handler reads region and capacity type back off the
-// annotations that place() stamps from this very decision, so both halves of a Pod's
-// journey report identical label values and their series join cleanly.
-//
-// The accelerator type and count are passed apart, not as the joined pool identity
-// placement.accelerator carries, because a metric label must be aggregatable (see
-// metrics.candidateLabels). The parse cannot fail here: selectPlacement already
-// rejected a malformed request before any placement was returned.
-func placementLabels(pod *corev1.Pod, p placement) metrics.Labels {
-	accel, count, _ := util.AcceleratorRequest(pod)
-	return metrics.Labels{
-		Provider:         p.provider,
-		Region:           p.region,
-		CapacityType:     string(p.capacityType),
-		Accelerator:      accel,
-		AcceleratorCount: count,
-	}
-}
-
 // capacityTiers is the outer axis to walk: the pool's CapacityTypes in fallback
 // order. An empty list means "the provider default tier" — a single unnamed
 // candidate ("") so the walk still runs once. (Admission defaults the field, so
@@ -416,17 +398,19 @@ func requeueJitter(uid types.UID) time.Duration {
 // TerminateInstanceFinalizer already set, so no window exists in which a deleted
 // claim could drop the instance it was about to own.
 //
-// It returns ready=true only when a claim pinned to THIS Pod's UID exists, so the
-// caller may ungate. Two cases return ready=false with no error, telling the
-// caller to requeue rather than ungate:
+// It returns ready=true only when a claim pinned to THIS Pod's UID exists, and created=true
+// only when this call made it. Two cases return ready=false with no error, telling the
+// caller to requeue:
 //   - A pre-existing claim of the same name still pins a PRIOR Pod incarnation
 //     (same namespace/name, different UID). This happens when a Pod is recreated
-//     faster than the backstop reaps the old Pod's claim. Ungating now would bind
-//     the new Pod against a ledger that names the wrong instance, so we wait: the
+//     faster than the backstop reaps the old Pod's claim. Provisioning against it
+//     would use a ledger that names the wrong instance, so we wait: the
 //     NodeClaim controller sees the old Pod is gone (UID mismatch), self-deletes
 //     the stale claim and terminates its instance, after which our Create succeeds
 //     with the correct UID.
-func (r *PodPlacementReconciler) ensureClaim(ctx context.Context, pod *corev1.Pod, pool *nebulav1alpha1.NodePool, p placement) (ready bool, err error) {
+func (r *PodPlacementReconciler) ensureClaim(
+	ctx context.Context, pod *corev1.Pod, pool *nebulav1alpha1.NodePool, p placement,
+) (ready, created bool, err error) {
 	claim := &nebulav1alpha1.NodeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       util.ClaimName(pod.Namespace, pod.Name),
@@ -452,10 +436,10 @@ func (r *PodPlacementReconciler) ensureClaim(ctx context.Context, pod *corev1.Po
 	}
 	err = r.Create(ctx, claim)
 	if err == nil {
-		return true, nil // freshly created for this Pod
+		return true, true, nil
 	}
 	if !apierrors.IsAlreadyExists(err) {
-		return false, err
+		return false, false, err
 	}
 
 	// A claim of this name already exists. Confirm it belongs to THIS Pod before
@@ -465,35 +449,21 @@ func (r *PodPlacementReconciler) ensureClaim(ctx context.Context, pod *corev1.Po
 	if err := r.Get(ctx, client.ObjectKeyFromObject(claim), &existing); err != nil {
 		// A NotFound here means the stale claim was reaped between our Create and
 		// Get; let the caller requeue so the next pass re-creates it cleanly.
-		return false, client.IgnoreNotFound(err)
+		return false, false, client.IgnoreNotFound(err)
 	}
 	if existing.Spec.PodRef.UID == string(pod.UID) {
-		return true, nil // our own claim (a retry after a crash before ungate)
+		return true, false, nil // our own claim, which the cache had not shown yet
 	}
-	return false, nil // stale claim for a prior Pod; wait for the backstop
+	return false, false, nil // stale claim for a prior Pod; wait for the backstop
 }
 
-// place writes the one thing the Pod itself needs — the nodeSelector that routes it to the
-// chosen provider's virtual node — and removes the gate, atomically from the Pod's
-// perspective (one Update). After this, the scheduler is free to bind it.
-//
-// Nothing else about the decision goes on the Pod. The provisioning inputs (capacity tier,
-// region) are already on the NodeClaim ensureClaim wrote a moment ago, and the pool's policy
-// (egress, failover TTL) stays on the NodePool. All of it used to be stamped here for the VK
-// handler to read back, which made every one of them patchable between ungate and CreatePod
-// by whoever the policy constrains; the handler reads cluster state instead.
-func (r *PodPlacementReconciler) place(ctx context.Context, pod *corev1.Pod, p placement) error {
-	// Route to the provider's virtual node.
-	if pod.Spec.NodeSelector == nil {
-		pod.Spec.NodeSelector = map[string]string{}
+// hasClaim reports whether this Pod incarnation's claim exists, deleting or not.
+func (r *PodPlacementReconciler) hasClaim(ctx context.Context, pod *corev1.Pod) (bool, error) {
+	var nc nebulav1alpha1.NodeClaim
+	if err := r.Get(ctx, client.ObjectKey{Name: util.ClaimName(pod.Namespace, pod.Name)}, &nc); err != nil {
+		return false, client.IgnoreNotFound(err)
 	}
-	pod.Spec.NodeSelector[nebulav1alpha1.ProviderLabel] = p.provider
-
-	// Remove our gate, releasing the Pod to the scheduler. Preserve any other
-	// gates a different controller may hold.
-	pod.Spec.SchedulingGates = removeGate(pod.Spec.SchedulingGates, nebulav1alpha1.ProviderSelectionGate)
-
-	return r.Update(ctx, pod)
+	return nc.Spec.PodRef.UID == string(pod.UID), nil
 }
 
 // removeGate returns gates with the named gate removed, preserving order.
@@ -557,6 +527,13 @@ func (r *PodPlacementReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Pod{}).
 		Watches(&nebulav1alpha1.NodePool{}, handler.EnqueueRequestsFromMapFunc(r.podsForPool)).
+		// A deleted claim is a finished attempt; its Pod may need the next one.
+		Watches(&nebulav1alpha1.NodeClaim{}, handler.EnqueueRequestsFromMapFunc(podOfClaim),
+			builder.WithPredicates(predicate.Funcs{
+				CreateFunc:  func(event.CreateEvent) bool { return false },
+				UpdateFunc:  func(event.UpdateEvent) bool { return false },
+				GenericFunc: func(event.GenericEvent) bool { return false },
+			})).
 		Named("pod-placement").
 		// Every opted-in Pod passes through here before the scheduler may touch it, so this
 		// controller's throughput is the fleet's admission rate (see concurrentReconciles).
@@ -585,4 +562,15 @@ func (r *PodPlacementReconciler) podsForPool(ctx context.Context, obj client.Obj
 		}
 	}
 	return reqs
+}
+
+// podOfClaim maps a claim to the Pod it was made for.
+func podOfClaim(_ context.Context, obj client.Object) []reconcile.Request {
+	nc, ok := obj.(*nebulav1alpha1.NodeClaim)
+	if !ok {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{
+		Namespace: nc.Spec.PodRef.Namespace, Name: nc.Spec.PodRef.Name,
+	}}}
 }

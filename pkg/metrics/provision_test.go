@@ -76,26 +76,26 @@ func TestFailureReason(t *testing.T) {
 	}
 }
 
-// ObserveProvision is the single call site for both outcomes, so the attempt and
-// failure counters can never drift: a failure must increment both, a success only the
-// attempt counter.
+// ObserveProvision is the single call site for both outcomes, so the attempt count and the
+// failure counter can never drift: a failure must increment both, a success only the
+// attempt count.
 func TestObserveProvision_CountersStayInStep(t *testing.T) {
 	l := Labels{Provider: "p", Region: "r", CapacityType: "OnDemand", Accelerator: "H100", AcceleratorCount: 1}
 
-	failureBefore := counterValue(t, ProvisionAttempts.WithLabelValues(l.values(ResultFailure)...))
+	failureBefore := float64(histogramCount(t, ProvisionDuration, l.values(ResultFailure)...))
 	reasonBefore := counterValue(t, ProvisionFailures.WithLabelValues(l.values(ReasonCapacity)...))
-	successBefore := counterValue(t, ProvisionAttempts.WithLabelValues(l.values(ResultSuccess)...))
+	successBefore := float64(histogramCount(t, ProvisionDuration, l.values(ResultSuccess)...))
 
 	ObserveProvision(l, 0, provider.ErrNoCapacity)
 	ObserveProvision(l, 0, nil)
 
-	if got := counterValue(t, ProvisionAttempts.WithLabelValues(l.values(ResultFailure)...)) - failureBefore; got != 1 {
+	if got := float64(histogramCount(t, ProvisionDuration, l.values(ResultFailure)...)) - failureBefore; got != 1 {
 		t.Fatalf("failure attempts delta = %v, want 1", got)
 	}
 	if got := counterValue(t, ProvisionFailures.WithLabelValues(l.values(ReasonCapacity)...)) - reasonBefore; got != 1 {
 		t.Fatalf("capacity failures delta = %v, want 1", got)
 	}
-	if got := counterValue(t, ProvisionAttempts.WithLabelValues(l.values(ResultSuccess)...)) - successBefore; got != 1 {
+	if got := float64(histogramCount(t, ProvisionDuration, l.values(ResultSuccess)...)) - successBefore; got != 1 {
 		t.Fatalf("success attempts delta = %v, want 1", got)
 	}
 	// A success must never touch the failure-reason counter, whatever the reason.

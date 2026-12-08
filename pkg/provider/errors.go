@@ -108,8 +108,8 @@ func ClassifyError(err error, capacityType nebulav1alpha1.CapacityType, accelera
 		// must therefore not decorate this scope (see ClassifyProvisionError in each
 		// adapter): adding a region would make it non-empty and install a region-wide block.
 		//
-		// The Pod still fails with the reason rather than retrying forever; that is the
-		// caller's doing (see vnode.Handler.CreatePod), not this scope's.
+		// The Pod stays gated and the same claim is retried; that is the caller's doing (see
+		// vnode.ErrProvisionFailed), not this scope's.
 		return BlockScope{}
 	case catUnattributable:
 		// Nothing is blocklisted, and for a different reason than catRequest above: there the
@@ -210,7 +210,7 @@ func categorize(err error) failureCategory {
 	// Cancellation stays unattributable, unlike the deadline above: it means WE stopped asking
 	// — a manager shutdown, a leader handoff — and the provider may well have accepted the
 	// request. Nothing about the candidate was learned, so blocklisting would punish it for
-	// our own exit. Only the block scope; the caller still fails the Pod.
+	// our own exit. Only the block scope; the caller still retries the claim.
 	if errors.Is(err, context.Canceled) || util.ContainsAny(msg, "context canceled") {
 		return catUnattributable
 	}

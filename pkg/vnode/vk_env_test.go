@@ -29,6 +29,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	corev1listers "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 )
 
@@ -67,52 +69,67 @@ func (p *recordingProvider) first() *corev1.Pod {
 	return p.created[0]
 }
 
-// CreatePod relies on virtual-kubelet resolving every env reference first (see literalEnv). This
-// runs a Pod through its pod controller, wired as Runner.Start wires it, and fails the day an
-// upgrade or SkipDownwardAPIResolution hands CreatePod a reference instead.
-func TestVirtualKubeletResolvesEnvBeforeCreatePod(t *testing.T) {
-	const ns = "default"
-	kube := fake.NewClientset(
-		&corev1.Secret{
+// envPod is a Pod whose env needs every kind of resolution: a Secret, a ConfigMap, its own
+// metadata, and spec.nodeName, which is empty until the bind.
+func envPod(ns, name string) *corev1.Pod {
+	pod := testPod(ns, name)
+	pod.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "conf"}}}}
+	pod.Spec.Containers[0].Env = []corev1.EnvVar{
+		{Name: "TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "creds"}, Key: "token"}}},
+		// apiVersion as the API server defaults it, which podenv requires.
+		{Name: "POD", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
+			APIVersion: "v1", FieldPath: "metadata.name"}}},
+		{Name: "NODE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
+			APIVersion: "v1", FieldPath: "spec.nodeName"}}},
+		{Name: "PLAIN", Value: "p"},
+	}
+	return pod
+}
+
+func envObjects(ns string) (*corev1.Secret, *corev1.ConfigMap) {
+	return &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "creds"},
 			Data:       map[string][]byte{"token": []byte("s3cr3t")},
-		},
-		&corev1.ConfigMap{
+		}, &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "conf"},
-			Data:       map[string]string{"MODE": "fast", "URL": "https://x"},
-		},
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "work"},
-			Spec: corev1.PodSpec{
-				NodeName: "nebula-test",
-				Containers: []corev1.Container{{
-					Name: "main", Image: "img:1",
-					EnvFrom: []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{
-						LocalObjectReference: corev1.LocalObjectReference{Name: "conf"}}}},
-					Env: []corev1.EnvVar{
-						{Name: "TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-							LocalObjectReference: corev1.LocalObjectReference{Name: "creds"}, Key: "token"}}},
-						// apiVersion as the API server defaults it, which virtual-kubelet requires.
-						{Name: "POD", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
-							APIVersion: "v1", FieldPath: "metadata.name"}}},
-						{Name: "PLAIN", Value: "p"},
-					},
-				}},
-			},
-		},
-	)
+			Data:       map[string]string{"MODE": "fast"},
+		}
+}
+
+func assertEnv(t *testing.T, got, want map[string]string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("env = %v, want exactly %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("env[%s] = %q, want %q", k, got[k], v)
+		}
+	}
+}
+
+// After bind this node only adopts, so virtual-kubelet must hand CreatePod the Pod as stored,
+// not fail it over a reference: here a Secret that does not exist, which its own resolution
+// refuses. Runs a Pod through its pod controller, wired as Runner.Start wires it.
+func TestVirtualKubeletPassesAnUnresolvedPodThrough(t *testing.T) {
+	pod := envPod("default", "work")
+	pod.Spec.NodeName = "nebula-test"
+	kube := fake.NewClientset(pod)
 	podFactory := informers.NewSharedInformerFactory(kube, 0)
 	scmFactory := informers.NewSharedInformerFactory(kube, 0)
 	svcFactory := noServiceLinksFactory(kube)
 	prov := &recordingProvider{}
 	pc, err := vknode.NewPodController(vknode.PodControllerConfig{
-		PodClient:         kube.CoreV1(),
-		EventRecorder:     record.NewFakeRecorder(100),
-		Provider:          prov,
-		PodInformer:       podFactory.Core().V1().Pods(),
-		SecretInformer:    scmFactory.Core().V1().Secrets(),
-		ConfigMapInformer: scmFactory.Core().V1().ConfigMaps(),
-		ServiceInformer:   svcFactory.Core().V1().Services(),
+		PodClient:                 kube.CoreV1(),
+		EventRecorder:             record.NewFakeRecorder(100),
+		Provider:                  prov,
+		PodInformer:               podFactory.Core().V1().Pods(),
+		SecretInformer:            scmFactory.Core().V1().Secrets(),
+		ConfigMapInformer:         scmFactory.Core().V1().ConfigMaps(),
+		ServiceInformer:           svcFactory.Core().V1().Services(),
+		SkipDownwardAPIResolution: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -129,17 +146,116 @@ func TestVirtualKubeletResolvesEnvBeforeCreatePod(t *testing.T) {
 		// Its reason is in virtual-kubelet's log: set its log.L to see it.
 		t.Fatalf("virtual-kubelet never called CreatePod: %v", err)
 	}
-	got, err := literalEnv(prov.first())
-	if err != nil {
-		t.Fatalf("CreatePod got an unresolved env, which literalEnv refuses: %v", err)
+	got := prov.first().Spec.Containers[0]
+	if len(got.EnvFrom) != 1 || len(got.Env) != 4 || got.Env[0].ValueFrom == nil {
+		t.Fatalf("CreatePod got env %v / envFrom %v, want the Pod's references untouched", got.Env, got.EnvFrom)
 	}
-	want := map[string]string{"MODE": "fast", "URL": "https://x", "TOKEN": "s3cr3t", "POD": "work", "PLAIN": "p"}
-	if len(got) != len(want) {
-		t.Fatalf("env = %v, want exactly %v", got, want)
+}
+
+// The Runner's handler resolves env from its own informers, which Start starts: before they
+// sync, a lister reads everything as absent, so Provision refuses rather than drop a reference.
+func TestRunner_ProvisionResolvesEnvFromItsInformers(t *testing.T) {
+	secret, conf := envObjects("default")
+	kube := fake.NewClientset(secret, conf)
+	fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true}
+	r := NewRunner(fp, kube, nil, nil, openCluster())
+	h := r.Handler()
+	pod := envPod("default", "work")
+
+	if _, err := provisionClaim(h, pod); err == nil || fp.provisionCnt != 0 {
+		t.Fatalf("Provision before the caches synced = %v after %d provisions, want an error and none", err, fp.provisionCnt)
 	}
-	for k, v := range want {
-		if got[k] != v {
-			t.Errorf("env[%s] = %q, want %q", k, got[k], v)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.scmFactory.Start(ctx.Done())
+	r.svcFactory.Start(ctx.Done())
+	r.scmFactory.WaitForCacheSync(ctx.Done())
+	r.svcFactory.WaitForCacheSync(ctx.Done())
+
+	if _, err := provisionClaim(h, pod); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	assertEnv(t, fp.lastReq.Env.Config, map[string]string{
+		"MODE": "fast", "TOKEN": "s3cr3t", "POD": "work", "NODE": NodeName("fake"), "PLAIN": "p",
+	})
+}
+
+// listerResourcesOf builds listerResources on plain indexers holding objs.
+func listerResourcesOf(t *testing.T, objs ...any) listerResources {
+	t.Helper()
+	idx := func() cache.Indexer {
+		return cache.NewIndexer(cache.MetaNamespaceKeyFunc,
+			cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	}
+	secrets, configMaps, services := idx(), idx(), idx()
+	for _, o := range objs {
+		var err error
+		switch o.(type) {
+		case *corev1.Secret:
+			err = secrets.Add(o)
+		case *corev1.ConfigMap:
+			err = configMaps.Add(o)
+		case *corev1.Service:
+			err = services.Add(o)
 		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return listerResources{
+		secrets:    corev1listers.NewSecretLister(secrets),
+		configMaps: corev1listers.NewConfigMapLister(configMaps),
+		services:   corev1listers.NewServiceLister(services),
+	}
+}
+
+// spec.nodeName is set on the copy, since the bind will name this node; the Pod passed in is
+// left alone, as it is the API object's copy.
+func TestResolveEnv_ResolvesOnACopy(t *testing.T) {
+	secret, conf := envObjects("default")
+	h := NewHandler(&fakeProvider{}, nil, nil, openCluster())
+	h.env = listerResourcesOf(t, secret, conf)
+	h.recorder = record.NewFakeRecorder(10)
+	pod := envPod("default", "work")
+
+	got, err := h.resolveEnv(context.Background(), pod)
+	if err != nil {
+		t.Fatalf("resolveEnv: %v", err)
+	}
+	if got.Spec.NodeName != NodeName("fake") {
+		t.Errorf("copy's nodeName = %q, want %q", got.Spec.NodeName, NodeName("fake"))
+	}
+	env, err := literalEnv(got)
+	if err != nil {
+		t.Fatalf("resolveEnv left a reference: %v", err)
+	}
+	assertEnv(t, env, map[string]string{
+		"MODE": "fast", "TOKEN": "s3cr3t", "POD": "work", "NODE": NodeName("fake"), "PLAIN": "p",
+	})
+	if pod.Spec.NodeName != "" || pod.Spec.Containers[0].Env[0].ValueFrom == nil {
+		t.Fatal("resolveEnv modified the Pod it was given")
+	}
+}
+
+func TestResolveEnv_Refusals(t *testing.T) {
+	_, conf := envObjects("default")
+	h := NewHandler(&fakeProvider{}, nil, nil, openCluster())
+	h.recorder = record.NewFakeRecorder(10)
+
+	// A required Secret that is absent fails, as it fails a kubelet.
+	h.env = listerResourcesOf(t, conf)
+	if got, err := h.resolveEnv(context.Background(), envPod("default", "work")); err == nil {
+		t.Errorf("missing Secret: resolveEnv = %v, want an error", got)
+	}
+}
+
+func TestResolveEnv_NilResolverPassesThrough(t *testing.T) {
+	h := NewHandler(&fakeProvider{}, nil, nil, openCluster())
+	pod := envPod("default", "work")
+
+	got, err := h.resolveEnv(context.Background(), pod)
+	if err != nil || got == pod || got.Spec.Containers[0].Env[0].ValueFrom == nil {
+		t.Fatalf("resolveEnv = %p, %v; want an unresolved copy of %p", got, err, pod)
 	}
 }

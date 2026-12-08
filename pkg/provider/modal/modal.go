@@ -232,9 +232,8 @@ func (s SandboxSpec) GoString() string { return s.String() }
 // Sandbox is the adapter-level view of a Modal sandbox as observed.
 //
 // No endpoint here, deliberately: Modal's reachable address is the connect URL, minted at
-// CREATE time and published to the Pod's endpoint annotation, where it persists for the
-// sandbox's life. Re-deriving it per read would be a round trip for a value the API server
-// already holds.
+// CREATE time, recorded on the NodeClaim and published to the Pod's endpoint annotation,
+// where it persists for the sandbox's life. Re-deriving it per read would mint a token.
 type Sandbox struct {
 	ID     string
 	Tags   map[string]string

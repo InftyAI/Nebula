@@ -18,7 +18,6 @@ package vnode
 
 import (
 	"context"
-	"errors"
 	"sync/atomic"
 	"testing"
 
@@ -77,43 +76,6 @@ func TestRecordInstance(t *testing.T) {
 				t.Fatalf("phase %q id %q, want %q %q", nc.Status.Phase, nc.Status.InstanceID, tc.wantPhase, tc.wantID)
 			}
 		})
-	}
-}
-
-func TestCreatePod_RecordsTheInstanceOnItsClaim(t *testing.T) {
-	for _, reserved := range []bool{true, false} {
-		fp := &fakeProvider{provisionID: "inst-1", provisionReserved: reserved}
-		cluster := openCluster()
-		h := NewHandler(fp, nil, nil, cluster)
-
-		if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-			t.Fatalf("CreatePod: %v", err)
-		}
-		if len(cluster.patched) != 1 {
-			t.Fatalf("reserved=%v: %d claim writes, want 1", reserved, len(cluster.patched))
-		}
-		want := nebulav1alpha1.NodeClaimPhase("")
-		if reserved {
-			want = nebulav1alpha1.NodeClaimAllocated
-		}
-		if got := cluster.patched[0].Status; got.InstanceID != "inst-1" || got.Phase != want {
-			t.Fatalf("reserved=%v: claim recorded id %q phase %q, want inst-1 %q", reserved, got.InstanceID, got.Phase, want)
-		}
-	}
-}
-
-func TestCreatePod_AFailedClaimWriteStillProvisions(t *testing.T) {
-	// The poll tick records the same facts from List, so the write is a fast path, not a gate.
-	fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true}
-	cluster := openCluster()
-	cluster.patchErr = errors.New("conflict")
-	h := NewHandler(fp, nil, nil, cluster)
-
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
-	if !h.Tracks("default", "p1") {
-		t.Fatal("a failed claim write must not drop a provisioned instance")
 	}
 }
 
@@ -225,9 +187,8 @@ func TestReconcileOnce_NotifiesPodsBeforeWritingClaims(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}
 	cluster := openCluster()
 	h := NewHandler(fp, nil, nil, cluster)
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
+	cluster.patched = nil
 	var notified atomic.Bool
 	h.NotifyPods(context.Background(), func(*corev1.Pod) { notified.Store(true) })
 	cluster.claims = []nebulav1alpha1.NodeClaim{{
@@ -244,5 +205,27 @@ func TestReconcileOnce_NotifiesPodsBeforeWritingClaims(t *testing.T) {
 	h.reconcileOnce(context.Background())
 	if len(cluster.patched) == 0 {
 		t.Fatal("the claim was never recorded")
+	}
+}
+
+// Only the instance the claim records gets an address, and a recorded one is never replaced:
+// a re-ask is an adopt, which returns none.
+func TestRecordEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name, recorded, had, id, url, want string
+		changed                            bool
+	}{
+		{name: "records", recorded: "i-1", id: "i-1", url: "https://a", want: "https://a", changed: true},
+		{name: "no address", recorded: "i-1", id: "i-1", want: ""},
+		{name: "another instance", recorded: "i-1", id: "i-2", url: "https://a", want: ""},
+		{name: "kept", recorded: "i-1", had: "https://a", id: "i-1", url: "https://b", want: "https://a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nc := &nebulav1alpha1.NodeClaim{}
+			nc.Status.InstanceID, nc.Status.Endpoint = tc.recorded, tc.had
+			if got := recordEndpoint(nc, tc.id, tc.url); got != tc.changed || nc.Status.Endpoint != tc.want {
+				t.Fatalf("recordEndpoint = %v, endpoint %q; want %v, %q", got, nc.Status.Endpoint, tc.changed, tc.want)
+			}
+		})
 	}
 }
