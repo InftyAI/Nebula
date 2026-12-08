@@ -45,7 +45,7 @@ names its source metric under its title. Bars are per interval (one minute at 30
 | Fleet | Instances | `nebula_nodeclaims` |
 | | GPUs, by type | `nebula_nodeclaim_accelerators` |
 | Cost | Cost by provider, by accelerator, by capacity type | `nebula_cost_usd_total` and OpenCost |
-| Placement | Placement decisions | `nebula_placement_decisions_total` |
+| Placement | Placement decisions | `nebula_provision_attempts_total{result="allocated"}` |
 | | Placement wait duration, p95 | `nebula_placement_wait_duration_seconds` |
 | | Candidate skips by reason | `nebula_placement_candidate_skips_total` |
 | | Placement deferrals by reason | `nebula_placement_deferrals_total` |

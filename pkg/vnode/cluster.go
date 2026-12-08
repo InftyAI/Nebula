@@ -25,13 +25,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
+	"github.com/InftyAI/Nebula/pkg/provider"
 )
 
-// ClusterReader reads the two cluster-scoped objects every provision is derived from:
+// Cluster is the handler's view of the two cluster-scoped objects every provision is derived
+// from, and the one thing it writes back:
 //
 //	NodePool  - the pool's POLICY (the egress policy, the failover TTL). Admin-owned.
 //	NodeClaim - the placement DECISION for this Pod (capacity tier, region), recorded by
-//	            the placement controller before it ungated. Controller-owned.
+//	            the placement controller before provisioning. Controller-owned, except for the
+//	            facts about its instance, which only the provider can supply (see recordInstance).
 //
 // Cluster-scoped is the point, not an incidental: it puts both objects out of reach of the
 // namespaced RBAC a workload's owner holds. The Pod says what to run; these say under what
@@ -39,38 +42,99 @@ import (
 // whoever the policy is meant to constrain — the Pod webhook runs on CREATE only, and
 // placement stops watching a Pod once its gate is gone.
 //
-// Narrower than client.Reader — two methods, two types, no options — because that is the
-// whole dependency: a fake in a test is a few lines, and no test needs a scheme.
-type ClusterReader interface {
+// Narrower than client.Client, and no test needs a scheme for it.
+type Cluster interface {
 	Pool(ctx context.Context, name string) (*nebulav1alpha1.NodePool, error)
 	Claim(ctx context.Context, name string) (*nebulav1alpha1.NodeClaim, error)
+	// Claims lists every NodeClaim placed on one provider.
+	Claims(ctx context.Context, providerName string) ([]nebulav1alpha1.NodeClaim, error)
+	// PatchClaimStatus writes nc's status as a patch against base, failing with a conflict if
+	// the claim changed since base was read: several writers move a claim's phase, and a patch
+	// built on a stale cache read must not move it back.
+	PatchClaimStatus(ctx context.Context, nc, base *nebulav1alpha1.NodeClaim) error
 }
 
-// cachedClusterReader adapts the manager's client.
-type cachedClusterReader struct{ reader client.Reader }
+// cachedCluster adapts the manager's client.
+type cachedCluster struct{ client client.Client }
 
-// NewCachedClusterReader wraps a controller-runtime reader as a ClusterReader. Pass the
-// manager's client: its cache is already synced before runnables start, and both informers
-// are shared with the controllers that watch NodePools and NodeClaims, so the reads on the
-// provisioning path cost no API call.
-func NewCachedClusterReader(reader client.Reader) ClusterReader {
-	return &cachedClusterReader{reader: reader}
+// NewCachedCluster wraps a controller-runtime client as a Cluster. Pass the manager's client:
+// its cache is already synced before runnables start, and both informers are shared with the
+// controllers that watch NodePools and NodeClaims, so the reads cost no API call.
+func NewCachedCluster(c client.Client) Cluster {
+	return &cachedCluster{client: c}
 }
 
-func (c *cachedClusterReader) Pool(ctx context.Context, name string) (*nebulav1alpha1.NodePool, error) {
+func (c *cachedCluster) Pool(ctx context.Context, name string) (*nebulav1alpha1.NodePool, error) {
 	var pool nebulav1alpha1.NodePool
-	if err := c.reader.Get(ctx, client.ObjectKey{Name: name}, &pool); err != nil {
+	if err := c.client.Get(ctx, client.ObjectKey{Name: name}, &pool); err != nil {
 		return nil, err
 	}
 	return &pool, nil
 }
 
-func (c *cachedClusterReader) Claim(ctx context.Context, name string) (*nebulav1alpha1.NodeClaim, error) {
+func (c *cachedCluster) Claim(ctx context.Context, name string) (*nebulav1alpha1.NodeClaim, error) {
 	var claim nebulav1alpha1.NodeClaim
-	if err := c.reader.Get(ctx, client.ObjectKey{Name: name}, &claim); err != nil {
+	if err := c.client.Get(ctx, client.ObjectKey{Name: name}, &claim); err != nil {
 		return nil, err
 	}
 	return &claim, nil
+}
+
+func (c *cachedCluster) Claims(ctx context.Context, providerName string) ([]nebulav1alpha1.NodeClaim, error) {
+	var list nebulav1alpha1.NodeClaimList
+	if err := c.client.List(ctx, &list, client.MatchingLabels{nebulav1alpha1.ProviderLabel: providerName}); err != nil {
+		return nil, err
+	}
+	return list.Items, nil
+}
+
+func (c *cachedCluster) PatchClaimStatus(ctx context.Context, nc, base *nebulav1alpha1.NodeClaim) error {
+	return c.client.Status().Patch(ctx, nc, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// recordInstance applies what the provider says about a claim's instance — its id, and
+// Allocated once it holds capacity — returning whether it mutated the claim. The claim's
+// facts come from the provider alone; nothing here is read off the Pod, whose annotations
+// the workload's owner can write.
+//
+// Forward only: Allocated is set over no phase or Provisioning, never over a later one. An id
+// already recorded is never replaced, because a different id under the same claim name is a
+// stray from a prior incarnation, not this claim's instance.
+func recordInstance(nc *nebulav1alpha1.NodeClaim, id string, allocated bool) bool {
+	if id == "" || (nc.Status.InstanceID != "" && nc.Status.InstanceID != id) {
+		return false
+	}
+	changed := false
+	if nc.Status.InstanceID == "" {
+		nc.Status.InstanceID = id
+		changed = true
+	}
+	if allocated && (nc.Status.Phase == "" || nc.Status.Phase == nebulav1alpha1.NodeClaimProvisioning) {
+		nc.Status.Phase = nebulav1alpha1.NodeClaimAllocated
+		changed = true
+	}
+	return changed
+}
+
+// recordEndpoint records a create-time address on the claim, for GetPod to put on the Pod: no
+// later call returns it. Only for the instance the claim records, and never overwritten,
+// since a re-ask (an adopt) returns none.
+func recordEndpoint(nc *nebulav1alpha1.NodeClaim, id, url string) bool {
+	if url == "" || nc.Status.InstanceID != id || nc.Status.Endpoint != "" {
+		return false
+	}
+	nc.Status.Endpoint = url
+	return true
+}
+
+// holdsCapacity reports whether an instance in this state has its capacity committed: it
+// exists and is booting or serving. Provisioning is an instance still waiting for capacity.
+func holdsCapacity(state provider.InstanceState) bool {
+	switch state {
+	case provider.InstancePending, provider.InstanceRunning, provider.InstanceNotReady:
+		return true
+	}
+	return false
 }
 
 // poolFor resolves the NodePool a Pod is placed against — the trusted source for the pool's

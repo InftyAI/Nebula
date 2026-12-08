@@ -19,6 +19,7 @@ package vnode
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -283,19 +284,18 @@ func TestResolveRegistryAuthNoClient(t *testing.T) {
 	}
 }
 
-// TestCreatePod_PassesResolvedRegistryAuthToProvider is the handler seam, the mirror of
-// TestCreatePod_PassesResolvedEnvToProvider: the virtual node reads the imagePullSecret, the
-// provider receives a credential. Without it the resolver could be perfect while CreatePod
-// handed every adapter a nil, turning every private pull anonymous — which fails opaquely, or
-// worse, succeeds against a PUBLIC image of the same name.
-func TestCreatePod_PassesResolvedRegistryAuthToProvider(t *testing.T) {
-	fp := &fakeProvider{provisionID: "inst-1"}
+// TestProvision_PassesResolvedRegistryAuthToProvider is the handler seam: the virtual node
+// reads the imagePullSecret, the provider receives a credential. Without it the resolver could
+// be perfect while Provision handed every adapter a nil, turning every private pull
+// anonymous — which fails opaquely, or worse, succeeds against a PUBLIC image of the same name.
+func TestProvision_PassesResolvedRegistryAuthToProvider(t *testing.T) {
+	fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true}
 	pod := pullPod("ghcr.io/org/app:v1", "ghcr")
 	client := fake.NewSimpleClientset(pod, dockerConfigSecret("ghcr", "ghcr.io", "bot", "hunter2"))
 	h := NewHandler(fp, client, nil, openCluster())
 
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
+	if _, err := provisionClaim(h, pod); err != nil {
+		t.Fatalf("Provision: %v", err)
 	}
 	want := &provider.RegistryAuth{
 		Registry: "ghcr.io",
@@ -311,28 +311,27 @@ func TestCreatePod_PassesResolvedRegistryAuthToProvider(t *testing.T) {
 	}
 }
 
-// TestCreatePod_AnonymousPullPassesNoCredential is the same seam for the common case: the
+// TestProvision_AnonymousPullPassesNoCredential is the same seam for the common case: the
 // handler must forward what the resolver decided, including "nothing", rather than fabricate a
 // credential for a public image.
-func TestCreatePod_AnonymousPullPassesNoCredential(t *testing.T) {
-	fp := &fakeProvider{provisionID: "inst-1"}
+func TestProvision_AnonymousPullPassesNoCredential(t *testing.T) {
+	fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true}
 	pod := pullPod("nginx:1.27")
 	h := NewHandler(fp, fake.NewSimpleClientset(pod), nil, openCluster())
 
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
+	if _, err := provisionClaim(h, pod); err != nil {
+		t.Fatalf("Provision: %v", err)
 	}
 	if fp.lastReq.RegistryAuth != nil {
 		t.Fatalf("RegistryAuth = %v, want nil for a Pod with no imagePullSecrets", fp.lastReq.RegistryAuth)
 	}
 }
 
-// TestCreatePod_UnresolvableRegistryAuthIsNonTerminal mirrors
-// TestCreatePod_UnresolvableEnvIsNonTerminal for the pull credential, and is why resolution
-// runs before the provider call. A credential problem belongs to the Pod, so no other provider
-// or region can fix it: nothing is provisioned, nothing is blocklisted, the Pod waits at
-// ConfigError, and the error goes back for VK to retry.
-func TestCreatePod_UnresolvableRegistryAuthIsNonTerminal(t *testing.T) {
+// TestProvision_UnresolvableRegistryAuthIsNonTerminal is why resolution runs before the
+// provider call. A credential problem belongs to the Pod, so no other provider or region can
+// fix it: nothing is provisioned, nothing is blocklisted, and a plain error goes back for a
+// retry.
+func TestProvision_UnresolvableRegistryAuthIsNonTerminal(t *testing.T) {
 	cases := []struct {
 		name string
 		pod  *corev1.Pod
@@ -359,8 +358,9 @@ func TestCreatePod_UnresolvableRegistryAuthIsNonTerminal(t *testing.T) {
 			bl := &recordingBlocklist{}
 			h := NewHandler(fp, fake.NewSimpleClientset(append(tc.objs, tc.pod)...), bl, openCluster())
 
-			if err := h.CreatePod(context.Background(), tc.pod); err == nil {
-				t.Fatal("expected CreatePod to fail so VK retries the sync")
+			_, err := provisionClaim(h, tc.pod)
+			if err == nil || errors.Is(err, ErrRefused) || errors.Is(err, ErrProvisionFailed) {
+				t.Fatalf("err = %v, want a plain error, a retry", err)
 			}
 			if fp.provisionCnt != 0 {
 				t.Errorf("provision calls = %d, want 0; an unusable credential must not reach the provider",
@@ -369,19 +369,10 @@ func TestCreatePod_UnresolvableRegistryAuthIsNonTerminal(t *testing.T) {
 			if bl.calls != 0 {
 				t.Errorf("Record calls = %d, want 0; a Pod-spec problem must not blocklist a candidate", bl.calls)
 			}
-			if tc.pod.Status.Phase != corev1.PodPending || tc.pod.Status.Reason != reasonConfigError {
-				t.Errorf("expected Pending/%s, got %s/%s",
-					reasonConfigError, tc.pod.Status.Phase, tc.pod.Status.Reason)
-			}
-			// Untracked, like every other pre-instance failure: a tracked pod with no instance
-			// id reads as absent from List and gets written Terminated.
-			if h.Tracks(tc.pod.Namespace, tc.pod.Name) {
-				t.Error("a pod that never reached the provider must not be tracked")
-			}
-			// The reason lands in a status the API server stores and every pod reader can see,
-			// so it must name the problem without quoting the credential it read.
-			if strings.Contains(tc.pod.Status.Message, "hunter2") {
-				t.Errorf("status message leaks a password: %q", tc.pod.Status.Message)
+			// The error is logged and may be surfaced on the Pod, so it must name the problem
+			// without quoting the credential it read.
+			if strings.Contains(err.Error(), "hunter2") {
+				t.Errorf("error leaks a password: %q", err)
 			}
 		})
 	}

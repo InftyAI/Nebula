@@ -95,19 +95,15 @@ func labelsFor(extraKey, extraVal string) prometheus.Labels {
 	return l
 }
 
-func TestCreatePod_RecordsSuccessfulProvisionAttempt(t *testing.T) {
+func TestProvision_RecordsSuccessfulProvisionAttempt(t *testing.T) {
 	success := labelsFor("result", metrics.ResultSuccess)
-	beforeAttempts := testutil.ToFloat64(metrics.ProvisionAttempts.With(success))
 	beforeDuration := histCount(t, metrics.ProvisionDuration, success)
 
-	h := NewHandler(&fakeProvider{provisionID: "inst-1"}, nil, nil, metricCluster())
-	if err := h.CreatePod(context.Background(), metricPod("default", "m1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
+	h := NewHandler(&fakeProvider{provisionID: "inst-1", provisionReserved: true}, nil, nil, metricCluster())
+	if _, err := provisionClaim(h, metricPod("default", "m1")); err != nil {
+		t.Fatalf("Provision: %v", err)
 	}
 
-	if got := testutil.ToFloat64(metrics.ProvisionAttempts.With(success)) - beforeAttempts; got != 1 {
-		t.Fatalf("success attempts delta = %v, want 1", got)
-	}
 	if got := histCount(t, metrics.ProvisionDuration, success) - beforeDuration; got != 1 {
 		t.Fatalf("duration observations delta = %d, want 1", got)
 	}
@@ -115,19 +111,19 @@ func TestCreatePod_RecordsSuccessfulProvisionAttempt(t *testing.T) {
 
 // A rejection is counted with the reason the sentinel names, so the failure series can
 // answer "are we out of capacity, or are our credentials broken?" without log grepping.
-func TestCreatePod_RecordsRejectionReason(t *testing.T) {
+func TestProvision_RecordsRejectionReason(t *testing.T) {
 	failure := labelsFor("result", metrics.ResultFailure)
 	capacity := labelsFor("reason", metrics.ReasonCapacity)
-	beforeAttempts := testutil.ToFloat64(metrics.ProvisionAttempts.With(failure))
+	beforeAttempts := histCount(t, metrics.ProvisionDuration, failure)
 	beforeFailures := testutil.ToFloat64(metrics.ProvisionFailures.With(capacity))
 
 	fp := &fakeProvider{provisionErr: provider.ErrNoCapacity}
 	h := NewHandler(fp, nil, nil, metricCluster())
-	if err := h.CreatePod(context.Background(), metricPod("default", "m2")); err == nil {
+	if _, err := provisionClaim(h, metricPod("default", "m2")); err == nil {
 		t.Fatal("expected the provision error")
 	}
 
-	if got := testutil.ToFloat64(metrics.ProvisionAttempts.With(failure)) - beforeAttempts; got != 1 {
+	if got := histCount(t, metrics.ProvisionDuration, failure) - beforeAttempts; got != 1 {
 		t.Fatalf("failure attempts delta = %v, want 1", got)
 	}
 	if got := testutil.ToFloat64(metrics.ProvisionFailures.With(capacity)) - beforeFailures; got != 1 {
@@ -139,21 +135,21 @@ func TestCreatePod_RecordsRejectionReason(t *testing.T) {
 // even though the handler blocklists nothing for it. It counts as reason="other", and what
 // this pins is that it does NOT count as capacity: "Unavailable" in a gRPC status text must
 // not read as a shortfall, or the failure series points at the wrong problem.
-func TestCreatePod_UnreachableProviderNotCountedAsCapacity(t *testing.T) {
+func TestProvision_UnreachableProviderNotCountedAsCapacity(t *testing.T) {
 	failure := labelsFor("result", metrics.ResultFailure)
 	other := labelsFor("reason", metrics.ReasonOther)
 	capacity := labelsFor("reason", metrics.ReasonCapacity)
-	beforeAttempts := testutil.ToFloat64(metrics.ProvisionAttempts.With(failure))
+	beforeAttempts := histCount(t, metrics.ProvisionDuration, failure)
 	beforeOther := testutil.ToFloat64(metrics.ProvisionFailures.With(other))
 	beforeCapacity := testutil.ToFloat64(metrics.ProvisionFailures.With(capacity))
 
 	fp := &fakeProvider{provisionErr: errors.New("rpc error: code = Unavailable desc = transport is closing")}
 	h := NewHandler(fp, nil, nil, metricCluster())
-	if err := h.CreatePod(context.Background(), metricPod("default", "m3")); err == nil {
+	if _, err := provisionClaim(h, metricPod("default", "m3")); err == nil {
 		t.Fatal("expected the provision error")
 	}
 
-	if got := testutil.ToFloat64(metrics.ProvisionAttempts.With(failure)) - beforeAttempts; got != 1 {
+	if got := histCount(t, metrics.ProvisionDuration, failure) - beforeAttempts; got != 1 {
 		t.Fatalf("failure attempts delta = %v, want 1", got)
 	}
 	if got := testutil.ToFloat64(metrics.ProvisionFailures.With(other)) - beforeOther; got != 1 {
@@ -173,9 +169,7 @@ func TestReconcileOnce_ObservesReadyDurationExactlyOnce(t *testing.T) {
 
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, metricCluster())
-	if err := h.CreatePod(context.Background(), metricPod("default", "m4")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, metricPod("default", "m4"))
 
 	// Still initializing: nothing to observe yet.
 	fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-m4", State: provider.InstancePending}}
@@ -199,10 +193,9 @@ func TestReconcileOnce_ObservesReadyDurationExactlyOnce(t *testing.T) {
 	}
 }
 
-// A pod re-adopted after a restart has no recoverable start time, so its ready duration
-// is SKIPPED rather than measured from re-adoption — which would report a wait of
-// minutes as microseconds and bias the histogram fast. A missing sample beats a wrong
-// one.
+// A pod re-adopted after a restart, on a claim older than this process, may have been Running
+// for days, so its ready duration is SKIPPED: measured from the claim it would file the Pod's
+// age as boot time. A missing sample beats a wrong one.
 func TestGetPod_ReAdoptedPodIsNotReadyObserved(t *testing.T) {
 	ready := labelsFor("", "")
 	none := prometheus.Labels{
@@ -217,9 +210,13 @@ func TestGetPod_ReAdoptedPodIsNotReadyObserved(t *testing.T) {
 	fp := &fakeProvider{list: []provider.Instance{{
 		ID: "inst-9", ClaimName: "default-m5", State: provider.InstanceRunning,
 	}}}
-	h := NewHandler(fp, nil, nil, metricCluster())
+	h := NewHandler(fp, nil, nil, recordedClaim(metricCluster(), "default", "m5", "inst-9"))
+	h.startedAt = time.Now()
 	if _, err := h.GetPod(context.Background(), "default", "m5"); err != nil {
 		t.Fatalf("GetPod: %v", err)
+	}
+	if err := h.UpdatePod(context.Background(), metricPod("default", "m5")); err != nil {
+		t.Fatalf("UpdatePod: %v", err)
 	}
 	h.reconcileOnce(context.Background())
 	h.reconcileOnce(context.Background())
@@ -244,9 +241,7 @@ func TestObserveReady_IndependentOfPinnedStatusClock(t *testing.T) {
 	pinned := metav1.NewTime(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC))
 	h.nowFn = func() metav1.Time { return pinned }
 
-	if err := h.CreatePod(context.Background(), metricPod("default", "m6")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, metricPod("default", "m6"))
 	fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-m6", State: provider.InstanceRunning}}
 	h.reconcileOnce(context.Background())
 
@@ -265,5 +260,35 @@ func TestObserveReady_IndependentOfPinnedStatusClock(t *testing.T) {
 	}
 	if sum := pb.GetHistogram().GetSampleSum(); sum < 0 {
 		t.Fatalf("sample sum = %v, want a non-negative duration (the status clock leaked in)", sum)
+	}
+}
+
+// A claim that already records an instance is re-asked until its capacity is committed. The
+// re-ask is not an attempt, and must not erase the create's address on the claim, which an
+// adopt does not return.
+func TestProvision_ReaskIsNotAnAttempt(t *testing.T) {
+	const url = "https://sb-1.example"
+	success := labelsFor("result", metrics.ResultSuccess)
+	fp := &fakeProvider{provisionID: "inst-1", provisionURL: url}
+	cluster := metricCluster()
+	h := NewHandler(fp, nil, nil, cluster)
+	pod := metricPod("default", "m4")
+
+	if _, err := provisionClaim(h, pod); !errors.Is(err, ErrNotAllocated) {
+		t.Fatalf("first Provision = %v, want ErrNotAllocated", err)
+	}
+	before := histCount(t, metrics.ProvisionDuration, success)
+
+	fp.provisionURL = ""
+	fp.provisionReserved = true
+	if _, err := provisionClaim(h, pod); err != nil {
+		t.Fatalf("re-ask: %v", err)
+	}
+
+	if got := histCount(t, metrics.ProvisionDuration, success) - before; got != 0 {
+		t.Fatalf("re-ask attempts delta = %d, want 0", got)
+	}
+	if nc, _ := cluster.Claim(context.Background(), "default-m4"); nc.Status.Endpoint != url {
+		t.Fatalf("claim endpoint = %q after the re-ask, want the create's %q", nc.Status.Endpoint, url)
 	}
 }

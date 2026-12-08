@@ -198,8 +198,8 @@ func renderHTMLReport(
 		Note: "The claim ledger catching up: placement decided and recorded.",
 	}, {
 		Label: "Provisioning (NodeClaim created → Allocated)", Colour: colourClaims, Samples: s.provision,
-		Note: "Per claim: created until an instance exists. Contains the bind above, because a " +
-			"claim goes Allocated off its Pod's status.",
+		Note: "Per claim: created until an instance exists. Contains the bind above, because the " +
+			"instance is only created once its Pod is bound.",
 	}}
 	// Measured from the delete, so these get their own clock and their own chart. Pods first
 	// because the delete lands there first, not because they finish first — which curve trails

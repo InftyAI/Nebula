@@ -164,7 +164,17 @@ func getPod(t *testing.T, c client.Client, ns, name string) *corev1.Pod {
 	return &pod
 }
 
-func TestPlacement_UngatesAndRoutesAndCreatesClaim(t *testing.T) {
+// placedOn returns the provider the Pod's claim names, or "" when placement made none.
+func placedOn(t *testing.T, c client.Client, claim string) string {
+	t.Helper()
+	if !claimExists(t, c, claim) {
+		return ""
+	}
+	return getClaim(t, c, claim).Spec.Provider
+}
+
+// The Provisioner, not placement, ungates: the Pod must not be released before its instance is.
+func TestPlacement_CreatesClaimAndLeavesPodGated(t *testing.T) {
 	pod := gatedPod("p1", "default", "uid-1", "pool-a", "H100")
 	pool := poolWith("pool-a", []nebulav1alpha1.CapacityType{nebulav1alpha1.CapacityOnDemand}, provider.ProviderModal)
 	prov := &fakeProvider{name: provider.ProviderModal, gpus: []string{"H100"}}
@@ -173,24 +183,24 @@ func TestPlacement_UngatesAndRoutesAndCreatesClaim(t *testing.T) {
 	reconcilePod(t, r, "default", "p1")
 
 	got := getPod(t, c, "default", "p1")
-	// Gate removed.
-	if hasGateNamed(got) {
-		t.Fatal("expected the provider-selection gate to be removed")
+	if !hasGateNamed(got) {
+		t.Fatal("expected the provider-selection gate to stay on")
 	}
-	// Routed to the chosen provider.
-	if got.Spec.NodeSelector[nebulav1alpha1.ProviderLabel] != provider.ProviderModal {
-		t.Fatalf("expected nodeSelector provider=modal, got %v", got.Spec.NodeSelector)
+	if len(got.Spec.NodeSelector) != 0 {
+		t.Fatalf("expected no nodeSelector written by placement, got %v", got.Spec.NodeSelector)
 	}
-	// NodeClaim created, pinned to the Pod, on the chosen provider.
-	var nc nebulav1alpha1.NodeClaim
-	if err := c.Get(context.Background(), types.NamespacedName{Name: "default-p1"}, &nc); err != nil {
-		t.Fatalf("expected NodeClaim default-p1: %v", err)
-	}
-	if nc.Spec.Provider != provider.ProviderModal || nc.Spec.PodRef.UID != "uid-1" || nc.Spec.PoolRef != "pool-a" {
+	nc := getClaim(t, c, "default-p1")
+	if nc.Spec.Provider != provider.ProviderModal || nc.Spec.PoolRef != "pool-a" ||
+		nc.Spec.PodRef != (nebulav1alpha1.PodReference{Namespace: "default", Name: "p1", UID: "uid-1"}) {
 		t.Fatalf("unexpected claim spec: %+v", nc.Spec)
 	}
-	// Capacity tier recorded on the CLAIM, which is what the VK handler reads on
-	// CreatePod. Never on the Pod, where it would be patchable after the gate is gone.
+	if nc.Labels[nebulav1alpha1.ProviderLabel] != provider.ProviderModal {
+		t.Fatalf("claim provider label = %q, want modal (the Provisioner filters on it)",
+			nc.Labels[nebulav1alpha1.ProviderLabel])
+	}
+	if nc.Spec.Region != "" {
+		t.Fatalf("expected no region for a pool declaring none, got %q", nc.Spec.Region)
+	}
 	if nc.Spec.CapacityType != nebulav1alpha1.CapacityOnDemand {
 		t.Fatalf("expected claim capacityType OnDemand, got %q", nc.Spec.CapacityType)
 	}
@@ -200,7 +210,7 @@ func TestPlacement_UngatesAndRoutesAndCreatesClaim(t *testing.T) {
 		t.Fatalf("expected claim to record accelerator H100:1, got %q", nc.Spec.Accelerator)
 	}
 	// Created with the finalizer, not left for the NodeClaim controller to add later.
-	if !hasFinalizer(&nc) {
+	if !hasFinalizer(nc) {
 		t.Fatalf("expected claim created with %s, got %v", nebulav1alpha1.TerminateInstanceFinalizer, nc.Finalizers)
 	}
 }
@@ -216,9 +226,8 @@ func TestPlacement_FirstMatchingProviderWins(t *testing.T) {
 
 	reconcilePod(t, r, "default", "p1")
 
-	got := getPod(t, c, "default", "p1")
-	if got.Spec.NodeSelector[nebulav1alpha1.ProviderLabel] != provider.ProviderModal {
-		t.Fatalf("expected modal (first matching), got %v", got.Spec.NodeSelector)
+	if got := placedOn(t, c, "default-p1"); got != provider.ProviderModal {
+		t.Fatalf("expected modal (first matching), got %q", got)
 	}
 }
 
@@ -232,9 +241,8 @@ func TestPlacement_OrderedPrefersEarlierProvider(t *testing.T) {
 
 	reconcilePod(t, r, "default", "p1")
 
-	got := getPod(t, c, "default", "p1")
-	if got.Spec.NodeSelector[nebulav1alpha1.ProviderLabel] != "runpod" {
-		t.Fatalf("expected runpod (first in list), got %v", got.Spec.NodeSelector)
+	if got := placedOn(t, c, "default-p1"); got != "runpod" {
+		t.Fatalf("expected runpod (first in list), got %q", got)
 	}
 }
 
@@ -265,9 +273,8 @@ func TestPlacement_CPUOnlyPodMatchesAnyCPUOnlyProvider(t *testing.T) {
 
 	reconcilePod(t, r, "default", "p1")
 
-	got := getPod(t, c, "default", "p1")
-	if got.Spec.NodeSelector[nebulav1alpha1.ProviderLabel] != provider.ProviderModal {
-		t.Fatalf("expected a CPU-only Pod to place on modal, got %v", got.Spec.NodeSelector)
+	if got := placedOn(t, c, "default-p1"); got != provider.ProviderModal {
+		t.Fatalf("expected a CPU-only Pod to place on modal, got %q", got)
 	}
 	// A CPU-only claim requests no accelerator, so the pool identity is left empty.
 	var nc nebulav1alpha1.NodeClaim
@@ -306,12 +313,8 @@ func TestPlacement_DiskPastAProvidersMaxSkipsIt(t *testing.T) {
 
 			reconcilePod(t, r, "default", "p1")
 
-			got := getPod(t, c, "default", "p1")
-			if placed := got.Spec.NodeSelector[nebulav1alpha1.ProviderLabel]; placed != tc.want {
+			if placed := placedOn(t, c, "default-p1"); placed != tc.want {
 				t.Fatalf("placed on %q, want %q", placed, tc.want)
-			}
-			if gated := hasGateNamed(got); gated != (tc.want == "") {
-				t.Fatalf("gated = %v, want %v", gated, tc.want == "")
 			}
 		})
 	}
@@ -319,7 +322,7 @@ func TestPlacement_DiskPastAProvidersMaxSkipsIt(t *testing.T) {
 
 // TestPlacement_GPUPodPastAWSDiskSkipsIt: 16Ti is past AWS's 16354 GiB (gp3's 16 TiB less
 // the AMI root), so a GPU Pod asking it skips AWS for the next provider, or stays gated,
-// rather than being ungated onto AWS to fail at launch.
+// rather than being placed on AWS to fail at launch.
 func TestPlacement_GPUPodPastAWSDiskSkipsIt(t *testing.T) {
 	const awsMaxDiskGiB = 16*1024 - 30
 	for _, tc := range []struct {
@@ -340,12 +343,8 @@ func TestPlacement_GPUPodPastAWSDiskSkipsIt(t *testing.T) {
 
 			reconcilePod(t, r, "default", "p1")
 
-			got := getPod(t, c, "default", "p1")
-			if placed := got.Spec.NodeSelector[nebulav1alpha1.ProviderLabel]; placed != tc.want {
+			if placed := placedOn(t, c, "default-p1"); placed != tc.want {
 				t.Fatalf("placed on %q, want %q", placed, tc.want)
-			}
-			if gated := hasGateNamed(got); gated != (tc.want == "") {
-				t.Fatalf("gated = %v, want %v", gated, tc.want == "")
 			}
 		})
 	}
@@ -362,9 +361,8 @@ func TestPlacement_CPUOnlyPodSkipsGPUOnlyProvider(t *testing.T) {
 
 	reconcilePod(t, r, "default", "p1")
 
-	got := getPod(t, c, "default", "p1")
-	if got.Spec.NodeSelector[nebulav1alpha1.ProviderLabel] != provider.ProviderModal {
-		t.Fatalf("expected the CPU-only Pod to skip runpod for modal, got %v", got.Spec.NodeSelector)
+	if got := placedOn(t, c, "default-p1"); got != provider.ProviderModal {
+		t.Fatalf("expected the CPU-only Pod to skip runpod for modal, got %q", got)
 	}
 }
 
@@ -439,9 +437,9 @@ func TestPlacement_MissingPoolLeavesPodGated(t *testing.T) {
 	}
 }
 
-func TestPlacement_StaleClaimForPriorPodBlocksUngate(t *testing.T) {
+func TestPlacement_StaleClaimForPriorPodRequeues(t *testing.T) {
 	// A claim of the Pod's name already exists but pins a PRIOR incarnation
-	// (different UID). Placement must NOT ungate against the wrong ledger: it
+	// (different UID), so it is not this Pod's attempt: placement still selects, then
 	// leaves the Pod gated and requeues until the backstop reaps the stale claim.
 	pod := gatedPod("p1", "default", "uid-new", "pool-a", "H100")
 	pool := poolWith("pool-a", []nebulav1alpha1.CapacityType{nebulav1alpha1.CapacityOnDemand}, provider.ProviderModal)
@@ -480,53 +478,67 @@ func TestPlacement_StaleClaimForPriorPodBlocksUngate(t *testing.T) {
 	}
 }
 
-func TestPlacement_AdoptsOwnClaimOnRetry(t *testing.T) {
-	// A claim of this name already exists AND pins this Pod's UID: a genuine retry
-	// after a crash between create and ungate. Placement adopts it and ungates.
-	pod := gatedPod("p1", "default", "uid-1", "pool-a", "H100")
-	pool := poolWith("pool-a", []nebulav1alpha1.CapacityType{nebulav1alpha1.CapacityOnDemand}, provider.ProviderModal)
-	mine := &nebulav1alpha1.NodeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "default-p1"},
-		Spec: nebulav1alpha1.NodeClaimSpec{
-			PodRef:   nebulav1alpha1.PodReference{Namespace: "default", Name: "p1", UID: "uid-1"},
-			Provider: provider.ProviderModal,
-			PoolRef:  "pool-a",
-		},
-	}
-	prov := &fakeProvider{name: provider.ProviderModal, gpus: []string{"H100"}}
-	r, c := newPlacementReconciler(t, []client.Object{pod, pool, mine}, prov)
+// While this Pod's claim exists, live or deleting, the attempt belongs to the Provisioner: no
+// second selection, and the claim is left as it is even if the pool would now choose elsewhere.
+func TestPlacement_OwnClaimMeansNothingToDo(t *testing.T) {
+	for _, deleting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deleting=%v", deleting), func(t *testing.T) {
+			pod := gatedPod("p1", "default", "uid-1", "pool-a", "H100")
+			pool := poolWith("pool-a", []nebulav1alpha1.CapacityType{nebulav1alpha1.CapacityOnDemand}, provider.ProviderModal)
+			mine := newClaim("default-p1", "p1", "default", "uid-1", "runpod")
+			if deleting {
+				deleteClaim(t, mine)
+			}
+			prov := &fakeProvider{name: provider.ProviderModal, gpus: []string{"H100"}}
+			r, c := newPlacementReconciler(t, []client.Object{pod, pool, mine}, prov)
 
-	reconcilePod(t, r, "default", "p1")
-
-	got := getPod(t, c, "default", "p1")
-	if hasGateNamed(got) {
-		t.Fatal("expected the Pod placed when the existing claim is its own")
-	}
-	if got.Spec.NodeSelector[nebulav1alpha1.ProviderLabel] != provider.ProviderModal {
-		t.Fatalf("expected routing to modal, got %v", got.Spec.NodeSelector)
+			res, err := r.Reconcile(context.Background(), reconcile.Request{
+				NamespacedName: types.NamespacedName{Namespace: "default", Name: "p1"},
+			})
+			if err != nil || res != (reconcile.Result{}) {
+				t.Fatalf("reconcile = %+v, %v; want an empty result", res, err)
+			}
+			if got := getClaim(t, c, "default-p1").Spec.Provider; got != "runpod" {
+				t.Fatalf("claim provider = %q, want runpod untouched", got)
+			}
+			if got := getPod(t, c, "default", "p1"); !hasGateNamed(got) || len(got.Spec.NodeSelector) != 0 {
+				t.Fatalf("expected the Pod untouched, got gates %v nodeSelector %v",
+					got.Spec.SchedulingGates, got.Spec.NodeSelector)
+			}
+		})
 	}
 }
 
 func TestPlacement_IdempotentOnRetry(t *testing.T) {
-	// A second reconcile after a successful placement must not error (claim
-	// AlreadyExists is success) and must leave the Pod placed.
+	// A second reconcile after a successful placement must not error and must leave the one
+	// claim and the gated Pod as they were.
 	pod := gatedPod("p1", "default", "uid-1", "pool-a", "H100")
 	pool := poolWith("pool-a", []nebulav1alpha1.CapacityType{nebulav1alpha1.CapacityOnDemand}, provider.ProviderModal)
 	prov := &fakeProvider{name: provider.ProviderModal, gpus: []string{"H100"}}
 	r, c := newPlacementReconciler(t, []client.Object{pod, pool}, prov)
 
 	reconcilePod(t, r, "default", "p1")
-	// Re-gate the in-cluster Pod to simulate a duplicate event racing the claim.
-	got := getPod(t, c, "default", "p1")
-	got.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: nebulav1alpha1.ProviderSelectionGate}}
-	if err := c.Update(context.Background(), got); err != nil {
-		t.Fatalf("re-gate: %v", err)
-	}
-	reconcilePod(t, r, "default", "p1") // must not error on AlreadyExists
+	first := getClaim(t, c, "default-p1")
+	reconcilePod(t, r, "default", "p1")
 
-	final := getPod(t, c, "default", "p1")
-	if hasGateNamed(final) {
-		t.Fatal("expected the Pod placed again on retry")
+	if got := getClaim(t, c, "default-p1"); got.ResourceVersion != first.ResourceVersion {
+		t.Fatalf("claim rewritten on retry: resourceVersion %s -> %s", first.ResourceVersion, got.ResourceVersion)
+	}
+	if !hasGateNamed(getPod(t, c, "default", "p1")) {
+		t.Fatal("expected the Pod still gated on retry")
+	}
+}
+
+// A refused claim's deletion is what brings its Pod back for the next candidate.
+func TestPodOfClaim_MapsToThePodRef(t *testing.T) {
+	nc := newClaim("default-p1", "p1", "team-a", "uid-1", "modal")
+	reqs := podOfClaim(context.Background(), nc)
+	want := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "p1"}}
+	if len(reqs) != 1 || reqs[0] != want {
+		t.Fatalf("podOfClaim = %+v, want [%v]", reqs, want)
+	}
+	if reqs := podOfClaim(context.Background(), &corev1.Pod{}); reqs != nil {
+		t.Fatalf("podOfClaim(non-claim) = %+v, want nil", reqs)
 	}
 }
 
@@ -605,9 +617,8 @@ func TestPlacement_CapacityIsOuterAxis(t *testing.T) {
 		t.Fatalf("expected the walk to drop to OnDemand, got %q", got)
 	}
 	// ...and to the FIRST provider (runpod), since OnDemand is walked provider-first.
-	got := getPod(t, c, "default", "p1")
-	if got.Spec.NodeSelector[nebulav1alpha1.ProviderLabel] != "runpod" {
-		t.Fatalf("expected first provider runpod at the OnDemand tier, got %v", got.Spec.NodeSelector)
+	if got := placedOn(t, c, "default-p1"); got != "runpod" {
+		t.Fatalf("expected first provider runpod at the OnDemand tier, got %q", got)
 	}
 }
 
@@ -959,10 +970,6 @@ func TestPlacement_SkipsSpotWhenProviderHasNoSpotTier(t *testing.T) {
 
 	reconcilePod(t, r, "default", "p1")
 
-	got := getPod(t, c, "default", "p1")
-	if hasGateNamed(got) {
-		t.Fatal("expected the Pod placed at the OnDemand tier")
-	}
 	if tier := getClaim(t, c, "default-p1").Spec.CapacityType; tier != nebulav1alpha1.CapacityOnDemand {
 		t.Fatalf("expected the Spot candidate skipped for OnDemand, got %q", tier)
 	}
@@ -1012,10 +1019,10 @@ func TestPlacement_CopiesNoEgressPolicyOntoThePod(t *testing.T) {
 
 	reconcilePod(t, r, "default", "p1")
 
-	got := getPod(t, c, "default", "p1")
-	if hasGateNamed(got) {
+	if placedOn(t, c, "default-p1") == "" {
 		t.Fatal("expected the Pod placed on a provider that enforces egress")
 	}
+	got := getPod(t, c, "default", "p1")
 	// Swept by substring rather than checked against the two retired keys, because the claim
 	// is that NO key carries the policy — a copy under a fresh spelling is the same bug and
 	// should fail here too.
@@ -1044,18 +1051,15 @@ func TestPlacement_CopiesNothingNebulaOwnedOntoThePod(t *testing.T) {
 	reconcilePod(t, r, "default", "p1")
 
 	got := getPod(t, c, "default", "p1")
-	if hasGateNamed(got) {
-		t.Fatal("expected the Pod placed")
-	}
 	// Swept by prefix rather than key by key: the claim is that NO Nebula-owned annotation is
 	// written, so a copy under a fresh spelling is the same bug and fails here too.
 	for k, v := range got.Annotations {
 		if strings.HasPrefix(k, nebulav1alpha1.GroupVersion.Group+"/") {
 			t.Errorf("annotation %s=%q was stamped on the Pod; a provisioning input on the Pod "+
-				"is patchable between ungate and CreatePod", k, v)
+				"is patchable before Provision reads it", k, v)
 		}
 	}
-	// ...and the decision really is recorded, on the claim the handler reads.
+	// ...and the decision really is recorded, on the claim the Provisioner reads.
 	nc := getClaim(t, c, "default-p1")
 	if nc.Spec.CapacityType != nebulav1alpha1.CapacitySpot || nc.Spec.Region != "us-east-1" {
 		t.Errorf("claim records tier %q region %q, want Spot/us-east-1",

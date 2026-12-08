@@ -90,27 +90,19 @@ const (
 	// literal IP and rejects a DNS name, the common AWS case — so it rides an
 	// annotation. The virtual kubelet writes it as soon as it knows the address, which
 	// is NOT tied to the phase: a provider that mints a connect URL at create time
-	// (Modal) publishes from CreatePod, before Running; one whose address only exists
+	// (Modal) publishes it at adoption, before Running; one whose address only exists
 	// after boot (AWS) publishes from the poll loop. Absent until then, never cleared.
 	// This one flows outward — VK writes, operators read.
 	EndpointAnnotation = "nebula.inftyai.com/endpoint"
 
 	// InstanceIDAnnotation carries the provider's id for the external instance backing
-	// this Pod. Written by the virtual kubelet as soon as Provision returns an id — which
-	// is the only place it is ever learned, since VK otherwise holds it in memory — and
-	// never cleared.
+	// this Pod, for whoever reads the Pod (logship, operators). Written by the virtual
+	// kubelet as soon as Provision returns an id, and never cleared.
 	//
-	// It exists so the NodeClaim controller can record status.InstanceID from the Pod it
-	// has already fetched. Before this it asked the PROVIDER, listing every instance and
-	// matching on claim name, on every reconcile until the id resolved: correct, but a
-	// provider API call per reconcile per claim, which against a real backend means
-	// hundreds of DescribeInstances/list calls for one large batch, into APIs that rate
-	// limit. The id is a fact VK already knows, so it flows outward on the Pod like the
-	// endpoint does rather than being searched for.
-	//
-	// The claim's own copy is still the durable one: teardown runs after the Pod is gone,
-	// so it reads status.InstanceID, falling back to List-by-claim-name when the id never
-	// made it across.
+	// Outward only: nothing reads it back into the NodeClaim. The workload's owner can write
+	// a Pod's annotations, so the claim's status.InstanceID comes from the provider instead
+	// (Provision's answer, then List), and teardown, which runs after the Pod is gone, reads
+	// that, falling back to List-by-claim-name.
 	InstanceIDAnnotation = "nebula.inftyai.com/instance-id"
 
 	// TerminateInstanceFinalizer is held by every NodeClaim to guarantee teardown. VK
@@ -128,42 +120,29 @@ const (
 // the external instance's lifecycle onto standard Pod status (pkg/vnode/status.go is
 // the only writer).
 //
-// They are public rather than private to pkg/vnode because they are a CONTRACT
-// between packages. The Pod phase is lossy — provisioning and booting both surface as
-// PodPending — so the reason is the only thing separating "no instance yet" from "an
-// instance exists and is coming up", and the NodeClaim controller keys its teardown
-// guard off exactly that (see desiredPhase). A rename on the writing side that the
-// reader missed would still compile, still pass tests, and silently leak paid
-// instances. They are also user-facing (operators match status.reason in jsonpath and
-// alerts), so the whole set lives here — not just the values with in-tree readers.
+// They are public rather than private to pkg/vnode because they are user-facing: the Pod
+// phase is lossy — provisioning and booting both surface as PodPending — so the reason is
+// the only thing separating "no instance yet" from "an instance exists and is coming up",
+// and operators match status.reason in jsonpath and alerts. Nothing in-tree reads them back:
+// the NodeClaim learns its instance from the provider (see vnode.recordInstance).
 const (
-	// PodReasonProvisioning: capacity has not been allocated yet. Stamped by CreatePod
-	// before it calls Provision, and HELD if Provision returns an id without reserving
-	// capacity — a Modal sandbox the control plane accepted but that is still queued
-	// for a GPU. So the instance may exist (and then must be reclaimed) even under this
-	// reason; what has not happened is the allocation. Replaced by Initializing as soon
-	// as capacity is committed: at once for a provider that allocates synchronously
-	// (AWS), otherwise when the first poll observes the instance.
+	// PodReasonProvisioning: the instance exists but has no capacity yet, as the provider
+	// reports it (a remote Pod no node was found for). It must still be reclaimed; what has
+	// not happened is the allocation.
 	PodReasonProvisioning = "Provisioning"
 	// PodReasonInitializing: the instance EXISTS but is not yet reachable — booting
 	// (EC2 "pending"), running with reachability checks outstanding (<2/2, EC2's own
 	// "Initializing" term, which this mirrors), or a Modal sandbox whose probe has not
 	// passed. Distinct from Provisioning so a Pod stuck here points at a slow boot
-	// rather than a stuck allocation, and so the NodeClaim controller can tell an
-	// instance exists. VK stamps it only on EVIDENCE of existence: the provider
-	// observed the instance in List, or Provision reported it reserved (capacity
-	// committed, not merely requested). That is what makes it safe to key Allocated off.
+	// rather than a stuck allocation. VK stamps it only on EVIDENCE of existence: the
+	// provider observed the instance in List, or Provision reported it reserved (capacity
+	// committed, not merely requested).
 	PodReasonInitializing = "Initializing"
 	// PodReasonRunning: the provider reports the instance running.
 	PodReasonRunning = "Running"
-	// PodReasonProvisionFailed: the provider rejected or failed the Provision call.
+	// PodReasonProvisionFailed: a bound Pod has no usable instance: none to adopt, or one the
+	// provider failed for a reason it gave. Before bind, a Provision failure leaves it gated.
 	PodReasonProvisionFailed = "ProvisionFailed"
-	// PodReasonConfigError: the Pod references something unreadable — a missing Secret or
-	// ConfigMap behind an env var, or a downward-API field this node cannot answer — so
-	// nothing was requested from the provider. The kubelet's CreateContainerConfigError,
-	// and non-terminal for the same reason: the reference usually appears moments later, and
-	// waiting is free while nothing exists to bill.
-	PodReasonConfigError = "ConfigError"
 	// PodReasonFailed: the provider reports the instance in a failed state.
 	PodReasonFailed = "Failed"
 	// PodReasonTerminated: the instance is gone from the provider (torn down,

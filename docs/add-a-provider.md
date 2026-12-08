@@ -43,8 +43,9 @@ provider; and two cases block nothing at all — a failure that belongs to the *
 rather than the candidate (an image it cannot pull or build), and one that could not be
 attributed to either (a transport error, a 503, an unparseable response).
 
-The Pod fails either way, so failover can pick a different candidate rather than sit behind
-an attempt nothing re-enters. What your wrapping decides is whether a candidate is fenced
+A failure that blocks nothing keeps the Pod gated and retries the same candidate every 30s,
+with the cause in its gated reason, until it succeeds or someone fixes the Pod. What your
+wrapping decides is whether a candidate is fenced
 off for the blocklist TTL — and getting it wrong is expensive in both directions: an
 unwrapped image failure whose text says `unauthorized` reads as auth and fences off your
 entire provider, while an unwrapped capacity refusal lets the next Pod fail exactly the

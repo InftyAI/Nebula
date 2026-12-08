@@ -340,7 +340,7 @@ timestamp rather than sorting, which keeps the output in the order the lines wer
 | node dies with lines kubelet has not been read out of | those lines are lost; the finalizer already released on the write |
 | stdout pipe full | the queue drops newest lines and counts them; the reader keeps draining the provider |
 | a Pod on a provider this build has no backend for | logged and skipped, once per event; nothing of that instance ships |
-| a Pod re-provisioned onto a new instance | the replaced instance is forgotten on the update that rewrote the annotation, losing its unshipped tail; leaving it running would ship two instances under one pod name |
+| a Pod re-provisioned onto a new instance | the replaced instance is forgotten on the claim update that changed the id, losing its unshipped tail; leaving it running would ship two instances under one pod name |
 
 ## What is left
 
@@ -369,9 +369,9 @@ timestamp rather than sorting, which keeps the output in the order the lines wer
 ## Permissions
 
 **Kubernetes, and nothing else.** Its own ServiceAccount and ClusterRole, narrower than the manager's:
-`get`/`list`/`watch` on Pods, read-only, no status writes, no CRDs — cluster-scoped only because
-instance Pods live one namespace per org. The drain finalizer will add NodeClaims and
-`patch` on `nodeclaims/finalizers`, leader election `coordination.k8s.io` leases, and the checkpoint
+`get`/`list`/`watch` on Pods and NodeClaims, read-only, no status writes — cluster-scoped only because
+instance Pods live one namespace per org. NodeClaims are where the instance ID is read from (see
+the README). The drain finalizer will add `patch` on `nodeclaims/finalizers`, leader election `coordination.k8s.io` leases, and the checkpoint
 whatever it stores cursors in; none of the three exists yet, so none is granted.
 
 **AWS and the node: none, structurally.** Writing to your own stdout is the least privilege a

@@ -232,9 +232,8 @@ func (s SandboxSpec) GoString() string { return s.String() }
 // Sandbox is the adapter-level view of a Modal sandbox as observed.
 //
 // No endpoint here, deliberately: Modal's reachable address is the connect URL, minted at
-// CREATE time and published to the Pod's endpoint annotation, where it persists for the
-// sandbox's life. Re-deriving it per read would be a round trip for a value the API server
-// already holds.
+// CREATE time, recorded on the NodeClaim and published to the Pod's endpoint annotation,
+// where it persists for the sandbox's life. Re-deriving it per read would mint a token.
 type Sandbox struct {
 	ID     string
 	Tags   map[string]string
@@ -834,6 +833,11 @@ const (
 //
 // statusInitializing needs no case: it falls to the default, where every unrecognized
 // status maps to Pending so the poll loop keeps watching instead of going terminal early.
+//
+// KNOWN CONTRACT GAP: Pending and Running claim committed capacity, and the poll loop records
+// a claim Allocated from them, but a sandbox still queued for a GPU lands here too (and reads
+// Running without a probe). Harmless only while Provision blocks until placement; the
+// non-blocking Provision must first report a queued sandbox as InstanceProvisioning.
 func toState(modalStatus string) provider.InstanceState {
 	switch strings.ToLower(modalStatus) {
 	case statusRunning:

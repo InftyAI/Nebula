@@ -461,9 +461,11 @@ func setupControllers(mgr ctrl.Manager, blocklist *failover.Blocklist, kubeletSr
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create NodePool controller: %w", err)
 	}
+	inFlight := controller.NewInFlight()
 	if err := (&controller.NodeClaimReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:   mgr.GetClient(),
+		Scheme:   mgr.GetScheme(),
+		InFlight: inFlight,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create NodeClaim controller: %w", err)
 	}
@@ -475,13 +477,23 @@ func setupControllers(mgr ctrl.Manager, blocklist *failover.Blocklist, kubeletSr
 		return fmt.Errorf("unable to create PodPlacement controller: %w", err)
 	}
 
-	// Start one virtual node per registered provider. The virtual kubelet owns
-	// provisioning: its pod controller calls provider.Provision on CreatePod and
-	// provider.Terminate on DeletePod, so an ungated Pod bound to a provider's
-	// virtual node materializes an external instance. Each Runner is a
-	// manager.Runnable, so it shares the manager's lifecycle and leader election.
-	if err := setupVirtualNodes(mgr, blocklist, kubeletSrv); err != nil {
+	// One virtual node per registered provider, and one Provisioner over its claims: the
+	// Provisioner creates the instance while the Pod is gated, the virtual node adopts it once
+	// the Pod binds there. Both run on the leader only.
+	runners, err := setupVirtualNodes(mgr, blocklist, kubeletSrv)
+	if err != nil {
 		return fmt.Errorf("unable to set up virtual nodes: %w", err)
+	}
+	for name, runner := range runners {
+		if err := (&controller.ProvisionerReconciler{
+			Client:      mgr.GetClient(),
+			Provider:    name,
+			Provisioner: runner.Handler(),
+			EnvCaches:   runner.EnvCaches(),
+			InFlight:    inFlight,
+		}).SetupWithManager(mgr); err != nil {
+			return fmt.Errorf("unable to create the %s Provisioner: %w", name, err)
+		}
 	}
 	if enableWebhooks() {
 		if err := webhookv1.SetupPodWebhookWithManager(mgr); err != nil {
@@ -614,11 +626,14 @@ func addServingCertificateBootstrap(mgr ctrl.Manager, srv *vnode.KubeletServer, 
 // controllers use client-go directly, not the controller-runtime client), built
 // from the same rest.Config the manager uses. kubeletSrv is the shared kubelet API
 // each node advertises for logs; nil disables it.
-func setupVirtualNodes(mgr ctrl.Manager, blocklist vnode.Blocklister, kubeletSrv *vnode.KubeletServer) error {
+func setupVirtualNodes(
+	mgr ctrl.Manager, blocklist vnode.Blocklister, kubeletSrv *vnode.KubeletServer,
+) (map[string]*vnode.Runner, error) {
 	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
 	if err != nil {
-		return err
+		return nil, err
 	}
+	runners := map[string]*vnode.Runner{}
 	for _, name := range provider.Names() {
 		prov, ok := provider.Get(name)
 		if !ok {
@@ -626,13 +641,15 @@ func setupVirtualNodes(mgr ctrl.Manager, blocklist vnode.Blocklister, kubeletSrv
 		}
 		// The manager's client, so the pool and claim reads on the provisioning path hit the
 		// shared cache the controllers already keep warm.
-		cluster := vnode.NewCachedClusterReader(mgr.GetClient())
-		if err := mgr.Add(vnode.NewRunner(prov, clientset, blocklist, kubeletSrv, cluster)); err != nil {
-			return err
+		cluster := vnode.NewCachedCluster(mgr.GetClient())
+		runner := vnode.NewRunner(prov, clientset, blocklist, kubeletSrv, cluster)
+		if err := mgr.Add(runner); err != nil {
+			return nil, err
 		}
+		runners[name] = runner
 		setupLog.Info("registered virtual node", "provider", name, "node", vnode.NodeName(name))
 	}
-	return nil
+	return runners, nil
 }
 
 // registerProviders wires the compiled-in provider adapters into the registry.

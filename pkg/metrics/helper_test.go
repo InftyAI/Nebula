@@ -21,6 +21,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 )
 
 // counterValue reads one counter series. The collectors are package-level and shared by
@@ -29,4 +30,14 @@ import (
 func counterValue(t *testing.T, c prometheus.Counter) float64 {
 	t.Helper()
 	return testutil.ToFloat64(c)
+}
+
+// histogramCount reads one histogram series' sample count, as a delta like counterValue.
+func histogramCount(t *testing.T, h *prometheus.HistogramVec, lvs ...string) uint64 {
+	t.Helper()
+	pb := &dto.Metric{}
+	if err := h.WithLabelValues(lvs...).(prometheus.Metric).Write(pb); err != nil {
+		t.Fatalf("write histogram: %v", err)
+	}
+	return pb.GetHistogram().GetSampleCount()
 }

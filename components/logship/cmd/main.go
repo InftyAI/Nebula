@@ -81,18 +81,18 @@ func run() error {
 // which is the whole of what the Deployment does. See this package's doc comment for why there is no
 // by-hand alternative.
 func shipCluster(ctx context.Context, set *provider.Set) error {
-	client, err := watch.NewClient()
+	client, dyn, err := watch.NewClient()
 	if err != nil {
 		return err
 	}
 	f := newFleet(ctx, set)
 
-	logf("watching Pods", "enabled", nebulav1alpha1.EnabledLabel, "instanceID", nebulav1alpha1.InstanceIDAnnotation,
-		"providers", set.Names())
+	logf("watching Pods and NodeClaims", "enabled", nebulav1alpha1.EnabledLabel, "providers", set.Names())
 	w := &watch.Watcher{
-		Client: client,
-		Fleet:  f,
-		Log:    logf,
+		Client:  client,
+		Dynamic: dyn,
+		Fleet:   f,
+		Log:     logf,
 	}
 	if err := w.Run(ctx); err != nil {
 		return err

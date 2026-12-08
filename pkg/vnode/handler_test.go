@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +41,7 @@ import (
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
 	"github.com/InftyAI/Nebula/pkg/provider"
+	"github.com/InftyAI/Nebula/pkg/util"
 )
 
 // fakeProvider records lifecycle calls and returns canned results so each
@@ -59,12 +61,17 @@ type fakeProvider struct {
 	provisionErr    error
 	provisionCnt    int
 	lastReq         provider.ProvisionRequest
+	lastPod         *corev1.Pod
 	terminateCnt    int
 	terminateID     string
 	terminateRegion string
 	terminateErr    error
-	list            []provider.Instance
-	listErr         error
+	// list is what List returns, and what Get finds an instance in by its id.
+	list    []provider.Instance
+	listErr error
+	getErr  error
+	// getRegion is the region GetPod's adoption asked Get for.
+	getRegion string
 	// listHook runs inside List, before it answers, so a test can act in the window in
 	// which the snapshot is already taken.
 	listHook     func()
@@ -76,9 +83,6 @@ type fakeProvider struct {
 	classifyScope  provider.BlockScope
 	classifyAccel  string
 	classifyRegion string
-	// provisionHook runs inside Provision, before it returns, so a test can observe
-	// what the handler published for the window in which the call is still in flight.
-	provisionHook func()
 	// provisionBlocksUntilDeadline makes Provision consume its whole ctx budget before
 	// returning successfully, the way a real backend that answers just under the
 	// timeout does. It exists to prove the provision deadline does not leak into the
@@ -87,17 +91,15 @@ type fakeProvider struct {
 	classifyErr                  error // the error last passed to ClassifyProvisionError
 }
 
+// fake lets a test helper reach the fakeProvider under a wrapper that embeds it.
+func (f *fakeProvider) fake() *fakeProvider { return f }
+
 func (f *fakeProvider) Name() string                        { return "fake" }
 func (f *fakeProvider) Capabilities() provider.Capabilities { return f.capabilities }
 
 func (f *fakeProvider) Provision(
-	ctx context.Context, _ *corev1.Pod, req provider.ProvisionRequest,
+	ctx context.Context, pod *corev1.Pod, req provider.ProvisionRequest,
 ) (provider.ProvisionResult, error) {
-	// Outside the lock: the hook reads Handler state, and holding f.mu here would
-	// deadlock a hook that touches the provider.
-	if f.provisionHook != nil {
-		f.provisionHook()
-	}
 	if f.provisionBlocksUntilDeadline {
 		<-ctx.Done() // burn the provision budget, then succeed anyway
 	}
@@ -105,6 +107,7 @@ func (f *fakeProvider) Provision(
 	defer f.mu.Unlock()
 	f.provisionCnt++
 	f.lastReq = req
+	f.lastPod = pod
 	if f.provisionErr != nil {
 		return provider.ProvisionResult{}, f.provisionErr
 	}
@@ -125,7 +128,16 @@ func (f *fakeProvider) Terminate(_ context.Context, id, region string) error {
 	return f.terminateErr
 }
 
-func (f *fakeProvider) Get(context.Context, string, string) (*provider.Instance, error) {
+func (f *fakeProvider) Get(_ context.Context, id, region string) (*provider.Instance, error) {
+	f.getRegion = region
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	for _, inst := range f.list {
+		if inst.ID == id {
+			return &inst, nil
+		}
+	}
 	return nil, nil
 }
 func (f *fakeProvider) List(context.Context) ([]provider.Instance, error) {
@@ -195,18 +207,71 @@ func testPod(ns, name string) *corev1.Pod {
 	}
 }
 
-// fakeCluster stands in for the manager's cache of the two objects CreatePod provisions
+// testClaim is the claim placement writes for pod, for a test that provisions without a
+// fakeCluster to serve one.
+func testClaim(pod *corev1.Pod) *nebulav1alpha1.NodeClaim {
+	return &nebulav1alpha1.NodeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: util.ClaimName(pod.Namespace, pod.Name)},
+		Spec: nebulav1alpha1.NodeClaimSpec{PodRef: nebulav1alpha1.PodReference{
+			Namespace: pod.Namespace, Name: pod.Name, UID: string(pod.UID),
+		}},
+	}
+}
+
+// fakeCluster stands in for the manager's cache of the two objects a provision is derived
 // from, so a test can pin what the handler is supposed to find there — and count that it
 // looked, instead of reading a copy off the Pod.
 type fakeCluster struct {
 	pools map[string]*nebulav1alpha1.NodePool
 	// claim is served under whatever name is asked for, since the name is derived from the
-	// Pod and every test Pod is placed the same way. Nil serves NotFound.
-	claim *nebulav1alpha1.NodeClaim
+	// Pod and every test Pod is placed the same way. Nil serves NotFound. A claim once
+	// patched is served as patched instead, so an adoption reads what Provision wrote.
+	claim  *nebulav1alpha1.NodeClaim
+	stored map[string]*nebulav1alpha1.NodeClaim
 
 	err        error // when set, every read fails with it
 	calls      int   // pool reads
 	claimCalls int
+
+	// claims is what Claims lists; patched records every PatchClaimStatus, in order.
+	claims      []nebulav1alpha1.NodeClaim
+	claimsReads int
+	patchMu     sync.Mutex // recordClaims patches concurrently
+	patched     []*nebulav1alpha1.NodeClaim
+	patchErr    error
+	patchHook   func()
+	// patchCtxErr is the ctx error the last successful patch ran under.
+	patchCtxErr error
+}
+
+func (f *fakeCluster) Claims(context.Context, string) ([]nebulav1alpha1.NodeClaim, error) {
+	f.claimsReads++
+	if f.err != nil {
+		return nil, f.err
+	}
+	out := make([]nebulav1alpha1.NodeClaim, len(f.claims))
+	for i := range f.claims {
+		f.claims[i].DeepCopyInto(&out[i])
+	}
+	return out, nil
+}
+
+func (f *fakeCluster) PatchClaimStatus(ctx context.Context, nc, _ *nebulav1alpha1.NodeClaim) error {
+	if f.patchHook != nil {
+		f.patchHook()
+	}
+	if f.patchErr != nil {
+		return f.patchErr
+	}
+	f.patchMu.Lock()
+	defer f.patchMu.Unlock()
+	f.patched = append(f.patched, nc.DeepCopy())
+	f.patchCtxErr = ctx.Err()
+	if f.stored == nil {
+		f.stored = map[string]*nebulav1alpha1.NodeClaim{}
+	}
+	f.stored[nc.Name] = nc.DeepCopy()
+	return nil
 }
 
 func (f *fakeCluster) Pool(_ context.Context, name string) (*nebulav1alpha1.NodePool, error) {
@@ -226,6 +291,12 @@ func (f *fakeCluster) Claim(_ context.Context, name string) (*nebulav1alpha1.Nod
 	f.claimCalls++
 	if f.err != nil {
 		return nil, f.err
+	}
+	f.patchMu.Lock()
+	stored := f.stored[name]
+	f.patchMu.Unlock()
+	if stored != nil {
+		return stored.DeepCopy(), nil
 	}
 	if f.claim == nil {
 		return nil, apierrors.NewNotFound(
@@ -247,7 +318,9 @@ func clusterWithEgress(egress *nebulav1alpha1.EgressPolicy) *fakeCluster {
 				Spec:       nebulav1alpha1.NodePoolSpec{Egress: egress},
 			},
 		},
+		// Created now, so after any handler's zero startedAt: made in this process.
 		claim: &nebulav1alpha1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.Now()},
 			Spec: nebulav1alpha1.NodeClaimSpec{
 				PodRef: nebulav1alpha1.PodReference{UID: testPodUID},
 			},
@@ -278,246 +351,335 @@ func clusterWithPlacement(tier nebulav1alpha1.CapacityType, region string) *fake
 	return c
 }
 
-func TestCreatePod_ProvisionsAndTracks(t *testing.T) {
-	fp := &fakeProvider{provisionID: "inst-1"}
-	h := NewHandler(fp, nil, nil, clusterWithPlacement(nebulav1alpha1.CapacitySpot, ""))
-	pod := testPod("default", "p1")
+// recordedClaim makes c serve a claim for namespace/name that records id, what a restarted
+// process finds and nothing else.
+func recordedClaim(c *fakeCluster, namespace, name, id string) *fakeCluster {
+	c.claim.Spec.PodRef.Namespace, c.claim.Spec.PodRef.Name = namespace, name
+	c.claim.Status.InstanceID = id
+	return c
+}
 
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
+// provisionClaim runs Provision as the Provisioner does, on the claim the handler's
+// fakeCluster serves for pod.
+func provisionClaim(h *Handler, pod *corev1.Pod) (*nebulav1alpha1.NodeClaim, error) {
+	nc, err := h.cluster.(*fakeCluster).Claim(context.Background(), util.ClaimName(pod.Namespace, pod.Name))
+	if err != nil {
+		return nil, err
 	}
-	if fp.provisionCnt != 1 {
-		t.Fatalf("expected 1 provision, got %d", fp.provisionCnt)
+	nc.Spec.PodRef.Namespace, nc.Spec.PodRef.Name = pod.Namespace, pod.Name
+	return nc, h.Provision(context.Background(), pod, nc)
+}
+
+// provisionAndAdopt starts a Pod's life as it now starts: Provision while it is gated, then
+// virtual-kubelet's GetPod and UpdatePod once it is bound. The fake provider lists the
+// instance from then on, as a real one would.
+func provisionAndAdopt(t *testing.T, h *Handler, pod *corev1.Pod) {
+	t.Helper()
+	if _, err := provisionClaim(h, pod); err != nil && !errors.Is(err, ErrNotAllocated) {
+		t.Fatalf("Provision: %v", err)
 	}
-	if fp.lastReq.ClaimName != "default-p1" {
-		t.Fatalf("expected claim name default-p1, got %q", fp.lastReq.ClaimName)
+	fp := h.prov.(interface{ fake() *fakeProvider }).fake()
+	state := provider.InstanceProvisioning
+	if fp.provisionReserved {
+		state = provider.InstancePending
+	}
+	fp.list = append(fp.list, provider.Instance{
+		ID: fp.provisionID, ClaimName: util.ClaimName(pod.Namespace, pod.Name), State: state,
+	})
+	if _, err := h.GetPod(context.Background(), pod.Namespace, pod.Name); err != nil {
+		t.Fatalf("GetPod: %v", err)
+	}
+	// The adopted Pod is a stub; UpdatePod is how virtual-kubelet hands over the real one.
+	if err := h.UpdatePod(context.Background(), pod); err != nil {
+		t.Fatalf("UpdatePod: %v", err)
+	}
+}
+
+// TestProvision_ReadsPlacementFromClaim pins where the tier and region come FROM. Unlike the
+// egress policy they cannot be recomputed from the pool — the pool declares an ordered
+// fallback list, and which candidate won depends on the blocklist as it stood when placement
+// ran — so the decision has to be CARRIED. It rides the NodeClaim, not the Pod: the claim is
+// cluster-scoped and controller-written, while the Pod is patchable by its owner, where a
+// patched tier bills the cluster owner OnDemand rates for a pool pinned to Spot and a patched
+// region provisions outside a residency boundary.
+func TestProvision_ReadsPlacementFromClaim(t *testing.T) {
+	fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true}
+	h := NewHandler(fp, nil, nil, clusterWithPlacement(nebulav1alpha1.CapacitySpot, "us-east-1"))
+
+	pod := testPod("default", "p1")
+	// Exactly what such a patch would look like, in the keys this used to read. Spelled out
+	// rather than referenced: the constants are gone, and nothing may resurrect them.
+	pod.Annotations = map[string]string{
+		"nebula.inftyai.com/capacity-type": string(nebulav1alpha1.CapacityOnDemand),
+		"nebula.inftyai.com/region":        "eu-central-1",
+	}
+
+	if _, err := provisionClaim(h, pod); err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	if fp.provisionCnt != 1 || fp.lastReq.ClaimName != "default-p1" {
+		t.Fatalf("provisions = %d for claim %q, want 1 for default-p1", fp.provisionCnt, fp.lastReq.ClaimName)
 	}
 	if fp.lastReq.CapacityType != nebulav1alpha1.CapacitySpot {
-		t.Fatalf("expected capacity type read from the claim, got %q", fp.lastReq.CapacityType)
+		t.Errorf("req.CapacityType = %q, want Spot from the claim", fp.lastReq.CapacityType)
 	}
-
-	got, err := h.GetPod(context.Background(), "default", "p1")
-	if err != nil {
-		t.Fatalf("GetPod: %v", err)
-	}
-	if got.Status.Phase != corev1.PodPending {
-		t.Fatalf("expected Pending after provision, got %q", got.Status.Phase)
+	if fp.lastReq.Region != "us-east-1" {
+		t.Errorf("req.Region = %q, want us-east-1 from the claim", fp.lastReq.Region)
 	}
 }
 
-func TestCreatePod_ReservedAdvancesToInitializing(t *testing.T) {
-	// reserved=true (AWS: an instant fleet only returns an id once capacity is
-	// allocated) means the instance is committed and booting, so the Pod may leave
-	// Provisioning immediately instead of waiting a whole poll tick for the same news.
-	fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true}
-	h := NewHandler(fp, nil, nil, openCluster())
-	pod := testPod("default", "p1")
+// TestProvision_ReadsEgressPolicyFromPool pins where the policy comes FROM. It reverses the
+// earlier decision to reconstruct it from the Pod's annotations: they are writable by anyone
+// with patch on the Pod, so the object being contained was deciding its own containment.
+func TestProvision_ReadsEgressPolicyFromPool(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		pool        *nebulav1alpha1.EgressPolicy
+		wantMode    nebulav1alpha1.EgressMode
+		wantTargets []string
+	}{{
+		// A pool that never set spec.egress, which is the common case.
+		name:     "unset is Open",
+		pool:     nil,
+		wantMode: nebulav1alpha1.EgressOpen,
+	}, {
+		name:     "blocked needs no targets",
+		pool:     &nebulav1alpha1.EgressPolicy{Mode: nebulav1alpha1.EgressBlocked},
+		wantMode: nebulav1alpha1.EgressBlocked,
+	}, {
+		name: "allowlist targets reach the provider verbatim",
+		pool: &nebulav1alpha1.EgressPolicy{
+			Mode:    nebulav1alpha1.EgressAllowlist,
+			Targets: []string{"10.0.0.0/8", "*.huggingface.co"},
+		},
+		wantMode:    nebulav1alpha1.EgressAllowlist,
+		wantTargets: []string{"10.0.0.0/8", "*.huggingface.co"},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true}
+			pools := clusterWithEgress(tc.pool)
+			h := NewHandler(fp, nil, nil, pools)
 
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
-	if pod.Status.Reason != reasonInitializing {
-		t.Fatalf("reason = %q, want %q for a reserved instance", pod.Status.Reason, reasonInitializing)
-	}
-	if pod.Status.Phase != corev1.PodPending {
-		t.Fatalf("phase = %q, want Pending (Initializing is a Pending reason)", pod.Status.Phase)
-	}
-	// The tracked copy must carry the advanced status: store deep-copies, so a
-	// markStatus after it would be invisible to GetPod and to the poll loop.
-	got, err := h.GetPod(context.Background(), "default", "p1")
-	if err != nil {
-		t.Fatalf("GetPod: %v", err)
-	}
-	if got.Status.Reason != reasonInitializing {
-		t.Fatalf("tracked reason = %q, want %q (markStatus must precede store)", got.Status.Reason, reasonInitializing)
+			if _, err := provisionClaim(h, testPod("default", "p1")); err != nil {
+				t.Fatalf("Provision: %v", err)
+			}
+			if pools.calls != 1 {
+				t.Errorf("pool reads = %d, want 1; the policy must be read from the pool", pools.calls)
+			}
+			if got := fp.lastReq.Egress.ModeOrOpen(); got != tc.wantMode {
+				t.Errorf("req.Egress mode = %q, want %q", got, tc.wantMode)
+			}
+			if got := fp.lastReq.Egress.GetTargets(); !slices.Equal(got, tc.wantTargets) {
+				t.Errorf("req.Egress targets = %v, want %v", got, tc.wantTargets)
+			}
+		})
 	}
 }
 
-func TestCreatePod_UnreservedStaysProvisioning(t *testing.T) {
-	// reserved=false (Modal: Create returns on control-plane acceptance, the GPU may
-	// still be queued) means nothing has been allocated yet, so Provisioning is still
-	// exactly true. Advancing to Initializing here would claim a commitment the
-	// provider has not made.
-	fp := &fakeProvider{provisionID: "sb-1", provisionReserved: false}
-	h := NewHandler(fp, nil, nil, openCluster())
-	pod := testPod("default", "p1")
+// The error class is the caller's whole decision: a refusal names a scope another candidate
+// may not share, so placement moves on; a failure names none, so the Pod fails. Neither
+// writes the claim, since nothing was created.
+func TestProvision_ErrorClasses(t *testing.T) {
+	provErr := errors.New("no capacity")
+	for _, tc := range []struct {
+		name       string
+		scope      provider.BlockScope
+		blocklist  bool
+		want       error
+		wantBlocks int
+	}{
+		{name: "refused", scope: denyAll, blocklist: true, want: ErrRefused, wantBlocks: 1},
+		{name: "refused with no blocklist wired", scope: denyAll, want: ErrRefused},
+		// The zero scope is what a real adapter returns for a transport error (see
+		// provider.ClassifyError): nothing may be blocked against a candidate that never
+		// misbehaved, and no wildcard block may exclude the whole provider.
+		{name: "unattributable", blocklist: true, want: ErrProvisionFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := &fakeProvider{provisionErr: provErr, classifyScope: tc.scope}
+			bl := &recordingBlocklist{}
+			var blocklist Blocklister
+			if tc.blocklist {
+				blocklist = bl
+			}
+			cluster := openCluster()
+			h := NewHandler(fp, nil, blocklist, cluster)
 
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
-	if pod.Status.Reason != reasonProvisioning {
-		t.Fatalf("reason = %q, want %q for an unreserved instance", pod.Status.Reason, reasonProvisioning)
-	}
-	// It is still TRACKED: an id was returned, so the instance exists and carries the
-	// full teardown obligation regardless of whether capacity was committed.
-	got, err := h.GetPod(context.Background(), "default", "p1")
-	if err != nil {
-		t.Fatalf("an unreserved instance must still be tracked: %v", err)
-	}
-	if got.Status.Reason != reasonProvisioning {
-		t.Fatalf("tracked reason = %q, want %q", got.Status.Reason, reasonProvisioning)
-	}
-}
-
-func TestCreatePod_EmitsProvisioningWhileProvisionInFlight(t *testing.T) {
-	// Provision can run for minutes (AWS sweeps a region's zones on a capacity error),
-	// and until it returns Provisioning is the only explanation the Pod carries — so it
-	// must be emitted BEFORE the call, not after, where it would describe a window that
-	// has already closed.
-	//
-	// Emitting an untracked Pod is what makes this safe: the tracked invariant forbids
-	// storing one mid-provision, not reporting one.
-	fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true}
-	h := NewHandler(fp, nil, nil, openCluster())
-
-	var mu sync.Mutex
-	var reasons []string
-	h.NotifyPods(context.Background(), func(p *corev1.Pod) {
-		mu.Lock()
-		reasons = append(reasons, p.Status.Reason)
-		mu.Unlock()
-	})
-
-	var inFlight []string
-	fp.provisionHook = func() {
-		mu.Lock()
-		inFlight = slices.Clone(reasons)
-		mu.Unlock()
-	}
-
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if !slices.Equal(inFlight, []string{reasonProvisioning}) {
-		t.Fatalf("emitted %v while Provision was in flight, want exactly [%s]", inFlight, reasonProvisioning)
-	}
-	if !slices.Equal(reasons, []string{reasonProvisioning, reasonInitializing}) {
-		t.Fatalf("emitted %v, want [%s %s]", reasons, reasonProvisioning, reasonInitializing)
+			_, err := provisionClaim(h, testPod("default", "p1"))
+			if !errors.Is(err, tc.want) || !errors.Is(err, provErr) {
+				t.Fatalf("err = %v, want %v wrapping the provider's error", err, tc.want)
+			}
+			if bl.calls != tc.wantBlocks {
+				t.Errorf("Record calls = %d, want %d", bl.calls, tc.wantBlocks)
+			}
+			if len(cluster.patched) != 0 {
+				t.Errorf("claim writes = %d, want 0 after a failed Provision", len(cluster.patched))
+			}
+		})
 	}
 }
 
-func TestCreatePod_PollTickDuringProvisionEmitsNoTerminalStatus(t *testing.T) {
-	// The tracked invariant, asserted end to end. reconcileOnce maps a tracked pod
-	// that is absent from List() to Terminated, so tracking a pod whose Provision is
-	// still in flight reports Failed/Terminated over a SUCCEEDING provision.
-	//
-	// The assertion is on what was EMITTED, not on the final tracked status: the store
-	// after a successful Provision overwrites the tracked entry, so the end state looks
-	// correct either way. The damage is the emit — VK writes it to the API server, where
-	// Pod phases are terminal-sticky, and the NodeClaim then reclaims a live instance.
-	fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true}
-	h := NewHandler(fp, nil, nil, openCluster())
+// Reserved records the id and Allocated in one write. Unreserved records the id alone and says
+// so, since the instance must be reclaimable either way but nothing is allocated yet.
+func TestProvision_RecordsTheInstanceOnItsClaim(t *testing.T) {
+	for _, reserved := range []bool{true, false} {
+		fp := &fakeProvider{provisionID: "inst-1", provisionReserved: reserved}
+		cluster := openCluster()
+		h := NewHandler(fp, nil, nil, cluster)
 
-	var mu sync.Mutex
-	var emitted []string
-	h.NotifyPods(context.Background(), func(p *corev1.Pod) {
-		mu.Lock()
-		emitted = append(emitted, string(p.Status.Phase)+"/"+p.Status.Reason)
-		mu.Unlock()
-	})
-
-	// A tick lands mid-provision, when the provider has nothing to list yet.
-	fp.provisionHook = func() { h.reconcileOnce(context.Background()) }
-
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	for _, s := range emitted {
-		if strings.HasPrefix(s, string(corev1.PodFailed)) || strings.HasPrefix(s, string(corev1.PodSucceeded)) {
-			t.Fatalf("emitted %v; a tick during a succeeding Provision must not report a terminal phase", emitted)
+		nc, err := provisionClaim(h, testPod("default", "p1"))
+		if reserved && err != nil || !reserved && !errors.Is(err, ErrNotAllocated) {
+			t.Fatalf("reserved=%v: err = %v", reserved, err)
+		}
+		if len(cluster.patched) != 1 {
+			t.Fatalf("reserved=%v: %d claim writes, want 1", reserved, len(cluster.patched))
+		}
+		want := nebulav1alpha1.NodeClaimPhase("")
+		if reserved {
+			want = nebulav1alpha1.NodeClaimAllocated
+		}
+		if got := cluster.patched[0].Status; got.InstanceID != "inst-1" || got.Phase != want {
+			t.Fatalf("reserved=%v: claim recorded id %q phase %q, want inst-1 %q", reserved, got.InstanceID, got.Phase, want)
+		}
+		if nc.Status.InstanceID != "inst-1" {
+			t.Fatalf("reserved=%v: the caller's claim carries id %q, want the write applied to it",
+				reserved, nc.Status.InstanceID)
 		}
 	}
-	// Exactly CreatePod's own two emits: the mid-provision tick had nothing to report
-	// because the pod was not yet tracked.
-	want := []string{
-		string(corev1.PodPending) + "/" + reasonProvisioning,
-		string(corev1.PodPending) + "/" + reasonInitializing,
-	}
-	if !slices.Equal(emitted, want) {
-		t.Fatalf("emitted %v, want %v", emitted, want)
+}
+
+// The id is what makes the instance reachable for teardown, so Provision decides nothing until
+// it is written: a failed write is a retry, which Provision's idempotency makes safe. A claim
+// already gone is the exception, since no retry or teardown will ever name the instance again.
+func TestProvision_AFailedClaimWriteIsARetry(t *testing.T) {
+	gone := apierrors.NewNotFound(
+		schema.GroupResource{Group: nebulav1alpha1.GroupVersion.Group, Resource: "nodeclaims"}, "default-p1")
+	for _, tc := range []struct {
+		name          string
+		patchErr      error
+		wantTerminate int
+	}{
+		{name: "conflict", patchErr: errors.New("conflict")},
+		{name: "claim deleted meanwhile", patchErr: gone, wantTerminate: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true}
+			cluster := clusterWithPlacement(nebulav1alpha1.CapacitySpot, "eu-west-1")
+			cluster.patchErr = tc.patchErr
+			h := NewHandler(fp, nil, nil, cluster)
+
+			_, err := provisionClaim(h, testPod("default", "p1"))
+			if !errors.Is(err, tc.patchErr) {
+				t.Fatalf("err = %v, want the claim write's error", err)
+			}
+			for _, class := range []error{ErrRefused, ErrProvisionFailed, ErrNotAllocated} {
+				if errors.Is(err, class) {
+					t.Fatalf("err = %v reads as %v; a failed write decided nothing", err, class)
+				}
+			}
+			if fp.terminateCnt != tc.wantTerminate {
+				t.Fatalf("terminations = %d, want %d", fp.terminateCnt, tc.wantTerminate)
+			}
+			if tc.wantTerminate > 0 && (fp.terminateID != "inst-1" || fp.terminateRegion != "eu-west-1") {
+				t.Fatalf("terminated %q in %q, want inst-1 in the claim's eu-west-1", fp.terminateID, fp.terminateRegion)
+			}
+		})
 	}
 }
 
-func TestCreatePod_ProvisionErrorSurfaces(t *testing.T) {
-	fp := &fakeProvider{provisionErr: errors.New("no capacity")}
-	h := NewHandler(fp, nil, nil, openCluster())
+// An id is never replaced (see recordInstance), so a claim already naming another instance is
+// not this attempt's success: the id the provider returned is recorded nowhere.
+func TestProvision_ClaimRecordingAnotherInstanceIsAnError(t *testing.T) {
+	fp := &fakeProvider{provisionID: "inst-new", provisionReserved: true}
+	cluster := openCluster()
+	cluster.claim.Status.InstanceID = "inst-old"
+	h := NewHandler(fp, nil, nil, cluster)
+
+	_, err := provisionClaim(h, testPod("default", "p1"))
+	if err == nil || errors.Is(err, ErrNotAllocated) {
+		t.Fatalf("err = %v, want a plain error", err)
+	}
+	if len(cluster.patched) != 0 {
+		t.Fatalf("patched %+v over the recorded instance", cluster.patched[0].Status)
+	}
+}
+
+// Provision runs while the Pod is gated and not yet this node's, so it must not report a Pod
+// status (virtual-kubelet would write it), nor track the Pod: GetPod adopts it once bound.
+func TestProvision_EmitsNoPodStatus(t *testing.T) {
+	for _, provErr := range []error{nil, errors.New("no capacity")} {
+		fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true, provisionErr: provErr, classifyScope: denyAll}
+		h := NewHandler(fp, nil, &recordingBlocklist{}, openCluster())
+		var emitted atomic.Int32
+		h.NotifyPods(context.Background(), func(*corev1.Pod) { emitted.Add(1) })
+
+		pod := testPod("default", "p1")
+		_, _ = provisionClaim(h, pod)
+		if n := emitted.Load(); n != 0 {
+			t.Errorf("provisionErr=%v: emitted %d statuses, want none", provErr, n)
+		}
+		if pod.Status.Phase != "" || pod.Status.Reason != "" {
+			t.Errorf("provisionErr=%v: the Pod was stamped %s/%s", provErr, pod.Status.Phase, pod.Status.Reason)
+		}
+		if h.Tracks("default", "p1") {
+			t.Errorf("provisionErr=%v: a gated Pod is tracked", provErr)
+		}
+	}
+}
+
+// A create-time address is recorded on the claim with the instance, in the same write: no
+// later call returns it. GetPod then puts it on the Pod.
+func TestProvision_RecordsTheCreateTimeAddressOnTheClaim(t *testing.T) {
+	const url = "https://sb-1.modal.host"
+	fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true, provisionURL: url}
+	cluster := openCluster()
+	h := NewHandler(fp, nil, nil, cluster)
 	pod := testPod("default", "p1")
 
-	if err := h.CreatePod(context.Background(), pod); err == nil {
-		t.Fatal("expected CreatePod to return the provision error")
+	if _, err := provisionClaim(h, pod); err != nil {
+		t.Fatalf("Provision: %v", err)
 	}
-	// The pod is tracked with a Failed status so state is observable / retriable.
+	nc, _ := cluster.Claim(context.Background(), "default-p1")
+	if nc.Status.InstanceID != "inst-1" || nc.Status.Endpoint != url {
+		t.Fatalf("claim records %q at %q, want inst-1 at %q", nc.Status.InstanceID, nc.Status.Endpoint, url)
+	}
+
+	// Modal reports no address on Get, so the adopted Pod's can only come from the claim.
+	fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstancePending}}
 	got, err := h.GetPod(context.Background(), "default", "p1")
 	if err != nil {
 		t.Fatalf("GetPod: %v", err)
 	}
-	if got.Status.Phase != corev1.PodFailed {
-		t.Fatalf("expected Failed after provision error, got %q", got.Status.Phase)
+	if ep := got.Annotations[nebulav1alpha1.EndpointAnnotation]; ep != url {
+		t.Fatalf("adopted endpoint = %q, want the claim's %q", ep, url)
 	}
 }
 
-// An error the provider never attributed to the request still FAILS the Pod: leaving it
-// provisioning promised a retry that does not exist (VK re-enters CreatePod only while
-// GetPod reports nothing, so an attempt that created an instance was never re-driven), and
-// a Pod hung there forever is worse than one whose owner can replace it.
-//
-// What the attribution still decides is the BLOCKLIST: nothing may be recorded against a
-// candidate that never misbehaved.
-func TestCreatePod_UnattributableErrorFailsPodWithoutBlocklisting(t *testing.T) {
-	provErr := errors.New("rpc error: code = Unavailable desc = transport is closing")
-	// The zero classifyScope is what a real adapter returns for this error (see
-	// provider.ClassifyError), and asserting on it end-to-end is the point: nothing here
-	// pre-filters which errors may be blocked, so the scope is the only thing standing
-	// between a transport failure and a block against an innocent candidate.
-	fp := &fakeProvider{provisionErr: provErr, classifyScope: provider.BlockScope{}}
-	bl := &recordingBlocklist{}
-	h := NewHandler(fp, nil, bl, openCluster())
-
-	var mu sync.Mutex
-	var emitted []string
-	h.NotifyPods(context.Background(), func(p *corev1.Pod) {
-		mu.Lock()
-		emitted = append(emitted, string(p.Status.Phase)+"/"+p.Status.Reason)
-		mu.Unlock()
-	})
-
+// A re-ask answered with an instance other than the recorded one: the new one is terminated
+// at once, since nothing records it, and its credential is never stored.
+func TestProvision_DuplicateInstanceIsDroppedAndTheAttemptLost(t *testing.T) {
 	pod := testPod("default", "p1")
-	err := h.CreatePod(context.Background(), pod)
-	if !errors.Is(err, provErr) {
-		t.Fatalf("CreatePod must return the provision error for VK to back off, got %v", err)
-	}
-	if pod.Status.Phase != corev1.PodFailed || pod.Status.Reason != reasonProvisionFailed {
-		t.Fatalf("status = %s/%s, want %s/%s",
-			pod.Status.Phase, pod.Status.Reason, corev1.PodFailed, reasonProvisionFailed)
-	}
-	if !strings.Contains(pod.Status.Message, provErr.Error()) {
-		t.Fatalf("expected the error surfaced as the Pod message, got %q", pod.Status.Message)
-	}
-	if bl.calls != 0 {
-		t.Fatalf("expected no blocklist entry for an unattributable error, got %d", bl.calls)
-	}
+	client := fake.NewSimpleClientset(pod)
+	fp := &fakeProvider{provisionID: "inst-B", provisionReserved: true,
+		provisionURL: "https://sb-b.modal.host", provisionToken: "tok-b"}
+	cluster := recordedClaim(openCluster(), "default", "p1", "inst-A")
+	h := NewHandler(fp, client, nil, cluster)
 
-	// Tracked, so GetPod returns non-nil and VK stops trying to create: the Pod is terminal
-	// and nothing here should provision again for it.
-	if len(h.tracked) != 1 {
-		t.Fatalf("expected the failed Pod tracked to suppress a re-create, got %d tracked", len(h.tracked))
+	if _, err := provisionClaim(h, pod); !errors.Is(err, ErrInstanceLost) {
+		t.Fatalf("Provision = %v, want ErrInstanceLost", err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	// The terminal status must actually reach VK, not just the local copy — a SandboxSet
-	// replaces the box off the back of this emit.
-	if len(emitted) == 0 || !strings.HasPrefix(emitted[len(emitted)-1], string(corev1.PodFailed)) {
-		t.Fatalf("expected the last emit to carry the terminal status, got %v", emitted)
+	if fp.terminateID != "inst-B" {
+		t.Fatalf("terminated %q, want the duplicate inst-B", fp.terminateID)
+	}
+	if nc, _ := cluster.Claim(context.Background(), "default-p1"); nc.Status.InstanceID != "inst-A" {
+		t.Fatalf("claim records %q, want inst-A left for its teardown", nc.Status.InstanceID)
+	}
+	if connectSecret(t, client, "default", "p1") != nil {
+		t.Fatal("the duplicate's credential was stored")
 	}
 }
 
-func TestCreatePod_ProvisionFailureRecordsBlock(t *testing.T) {
+func TestProvision_ProvisionFailureRecordsBlock(t *testing.T) {
 	scope := provider.BlockScope{
 		Deny:         provider.DenyCandidate,
 		Accelerator:  "H100",
@@ -533,8 +695,8 @@ func TestCreatePod_ProvisionFailureRecordsBlock(t *testing.T) {
 
 	pod := withGPU(testPod("default", "p1"), "H100")
 
-	if err := h.CreatePod(context.Background(), pod); err == nil {
-		t.Fatal("expected CreatePod to return the provision error")
+	if _, err := provisionClaim(h, pod); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Provision: %v, want ErrRefused", err)
 	}
 	if bl.calls != 1 {
 		t.Fatalf("expected exactly one Record call, got %d", bl.calls)
@@ -557,29 +719,14 @@ func TestCreatePod_ProvisionFailureRecordsBlock(t *testing.T) {
 	}
 }
 
-func TestCreatePod_EmptyScopeDoesNotBlock(t *testing.T) {
-	// A classifier that yields the zero scope must NOT install a wildcard block
-	// (which would exclude everything on the provider).
-	fp := &fakeProvider{provisionErr: errors.New("weird"), classifyScope: provider.BlockScope{}}
-	bl := &recordingBlocklist{}
-	h := NewHandler(fp, nil, bl, openCluster())
-
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err == nil {
-		t.Fatal("expected CreatePod to return the provision error")
-	}
-	if bl.calls != 0 {
-		t.Fatalf("expected no Record call for an empty scope, got %d", bl.calls)
-	}
-}
-
-// TestCreatePod_BlocklistTTLFallsBackToDefault covers the two ways a READABLE pool can fail
+// TestProvision_BlocklistTTLFallsBackToDefault covers the two ways a READABLE pool can fail
 // to supply a usable TTL. An unreadable pool is not among them: poolFor fails closed before
 // Provision is ever called, so there is no failure to blocklist — which is why the fallback
 // is a pure function of the pool rather than a second read that would have to decide.
-func TestCreatePod_BlocklistTTLFallsBackToDefault(t *testing.T) {
+func TestProvision_BlocklistTTLFallsBackToDefault(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		cluster ClusterReader
+		cluster *fakeCluster
 	}{{
 		name:    "pool sets no failover policy",
 		cluster: openCluster(),
@@ -594,8 +741,8 @@ func TestCreatePod_BlocklistTTLFallsBackToDefault(t *testing.T) {
 			h := NewHandler(fp, nil, bl, tc.cluster)
 			h.jitterFn = func() time.Duration { return 0 } // pin jitter so the base default is exact
 
-			if err := h.CreatePod(context.Background(), testPod("default", "p1")); err == nil {
-				t.Fatal("expected CreatePod to return the provision error")
+			if _, err := provisionClaim(h, testPod("default", "p1")); err == nil {
+				t.Fatal("expected Provision to return the provision error")
 			}
 			if bl.calls != 1 {
 				t.Fatalf("expected the block to be recorded anyway, got %d Record calls", bl.calls)
@@ -607,39 +754,145 @@ func TestCreatePod_BlocklistTTLFallsBackToDefault(t *testing.T) {
 	}
 }
 
-// TestCreatePod_UnreadablePoolBlocksNothing is the other half: a pool that cannot be read
-// fails closed, so no instance is requested and — the part worth pinning — no blocklist entry
-// is filed either. Blocking a candidate over OUR failure to read a pool would exclude
-// serviceable capacity for every tenant sharing the blocklist.
-func TestCreatePod_UnreadablePoolBlocksNothing(t *testing.T) {
-	fp := &fakeProvider{provisionErr: errors.New("no capacity"), classifyScope: denyAll}
-	bl := &recordingBlocklist{}
-	h := NewHandler(fp, nil, bl, &fakeCluster{err: errors.New("cache not synced")})
-
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err == nil {
-		t.Fatal("expected CreatePod to fail closed on an unreadable pool")
-	}
-	if fp.provisionCnt != 0 {
-		t.Errorf("provision calls = %d, want 0", fp.provisionCnt)
-	}
-	if bl.calls != 0 {
-		t.Errorf("Record calls = %d, want 0; our own read failure must not blocklist a candidate", bl.calls)
-	}
-}
-
 // The recorded TTL is the base (the pool's, or the default) PLUS the handler's jitter, so
 // Pods failing for one scope do not re-probe the freed candidate in lockstep.
-func TestCreatePod_BlocklistTTLAddsJitter(t *testing.T) {
+func TestProvision_BlocklistTTLAddsJitter(t *testing.T) {
 	fp := &fakeProvider{provisionErr: errors.New("no capacity"), classifyScope: denyAll}
 	bl := &recordingBlocklist{}
 	h := NewHandler(fp, nil, bl, clusterWithTTL(30*time.Second))
 	h.jitterFn = func() time.Duration { return 20 * time.Second } // deterministic jitter
 
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err == nil {
-		t.Fatal("expected CreatePod to return the provision error")
+	if _, err := provisionClaim(h, testPod("default", "p1")); err == nil {
+		t.Fatal("expected Provision to return the provision error")
 	}
 	if want := 30*time.Second + 20*time.Second; bl.ttl != want {
 		t.Fatalf("recorded ttl = %v, want base+jitter %v", bl.ttl, want)
+	}
+}
+
+// The region a failure is BLOCKLISTED under comes from the claim for a sharper reason: the
+// blocklist is one process-wide map shared by every tenant, so a Pod-borne region would let
+// whoever can patch a Pod fence a region off for everybody by failing a provision once.
+func TestProvision_BlocklistRegionComesFromTheClaim(t *testing.T) {
+	fp := &fakeProvider{
+		provisionErr:  errors.New("no capacity"),
+		classifyScope: provider.BlockScope{Deny: provider.DenyAll},
+	}
+	bl := &recordingBlocklist{}
+	h := NewHandler(fp, nil, bl, clusterWithPlacement(nebulav1alpha1.CapacitySpot, "us-east-1"))
+
+	pod := testPod("default", "p1")
+	pod.Annotations = map[string]string{"nebula.inftyai.com/region": "eu-central-1"}
+
+	if _, err := provisionClaim(h, pod); err == nil {
+		t.Fatal("expected Provision to return the provision error")
+	}
+	if bl.calls != 1 {
+		t.Fatalf("Record calls = %d, want 1", bl.calls)
+	}
+	if fp.classifyRegion != "us-east-1" {
+		t.Errorf("classified region = %q, want us-east-1 from the claim", fp.classifyRegion)
+	}
+}
+
+// TestProvision_FailsClosedWithoutItsInputs covers every input that can fail to resolve before
+// the provider is asked. None may fall back to a default: the pool IS the policy, so
+// provisioning without it means provisioning on terms nobody chose. Each is a plain error, a
+// retry: nothing was decided, and a block over OUR failure to read would exclude serviceable
+// capacity for every tenant sharing the blocklist.
+func TestProvision_FailsClosedWithoutItsInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cluster func() Cluster
+		pod     func() *corev1.Pod
+	}{{
+		// A Pod that never went through placement: a scheduling gate can be removed by
+		// anyone who can patch the Pod, so reaching a virtual node proves nothing.
+		name:    "no pool label",
+		cluster: func() Cluster { return openCluster() },
+		pod: func() *corev1.Pod {
+			pod := testPod("default", "p1")
+			delete(pod.Labels, nebulav1alpha1.PoolLabel)
+			return pod
+		},
+	}, {
+		name:    "pool does not exist",
+		cluster: func() Cluster { return &fakeCluster{} },
+		pod:     func() *corev1.Pod { return testPod("default", "p1") },
+	}, {
+		name:    "pool unreadable",
+		cluster: func() Cluster { return &fakeCluster{err: errors.New("cache not synced")} },
+		pod:     func() *corev1.Pod { return testPod("default", "p1") },
+	}, {
+		name:    "no reader wired",
+		cluster: func() Cluster { return nil },
+		pod:     func() *corev1.Pod { return testPod("default", "p1") },
+	}, {
+		// Left unresolved, the reference would be silently dropped (see literalEnv).
+		name:    "env still refers to its source",
+		cluster: func() Cluster { return openCluster() },
+		pod: func() *corev1.Pod {
+			pod := testPod("default", "p1")
+			pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "S", ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{Key: "k"}}}}
+			return pod
+		},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := &fakeProvider{provisionID: "inst-1", provisionErr: errors.New("no capacity"), classifyScope: denyAll}
+			bl := &recordingBlocklist{}
+			h := NewHandler(fp, nil, bl, tc.cluster())
+			pod := tc.pod()
+
+			err := h.Provision(context.Background(), pod, testClaim(pod))
+			if err == nil || errors.Is(err, ErrRefused) || errors.Is(err, ErrProvisionFailed) {
+				t.Fatalf("err = %v, want a plain error, a retry", err)
+			}
+			if fp.provisionCnt != 0 {
+				t.Errorf("provision calls = %d, want 0; nothing may be requested", fp.provisionCnt)
+			}
+			if bl.calls != 0 {
+				t.Errorf("Record calls = %d, want 0", bl.calls)
+			}
+		})
+	}
+}
+
+// CreatePod is reached only when GetPod found nothing to adopt, and a bound Pod cannot go back
+// to placement, so it fails without provisioning. Stored, so virtual-kubelet does not call
+// CreatePod again, and emitted, since the terminal status is what the owner replaces it on.
+func TestCreatePod_FailsThePod(t *testing.T) {
+	fp := &fakeProvider{provisionID: "inst-1"}
+	h := NewHandler(fp, nil, nil, openCluster())
+	var mu sync.Mutex
+	var emitted []corev1.PodPhase
+	h.NotifyPods(context.Background(), func(p *corev1.Pod) {
+		mu.Lock()
+		emitted = append(emitted, p.Status.Phase)
+		mu.Unlock()
+	})
+
+	pod := testPod("default", "p1")
+	if err := h.CreatePod(context.Background(), pod); err == nil {
+		t.Fatal("CreatePod returned nil for a Pod with no instance")
+	}
+	if fp.provisionCnt != 0 {
+		t.Fatalf("provision calls = %d; CreatePod must never provision", fp.provisionCnt)
+	}
+	if pod.Status.Phase != corev1.PodFailed || pod.Status.Reason != reasonProvisionFailed {
+		t.Fatalf("status = %s/%s, want %s/%s", pod.Status.Phase, pod.Status.Reason, corev1.PodFailed, reasonProvisionFailed)
+	}
+	got, err := h.GetPod(context.Background(), "default", "p1")
+	if err != nil || got.Status.Phase != corev1.PodFailed {
+		t.Fatalf("GetPod = %v, %v; want the failed Pod tracked", got, err)
+	}
+	if id := h.tracked[key("default", "p1")].instance; id != "" {
+		t.Fatalf("tracked with instance %q, want none", id)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(emitted, []corev1.PodPhase{corev1.PodFailed}) {
+		t.Fatalf("emitted %v, want [Failed]", emitted)
 	}
 }
 
@@ -659,10 +912,8 @@ func TestDeletePod_TerminatesAndUntracks(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
 	pod := testPod("default", "p1")
+	provisionAndAdopt(t, h, pod)
 
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
 	if err := h.DeletePod(context.Background(), pod); err != nil {
 		t.Fatalf("DeletePod: %v", err)
 	}
@@ -672,8 +923,8 @@ func TestDeletePod_TerminatesAndUntracks(t *testing.T) {
 	if fp.terminateID != "inst-1" {
 		t.Fatalf("expected terminate of recorded instance id, got %q", fp.terminateID)
 	}
-	if _, err := h.GetPod(context.Background(), "default", "p1"); !errdefs.IsNotFound(err) {
-		t.Fatalf("expected NotFound after delete, got %v", err)
+	if h.Tracks("default", "p1") {
+		t.Fatal("still tracked after delete")
 	}
 }
 
@@ -681,7 +932,7 @@ func TestDeletePod_Idempotent(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
 	pod := testPod("default", "p1")
-	_ = h.CreatePod(context.Background(), pod)
+	provisionAndAdopt(t, h, pod)
 
 	_ = h.DeletePod(context.Background(), pod)
 	// A second DeletePod (VK may call more than once) must not error; Terminate is
@@ -700,10 +951,8 @@ func TestDeletePod_TerminatesInTheProvisionedRegion(t *testing.T) {
 	cluster := clusterWithPlacement(nebulav1alpha1.CapacitySpot, "eu-west-1")
 	h := NewHandler(fp, nil, nil, cluster)
 	pod := testPod("default", "p1")
+	provisionAndAdopt(t, h, pod)
 
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
 	reads := cluster.claimCalls
 	if err := h.DeletePod(context.Background(), pod); err != nil {
 		t.Fatalf("DeletePod: %v", err)
@@ -723,10 +972,11 @@ func TestDeletePod_ReAdoptedPodReadsRegionFromClaim(t *testing.T) {
 	fp := &fakeProvider{list: []provider.Instance{{
 		ID: "inst-9", ClaimName: "default-p1", State: provider.InstanceRunning,
 	}}}
-	h := NewHandler(fp, nil, nil, clusterWithPlacement(nebulav1alpha1.CapacitySpot, "ap-south-1"))
+	cluster := recordedClaim(clusterWithPlacement(nebulav1alpha1.CapacitySpot, "ap-south-1"), "default", "p1", "inst-9")
+	h := NewHandler(fp, nil, nil, cluster)
 	pod := testPod("default", "p1")
 
-	// Cold map: GetPod re-adopts the live instance, with no placement to inherit.
+	// Cold map: GetPod adopts the claim's instance, with no placement to inherit.
 	if _, err := h.GetPod(context.Background(), "default", "p1"); err != nil {
 		t.Fatalf("GetPod: %v", err)
 	}
@@ -744,8 +994,7 @@ func TestDeletePod_ReAdoptedPodReadsRegionFromClaim(t *testing.T) {
 func TestReconcileOnce_ReportsRunning(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
-	pod := testPod("default", "p1")
-	_ = h.CreatePod(context.Background(), pod)
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	// Capture notifications.
 	var mu sync.Mutex
@@ -785,19 +1034,16 @@ func TestReconcileOnce_ReportsRunning(t *testing.T) {
 }
 
 func TestReconcileOnce_LeavesATerminalPodTerminal(t *testing.T) {
-	// A provision that failed AFTER the backend created something leaves an instance carrying the
-	// claim tag while the error dropped its id (Modal's mint runs after the sandbox exists). The
-	// poll loop matches by claim, so it would find that instance and walk the Pod back out of
-	// Failed — into Running with no instance id, which is a workload nothing can reach: logs and
-	// exec both refuse without one, and no connect token was ever persisted.
-	fp := &fakeProvider{provisionErr: errors.New("mint credential: context deadline exceeded")}
+	// CreatePod failed this Pod for want of an instance. One may still turn up under its claim
+	// name (Modal's mint runs after the sandbox exists, so a failed Provision can leave one), and
+	// the poll loop matches by claim: walking the Pod back out of Failed would make it Running
+	// with no instance id, a workload logs and exec both refuse.
+	fp := &fakeProvider{}
 	h := NewHandler(fp, nil, nil, openCluster())
-	pod := testPod("default", "p1")
 
-	if err := h.CreatePod(context.Background(), pod); err == nil {
-		t.Fatal("expected CreatePod to return the provision error")
+	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err == nil {
+		t.Fatal("expected CreatePod to fail the Pod")
 	}
-	// The orphan the failed call left behind, tagged with this pod's claim.
 	fp.list = []provider.Instance{{
 		ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning, Endpoint: "5.6.7.8",
 	}}
@@ -823,9 +1069,7 @@ func TestReconcileOnce_LeavesADeletingPodAlone(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
 	pod := testPod("default", "p1")
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, pod)
 
 	// VK delivers the deletion through UpdatePod before it calls DeletePod.
 	deleting := pod.DeepCopy()
@@ -855,8 +1099,7 @@ func TestReconcileOnce_DNSEndpointNotWrittenToPodIP(t *testing.T) {
 	// instead, which accepts any form.
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
-	pod := testPod("default", "p1")
-	_ = h.CreatePod(context.Background(), pod)
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	const dns = "ec2-54-161-33-206.compute-1.amazonaws.com"
 	fp.list = []provider.Instance{{
@@ -896,7 +1139,7 @@ func TestNotify_PersistsEndpointAnnotationOnce(t *testing.T) {
 
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, client, nil, openCluster())
-	_ = h.CreatePod(context.Background(), pod)
+	provisionAndAdopt(t, h, pod)
 	// Register the notify wrapper (this is where persistMetadata is injected).
 	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
 
@@ -926,14 +1169,10 @@ func TestNotify_PersistsEndpointAnnotationOnce(t *testing.T) {
 	}
 }
 
-func TestCreatePod_PersistsInstanceIDAlongsideEndpoint(t *testing.T) {
-	// The instance id is VK's alone — Provision returns it and nothing re-derives it — so
-	// it has to reach the Pod for the NodeClaim controller to record status.InstanceID
-	// without asking the provider for a full instance list on every reconcile.
-	//
-	// It rides the SAME patch as the endpoint: both are known the moment Provision returns
-	// for a provider that mints an address at create, and a second write here would be a
-	// second round trip per Pod on the provisioning path.
+func TestReconcileOnce_PersistsInstanceIDAlongsideEndpoint(t *testing.T) {
+	// The id reaches the Pod for its readers (see InstanceIDAnnotation), on the SAME patch as
+	// the create-time address: both are known once the Pod is adopted, and a second write would
+	// be a second round trip per Pod.
 	const url = "https://sb-1.modal.host"
 	pod := testPod("default", "p1")
 	client := fake.NewSimpleClientset(pod)
@@ -946,12 +1185,9 @@ func TestCreatePod_PersistsInstanceIDAlongsideEndpoint(t *testing.T) {
 
 	fp := &fakeProvider{provisionID: "inst-1", provisionURL: url, provisionToken: "tok-abc"}
 	h := NewHandler(fp, client, nil, openCluster())
-	// Wrapper registered BEFORE the create, so the create-path emit is the write.
 	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
-
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, pod)
+	h.reconcileOnce(context.Background())
 
 	live, err := client.CoreV1().Pods("default").Get(context.Background(), "p1", metav1.GetOptions{})
 	if err != nil {
@@ -968,18 +1204,15 @@ func TestCreatePod_PersistsInstanceIDAlongsideEndpoint(t *testing.T) {
 	}
 
 	// A steady pod is re-emitted every tick with both values unchanged: no further write.
-	fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning}}
 	h.reconcileOnce(context.Background())
 	if patches != 1 {
 		t.Fatalf("unchanged metadata must not re-patch; got %d patches", patches)
 	}
 }
 
-// A pod re-adopted after a VK restart is the case the create-path stamp cannot cover: GetPod
-// builds a fresh Pod from the provider's List, so the id exists only in trackedPod.instance and
-// there is no annotation to re-offer. Nothing re-derives it later either (see setInstanceID), so
-// without persistMetadata's fallback status.InstanceID stays empty for the instance's whole life —
-// leaving teardown to search the provider by claim name and logship to skip the Pod.
+// A pod re-adopted after a VK restart has its id stamped on the stub GetPod builds, which the
+// real Pod from UpdatePod then replaces. Nothing re-derives it later either (see setInstanceID),
+// so without persistMetadata's fallback the Pod never carries it.
 func TestReadoptedPod_PersistsInstanceIDFromTracking(t *testing.T) {
 	pod := testPod("default", "p1")
 	client := fake.NewSimpleClientset(pod)
@@ -993,13 +1226,14 @@ func TestReadoptedPod_PersistsInstanceIDFromTracking(t *testing.T) {
 	fp := &fakeProvider{list: []provider.Instance{
 		{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning},
 	}}
-	h := NewHandler(fp, client, nil, openCluster())
+	h := NewHandler(fp, client, nil, recordedClaim(openCluster(), "default", "p1", "inst-1"))
 	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
 
-	// Cold tracking map, live instance: VK's existence check re-adopts it. No emit here, so
-	// nothing is written yet — the id is in tracking alone.
 	if _, err := h.GetPod(context.Background(), "default", "p1"); err != nil {
 		t.Fatalf("GetPod: %v", err)
+	}
+	if err := h.UpdatePod(context.Background(), pod); err != nil {
+		t.Fatalf("UpdatePod: %v", err)
 	}
 	h.reconcileOnce(context.Background())
 
@@ -1081,19 +1315,15 @@ func secretValue(s *corev1.Secret, key string) string {
 // readable by anyone with `get pod` in the namespace and sits unencrypted in etcd.
 // The URL rides along so the pair is usable from one object, and separately goes on
 // the Pod's endpoint annotation, which is not secret.
-func TestCreatePod_WritesConnectSecret(t *testing.T) {
+func TestProvision_WritesConnectSecret(t *testing.T) {
 	const url, token = "https://sb-1.modal.host", "tok-abc"
 	pod := testPod("default", "p1")
 	client := fake.NewSimpleClientset(pod)
 
 	fp := &fakeProvider{provisionID: "inst-1", provisionURL: url, provisionToken: token}
 	h := NewHandler(fp, client, nil, openCluster())
-	// Register the notifier BEFORE CreatePod, as VK does (it wires NotifyPods before
-	// any pod work starts). The endpoint reaches the API server through it.
 	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, pod)
 
 	got := connectSecret(t, client, "default", "p1")
 	if got == nil {
@@ -1114,6 +1344,7 @@ func TestCreatePod_WritesConnectSecret(t *testing.T) {
 		t.Fatalf("ownerReference = %+v, want Pod/p1 with the Pod's UID", ref)
 	}
 
+	h.reconcileOnce(context.Background())
 	live, err := client.CoreV1().Pods("default").Get(context.Background(), "p1", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get pod: %v", err)
@@ -1131,7 +1362,31 @@ func TestCreatePod_WritesConnectSecret(t *testing.T) {
 	}
 }
 
-// The Secret is written ONCE, on the create path — not per poll tick. This is the
+// The provider mints the token once and cannot re-read it, so the claim write must not be what
+// loses it: the Secret is written first, and a failed claim write leaves it in place.
+func TestProvision_PersistsCredentialBeforeTheClaimWrite(t *testing.T) {
+	pod := testPod("default", "p1")
+	client := fake.NewSimpleClientset(pod)
+	fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true,
+		provisionURL: "https://sb-1.modal.host", provisionToken: "tok-abc"}
+	cluster := openCluster()
+	cluster.patchErr = errors.New("conflict")
+	var secretAtWrite bool
+	cluster.patchHook = func() { secretAtWrite = connectSecret(t, client, "default", "p1") != nil }
+	h := NewHandler(fp, client, nil, cluster)
+
+	if _, err := provisionClaim(h, pod); err == nil {
+		t.Fatal("expected the failed claim write to surface")
+	}
+	if !secretAtWrite {
+		t.Fatal("the claim was written before the credential")
+	}
+	if connectSecret(t, client, "default", "p1") == nil {
+		t.Fatal("a failed claim write lost the credential")
+	}
+}
+
+// The Secret is written ONCE, by Provision — not per poll tick. This is the
 // difference between one write per workload and one per workload per tick forever
 // (at 10k pods on a 15s cadence, ~666 writes/sec that can only ever say
 // AlreadyExists). It is also the only place it CAN be written: the token is minted
@@ -1152,11 +1407,9 @@ func TestConnectSecret_WrittenOnceNotPerTick(t *testing.T) {
 		provisionToken: "tok-abc",
 	}
 	h := NewHandler(fp, client, nil, openCluster())
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, pod)
 	if creates != 1 {
-		t.Fatalf("CreatePod issued %d secret creates, want exactly 1", creates)
+		t.Fatalf("Provision issued %d secret creates, want exactly 1", creates)
 	}
 	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
 
@@ -1179,14 +1432,14 @@ func TestConnectSecret_WrittenOnceNotPerTick(t *testing.T) {
 // the provider, and so must get no Secret: creating an empty one would imply a
 // reachable surface that does not exist. This is also every AWS instance, whose
 // address is observed later rather than minted here.
-func TestCreatePod_NoSecretWithoutCredential(t *testing.T) {
+func TestProvision_NoSecretWithoutCredential(t *testing.T) {
 	pod := testPod("default", "p1")
 	client := fake.NewSimpleClientset(pod)
 
-	fp := &fakeProvider{provisionID: "inst-1"} // no URL, no token
+	fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true} // no URL, no token
 	h := NewHandler(fp, client, nil, openCluster())
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
+	if _, err := provisionClaim(h, pod); err != nil {
+		t.Fatalf("Provision: %v", err)
 	}
 
 	if got := connectSecret(t, client, "default", "p1"); got != nil {
@@ -1197,7 +1450,7 @@ func TestCreatePod_NoSecretWithoutCredential(t *testing.T) {
 // A URL with no token still publishes the address: the endpoint is how the workload
 // is found, and a Secret holding only a URL would imply a credential that does not
 // exist.
-func TestCreatePod_URLWithoutTokenPatchesEndpointOnly(t *testing.T) {
+func TestProvision_URLWithoutTokenPublishesEndpointOnly(t *testing.T) {
 	const url = "https://sb-1.modal.host"
 	pod := testPod("default", "p1")
 	client := fake.NewSimpleClientset(pod)
@@ -1205,9 +1458,8 @@ func TestCreatePod_URLWithoutTokenPatchesEndpointOnly(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1", provisionURL: url}
 	h := NewHandler(fp, client, nil, openCluster())
 	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, pod)
+	h.reconcileOnce(context.Background())
 
 	live, err := client.CoreV1().Pods("default").Get(context.Background(), "p1", metav1.GetOptions{})
 	if err != nil {
@@ -1236,27 +1488,19 @@ func TestCreateConnectSecret_SkipsUIDLessPod(t *testing.T) {
 	}
 }
 
-// A failed Provision publishes nothing. There is no credential to publish, and an
-// endpoint annotation would advertise an instance that does not exist.
-func TestCreatePod_NoCredentialPersistedOnProvisionFailure(t *testing.T) {
+// A failed Provision persists nothing: there is no credential to persist.
+func TestProvision_NoCredentialPersistedOnFailure(t *testing.T) {
 	pod := testPod("default", "p1")
 	client := fake.NewSimpleClientset(pod)
 
 	fp := &fakeProvider{provisionErr: errors.New("no capacity")}
 	h := NewHandler(fp, client, nil, openCluster())
-	if err := h.CreatePod(context.Background(), pod); err == nil {
-		t.Fatal("expected CreatePod to fail")
+	if _, err := provisionClaim(h, pod); err == nil {
+		t.Fatal("expected Provision to fail")
 	}
 
 	if got := connectSecret(t, client, "default", "p1"); got != nil {
 		t.Fatalf("expected no Secret after a failed Provision, got %+v", got)
-	}
-	live, err := client.CoreV1().Pods("default").Get(context.Background(), "p1", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("get pod: %v", err)
-	}
-	if got := live.Annotations[nebulav1alpha1.EndpointAnnotation]; got != "" {
-		t.Fatalf("endpoint annotation = %q, want empty after a failed Provision", got)
 	}
 }
 
@@ -1270,9 +1514,7 @@ func TestReconcileOnce_EmptyObservedEndpointDoesNotClearAnnotation(t *testing.T)
 
 	fp := &fakeProvider{provisionID: "inst-1", provisionURL: url, provisionToken: "tok-abc"}
 	h := NewHandler(fp, client, nil, openCluster())
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, pod)
 	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
 
 	// The instance is observed with NO endpoint, the way Modal reports it.
@@ -1292,11 +1534,11 @@ func TestReconcileOnce_EmptyObservedEndpointDoesNotClearAnnotation(t *testing.T)
 
 // A create-time URL comes from the provider ONCE and is never re-observed (Modal
 // reports no endpoint on the read path), so a failed patch cannot be recovered from the
-// provider. It is recovered from the tracked Pod instead: CreatePod stamps the address
+// provider. It is recovered from the tracked Pod instead: adoption stamps the held address
 // there, and every poll tick re-emits it, so persistMetadata keeps patching until one
-// write lands — then dedups. Without that, one transient 500 at create leaves the
-// workload permanently unreachable.
-func TestCreatePod_FailedEndpointPatchIsRetriedByPollLoop(t *testing.T) {
+// write lands — then dedups. Without that, one transient 500 leaves the workload
+// permanently unreachable.
+func TestReconcileOnce_FailedEndpointPatchIsRetried(t *testing.T) {
 	const url = "https://sb-1.modal.host"
 	pod := testPod("default", "p1")
 	client := fake.NewSimpleClientset(pod)
@@ -1314,30 +1556,16 @@ func TestCreatePod_FailedEndpointPatchIsRetriedByPollLoop(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1", provisionURL: url, provisionToken: "tok-abc"}
 	h := NewHandler(fp, client, nil, openCluster())
 	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod must not fail on a failed endpoint patch: %v", err)
-	}
-	if patches != 1 {
-		t.Fatalf("expected CreatePod's emit to attempt one patch, got %d", patches)
-	}
-	live, err := client.CoreV1().Pods("default").Get(context.Background(), "p1", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("get pod: %v", err)
-	}
-	if got := live.Annotations[nebulav1alpha1.EndpointAnnotation]; got != "" {
-		t.Fatalf("precondition: the patch was supposed to fail, but the annotation is %q", got)
-	}
-
-	// Modal's read path reports no endpoint, so the retry can only come from what was
-	// stamped at create.
+	provisionAndAdopt(t, h, pod)
+	// Modal's read path reports no endpoint, so the retry can only come from the Pod's copy.
 	fp.list = []provider.Instance{{
 		ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning,
 	}}
 
-	// Still failing: the tick retries rather than giving up.
+	h.reconcileOnce(context.Background())
 	h.reconcileOnce(context.Background())
 	if patches != 2 {
-		t.Fatalf("expected the poll tick to retry the patch, got %d patches total", patches)
+		t.Fatalf("expected each failing tick to retry the patch, got %d patches", patches)
 	}
 
 	failing = false
@@ -1345,7 +1573,7 @@ func TestCreatePod_FailedEndpointPatchIsRetriedByPollLoop(t *testing.T) {
 	if patches != 3 {
 		t.Fatalf("expected a third patch attempt, got %d", patches)
 	}
-	live, err = client.CoreV1().Pods("default").Get(context.Background(), "p1", metav1.GetOptions{})
+	live, err := client.CoreV1().Pods("default").Get(context.Background(), "p1", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get pod: %v", err)
 	}
@@ -1398,10 +1626,7 @@ func (s ctxRecordingSecrets) Create(
 // backend that answers just under the deadline would otherwise hand those writes a ctx
 // with no budget left, so they would fail with DeadlineExceeded on the SUCCESS path —
 // and the Secret is never retried, so the one-shot token would be lost for good.
-//
-// Only the Secret is at risk: the endpoint patch runs on the notify wrapper's own
-// long-lived ctx (see NotifyPods), not on CreatePod's.
-func TestCreatePod_ProvisionDeadlineDoesNotLeakIntoCredentialWrite(t *testing.T) {
+func TestProvision_ProvisionDeadlineDoesNotLeakIntoLaterWrites(t *testing.T) {
 	const url, token = "https://sb-1.modal.host", "tok-abc"
 	pod := testPod("default", "p1")
 	client := fake.NewSimpleClientset(pod)
@@ -1409,16 +1634,17 @@ func TestCreatePod_ProvisionDeadlineDoesNotLeakIntoCredentialWrite(t *testing.T)
 	var secretCtx context.Context
 	fp := &fakeProvider{
 		provisionID:                  "inst-1",
+		provisionReserved:            true,
 		provisionURL:                 url,
 		provisionToken:               token,
 		provisionBlocksUntilDeadline: true,
 		// A tiny budget the call is guaranteed to exhaust.
 		capabilities: provider.Capabilities{ProvisionTimeout: time.Millisecond},
 	}
-	h := NewHandler(fp, ctxRecordingClient{client, &secretCtx}, nil, openCluster())
-	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
+	cluster := openCluster()
+	h := NewHandler(fp, ctxRecordingClient{client, &secretCtx}, nil, cluster)
+	if _, err := provisionClaim(h, pod); err != nil {
+		t.Fatalf("Provision: %v", err)
 	}
 
 	if secretCtx == nil {
@@ -1428,13 +1654,14 @@ func TestCreatePod_ProvisionDeadlineDoesNotLeakIntoCredentialWrite(t *testing.T)
 		t.Fatalf("the Secret write got an already-expired ctx (%v): the provision deadline "+
 			"leaked into it, and this token can never be re-minted", err)
 	}
+	if len(cluster.patched) != 1 || cluster.patchCtxErr != nil {
+		t.Fatalf("claim writes = %d under ctx error %v, want 1 under a live ctx", len(cluster.patched), cluster.patchCtxErr)
+	}
 	if got := connectSecret(t, client, "default", "p1"); got == nil ||
 		secretValue(got, "token") != token {
 		t.Fatalf("connect Secret = %v, want the token %q", got, token)
 	}
 }
-
-// setEndpoint ignores an empty endpoint rather than clearing it. That is what lets the
 
 // setEndpoint ignores an empty endpoint rather than clearing it. That is what lets the
 // create-time and observed paths coexist: Modal publishes its URL at create and then
@@ -1458,10 +1685,9 @@ func TestReconcileOnce_NotifiesOnProvisioningToInitializing(t *testing.T) {
 	// reason; the reason must move and a notification must fire.
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
-	pod := testPod("default", "p1")
-	_ = h.CreatePod(context.Background(), pod)
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
-	// Sanity: CreatePod left it at the Provisioning reason (still Pending).
+	// Sanity: an unreserved instance is adopted at the Provisioning reason (still Pending).
 	if got, _ := h.GetPod(context.Background(), "default", "p1"); got.Status.Reason != reasonProvisioning {
 		t.Fatalf("precondition: expected %q, got %q", reasonProvisioning, got.Status.Reason)
 	}
@@ -1501,8 +1727,7 @@ func TestReconcileOnce_NotifiesOnProvisioningToInitializing(t *testing.T) {
 func TestReconcileOnce_AbsentInstanceIsTerminated(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
-	pod := testPod("default", "p1")
-	_ = h.CreatePod(context.Background(), pod)
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	// Provider list is empty => the instance disappeared => reported Terminated.
 	fp.list = nil
@@ -1518,13 +1743,13 @@ func TestReconcileOnce_AbsentInstanceIsTerminated(t *testing.T) {
 }
 
 func TestReconcileOnce_PodStoredDuringListIsNotGone(t *testing.T) {
-	// The race seen live: a pod provisioned while List was in flight is missing from that
+	// The race seen live: a pod adopted while List was in flight is missing from that
 	// snapshot, yet alive. Only a List begun after it was stored is a verdict on it.
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
 	fp.listHook = func() {
 		fp.listHook = nil
-		_ = h.CreatePod(context.Background(), testPod("default", "p1"))
+		provisionAndAdopt(t, h, testPod("default", "p1"))
 	}
 	h.reconcileOnce(context.Background())
 
@@ -1533,7 +1758,8 @@ func TestReconcileOnce_PodStoredDuringListIsNotGone(t *testing.T) {
 		t.Fatalf("a pod stored during List was failed as gone: %q", got.Status.Reason)
 	}
 
-	h.reconcileOnce(context.Background()) // begun after the store, and still missing it
+	fp.list = nil
+	h.reconcileOnce(context.Background()) // begun after the store, and missing it
 	got, _ = h.GetPod(context.Background(), "default", "p1")
 	if got.Status.Phase != corev1.PodFailed || got.Status.Reason != "Terminated" {
 		t.Fatalf("phase/reason = %q/%q, want Failed/Terminated once a later List misses it",
@@ -1547,7 +1773,7 @@ func TestReconcileOnce_ReadinessDeadlineFailsPod(t *testing.T) {
 	// teardown is the reap's job, exactly as for every other terminal reason.
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
-	_ = h.CreatePod(context.Background(), testPod("default", "p1"))
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	fp.list = []provider.Instance{{
 		ID: "inst-1", ClaimName: "default-p1", State: provider.InstancePending,
@@ -1591,7 +1817,7 @@ func TestReconcileOnce_ReadinessDeadlineSparesRunningInstance(t *testing.T) {
 	// construction, and killing one would be the single worst failure this feature could have.
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
-	_ = h.CreatePod(context.Background(), testPod("default", "p1"))
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	fp.list = []provider.Instance{{
 		ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning,
@@ -1705,7 +1931,7 @@ func TestReconcileOnce_ListErrorLeavesStatusUntouched(t *testing.T) {
 	// sandbox both read as absent here). That choice is only safe because of this.
 	fp := &fakeProvider{provisionID: "inst-1", provisionReserved: true}
 	h := NewHandler(fp, nil, nil, openCluster())
-	_ = h.CreatePod(context.Background(), testPod("default", "p1"))
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	var mu sync.Mutex
 	var emitted int
@@ -1745,96 +1971,152 @@ func TestNewHandler_PollIntervalFromCapabilities(t *testing.T) {
 	}
 }
 
-func TestGetPod_ReAdoptsLiveInstanceAfterRestart(t *testing.T) {
-	// Simulate a VK restart: the tracking map is cold (no CreatePod ran this
-	// process), but the external instance for the Pod's claim is still running. A
-	// GetPod must re-adopt it from the provider's List and report its true state,
-	// so VK takes the adopt path instead of re-issuing CreatePod (which would reset
-	// the Pod to Provisioning). This is the fix for "stuck on Provisioning while the
-	// instance is actually running".
-	fp := &fakeProvider{list: []provider.Instance{{
-		ID: "inst-9", ClaimName: "default-p1", State: provider.InstanceRunning, Endpoint: "1.2.3.4",
-	}}}
-	h := NewHandler(fp, nil, nil, openCluster())
-
-	got, err := h.GetPod(context.Background(), "default", "p1")
-	if err != nil {
-		t.Fatalf("GetPod after restart: %v", err)
-	}
-	if got.Status.Phase != corev1.PodRunning {
-		t.Fatalf("expected re-adopted Pod reported Running, got %q", got.Status.Phase)
-	}
-	if got.Status.PodIP != "1.2.3.4" {
-		t.Fatalf("expected endpoint adopted as PodIP, got %q", got.Status.PodIP)
-	}
-
-	// It must now be tracked, so the poll loop advances it and DeletePod can find
-	// the instance id to terminate.
-	if _, err := h.GetPod(context.Background(), "default", "p1"); err != nil {
-		t.Fatalf("expected the re-adopted Pod to be tracked: %v", err)
-	}
-}
-
-// A List error means "we do not know whether an instance exists", which must NOT be
-// reported as NotFound. VK discards GetPod's error and branches on nil-ness alone, so
-// a nil pod re-issues CreatePod against an instance that may already be running — the
-// path that reaps a live workload after a restart. A non-nil pod suppresses the create;
-// the non-NotFound error makes VK's delete path requeue instead of terminating.
-func TestGetPod_ListErrorIsUnknownNotAbsent(t *testing.T) {
-	fp := &fakeProvider{listErr: errors.New("rpc error: code = Unavailable")}
-	h := NewHandler(fp, nil, nil, openCluster())
-
-	got, err := h.GetPod(context.Background(), "default", "p1")
-	if err == nil {
-		t.Fatal("expected an error when the provider cannot be listed")
-	}
-	if errdefs.IsNotFound(err) {
-		t.Fatalf("a List failure must not read as NotFound (VK would then CreatePod): %v", err)
-	}
-	if got == nil {
-		t.Fatal("expected a non-nil Pod so VK takes the adopt branch instead of creating")
-	}
-	if got.Namespace != "default" || got.Name != "p1" {
-		t.Fatalf("stub Pod identity = %s/%s, want default/p1", got.Namespace, got.Name)
-	}
-	// Nothing may be tracked off a failed List: a tracked pod with no instance id would
-	// be found absent from the next List and written Terminated.
-	if len(h.tracked) != 0 {
-		t.Fatalf("expected nothing tracked after a failed List, got %d", len(h.tracked))
-	}
-
-	// Once the provider answers, the same call re-adopts normally.
-	fp.listErr = nil
-	fp.list = []provider.Instance{{
-		ID: "inst-9", ClaimName: "default-p1", State: provider.InstanceRunning,
+// A cold map adopts the instance the claim RECORDS, asked for in the claim's region. Another
+// instance under the same claim name is not it.
+func TestGetPod_AdoptsTheInstanceItsClaimRecords(t *testing.T) {
+	fp := &fakeProvider{list: []provider.Instance{
+		{ID: "inst-old", ClaimName: "default-p1", State: provider.InstanceFailed},
+		{ID: "inst-9", ClaimName: "default-p1", State: provider.InstanceRunning, Endpoint: "1.2.3.4"},
 	}}
-	got, err = h.GetPod(context.Background(), "default", "p1")
+	cluster := recordedClaim(clusterWithPlacement(nebulav1alpha1.CapacitySpot, "ap-south-1"), "default", "p1", "inst-9")
+	h := NewHandler(fp, nil, nil, cluster)
+	h.startedAt = time.Now() // a restart: the claim predates this process
+
+	got, err := h.GetPod(context.Background(), "default", "p1")
 	if err != nil {
-		t.Fatalf("GetPod after the provider recovered: %v", err)
+		t.Fatalf("GetPod: %v", err)
 	}
-	if got.Status.Phase != corev1.PodRunning {
-		t.Fatalf("expected re-adoption once List succeeds, got %q", got.Status.Phase)
+	if fp.getRegion != "ap-south-1" {
+		t.Errorf("Get asked in region %q, want the claim's ap-south-1", fp.getRegion)
+	}
+	if got.Status.Phase != corev1.PodRunning || got.Status.PodIP != "1.2.3.4" {
+		t.Fatalf("adopted %s with PodIP %q, want Running at 1.2.3.4", got.Status.Phase, got.Status.PodIP)
+	}
+	if id := got.Annotations[nebulav1alpha1.InstanceIDAnnotation]; id != "inst-9" {
+		t.Fatalf("instance id annotation = %q, want inst-9", id)
+	}
+	tp := h.tracked[key("default", "p1")]
+	if tp == nil || tp.instance != "inst-9" || tp.placement == nil ||
+		tp.placement.region != "ap-south-1" || tp.placement.tier != nebulav1alpha1.CapacitySpot {
+		t.Fatalf("tracked %+v, want inst-9 placed where its claim says", tp)
+	}
+	if !tp.placement.provisioningAt.IsZero() {
+		t.Fatal("a claim older than this process armed the ready sample; its age would read as boot time")
+	}
+
+	// Tracked now, so the next call answers from the map.
+	reads := cluster.claimCalls
+	if _, err := h.GetPod(context.Background(), "default", "p1"); err != nil || cluster.claimCalls != reads {
+		t.Fatalf("second GetPod: %v after %d more claim reads, want the tracked Pod", err, cluster.claimCalls-reads)
 	}
 }
 
-func TestGetPod_UnknownClaimStaysNotFound(t *testing.T) {
-	// No tracking and no live instance for this claim => genuinely absent. GetPod
-	// must report NotFound so VK creates it, not silently adopt a phantom.
-	fp := &fakeProvider{list: []provider.Instance{{
-		ID: "inst-1", ClaimName: "default-other", State: provider.InstanceRunning,
-	}}}
-	h := NewHandler(fp, nil, nil, openCluster())
+// A claim made by this process arms the ready sample from the claim's creation, so it survives
+// nothing being held between Provision and the bind.
+func TestGetPod_ArmsTheReadySampleFromTheClaim(t *testing.T) {
+	cluster := recordedClaim(clusterWithPlacement(nebulav1alpha1.CapacitySpot, "eu-west-1"), "default", "p1", "inst-1")
+	created := time.Now().Add(-time.Minute).Truncate(time.Second)
+	cluster.claim.CreationTimestamp = metav1.NewTime(created)
+	fp := &fakeProvider{list: []provider.Instance{
+		{ID: "inst-1", ClaimName: "default-p1", State: provider.InstancePending},
+	}}
+	h := NewHandler(fp, nil, nil, cluster)
+	h.startedAt = created.Add(-time.Hour)
 
-	if _, err := h.GetPod(context.Background(), "default", "p1"); !errdefs.IsNotFound(err) {
-		t.Fatalf("expected NotFound for an unknown, unlisted claim, got %v", err)
+	if _, err := h.GetPod(context.Background(), "default", "p1"); err != nil {
+		t.Fatalf("GetPod: %v", err)
+	}
+	tp := h.tracked[key("default", "p1")]
+	if tp.placement == nil || !tp.placement.provisioningAt.Equal(created) {
+		t.Fatalf("tracked placement %+v, want the ready sample armed at the claim's creation %v", tp.placement, created)
+	}
+}
+
+// Nothing to adopt is NotFound, so virtual-kubelet calls CreatePod, which fails the Pod.
+func TestGetPod_NothingToAdoptIsNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cluster *fakeCluster
+		list    []provider.Instance
+	}{{
+		name:    "no claim",
+		cluster: &fakeCluster{},
+	}, {
+		// Claim names can collide across namespaces (see util.ClaimName).
+		name:    "claim names another Pod",
+		cluster: recordedClaim(openCluster(), "other", "p1", "inst-1"),
+		list:    []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning}},
+	}, {
+		name:    "instance gone",
+		cluster: recordedClaim(openCluster(), "default", "p1", "inst-1"),
+	}, {
+		name:    "instance serves another claim",
+		cluster: recordedClaim(openCluster(), "default", "p1", "inst-1"),
+		list:    []provider.Instance{{ID: "inst-1", ClaimName: "other-p1", State: provider.InstanceRunning}},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewHandler(&fakeProvider{list: tc.list}, nil, nil, tc.cluster)
+
+			got, err := h.GetPod(context.Background(), "default", "p1")
+			if got != nil || !errdefs.IsNotFound(err) {
+				t.Fatalf("GetPod = %v, %v; want nil and NotFound", got, err)
+			}
+			if h.Tracks("default", "p1") {
+				t.Fatal("tracked a Pod with nothing to adopt")
+			}
+		})
+	}
+}
+
+// "Could not tell" must not read as NotFound: virtual-kubelet discards the error and branches
+// on nil-ness, so a nil Pod would call CreatePod and fail a healthy Pod. The stub suppresses
+// that, and the error makes the delete path requeue.
+func TestGetPod_UnknownIsAStubWithAnError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cluster func() Cluster
+		getErr  error
+	}{{
+		name:    "claim unreadable",
+		cluster: func() Cluster { return &fakeCluster{err: errors.New("cache not synced")} },
+	}, {
+		name:    "no cluster reader",
+		cluster: func() Cluster { return nil },
+	}, {
+		// Provision writes the id before the gate comes off, so only a lagging cache misses it.
+		name:    "claim records no instance yet",
+		cluster: func() Cluster { return recordedClaim(openCluster(), "default", "p1", "") },
+	}, {
+		name:    "provider unreachable",
+		cluster: func() Cluster { return recordedClaim(openCluster(), "default", "p1", "inst-1") },
+		getErr:  errors.New("rpc error: code = Unavailable"),
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := &fakeProvider{getErr: tc.getErr, list: []provider.Instance{
+				{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning},
+			}}
+			h := NewHandler(fp, nil, nil, tc.cluster())
+
+			got, err := h.GetPod(context.Background(), "default", "p1")
+			if err == nil || errdefs.IsNotFound(err) {
+				t.Fatalf("err = %v, want a non-NotFound error", err)
+			}
+			if got == nil || got.Namespace != "default" || got.Name != "p1" {
+				t.Fatalf("GetPod = %v, want a default/p1 stub", got)
+			}
+			if h.Tracks("default", "p1") {
+				t.Fatal("tracked a Pod whose instance is unknown")
+			}
+		})
 	}
 }
 
 func TestGetPods_ReturnsTracked(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
-	_ = h.CreatePod(context.Background(), testPod("default", "p1"))
-	_ = h.CreatePod(context.Background(), testPod("default", "p2"))
+	provisionAndAdopt(t, h, testPod("default", "p1"))
+	fp.provisionID = "inst-2"
+	provisionAndAdopt(t, h, testPod("default", "p2"))
 
 	pods, err := h.GetPods(context.Background())
 	if err != nil {
@@ -1842,183 +2124,6 @@ func TestGetPods_ReturnsTracked(t *testing.T) {
 	}
 	if len(pods) != 2 {
 		t.Fatalf("expected 2 tracked pods, got %d", len(pods))
-	}
-}
-
-// TestCreatePod_ReadsEgressPolicyFromPool pins where the policy comes FROM. It reverses the
-// earlier decision to reconstruct it from the Pod's annotations: they are writable by anyone
-// with patch on the Pod, so the object being contained was deciding its own containment.
-func TestCreatePod_ReadsEgressPolicyFromPool(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		pool        *nebulav1alpha1.EgressPolicy
-		wantMode    nebulav1alpha1.EgressMode
-		wantTargets []string
-	}{{
-		// A pool that never set spec.egress, which is the common case.
-		name:     "unset is Open",
-		pool:     nil,
-		wantMode: nebulav1alpha1.EgressOpen,
-	}, {
-		name:     "blocked needs no targets",
-		pool:     &nebulav1alpha1.EgressPolicy{Mode: nebulav1alpha1.EgressBlocked},
-		wantMode: nebulav1alpha1.EgressBlocked,
-	}, {
-		name: "allowlist targets reach the provider verbatim",
-		pool: &nebulav1alpha1.EgressPolicy{
-			Mode:    nebulav1alpha1.EgressAllowlist,
-			Targets: []string{"10.0.0.0/8", "*.huggingface.co"},
-		},
-		wantMode:    nebulav1alpha1.EgressAllowlist,
-		wantTargets: []string{"10.0.0.0/8", "*.huggingface.co"},
-	}} {
-		t.Run(tc.name, func(t *testing.T) {
-			fp := &fakeProvider{provisionID: "inst-1"}
-			pools := clusterWithEgress(tc.pool)
-			h := NewHandler(fp, nil, nil, pools)
-
-			if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-				t.Fatalf("CreatePod: %v", err)
-			}
-			if pools.calls != 1 {
-				t.Errorf("pool reads = %d, want 1; the policy must be read from the pool", pools.calls)
-			}
-			if got := fp.lastReq.Egress.ModeOrOpen(); got != tc.wantMode {
-				t.Errorf("req.Egress mode = %q, want %q", got, tc.wantMode)
-			}
-			if got := fp.lastReq.Egress.GetTargets(); !slices.Equal(got, tc.wantTargets) {
-				t.Errorf("req.Egress targets = %v, want %v", got, tc.wantTargets)
-			}
-		})
-	}
-}
-
-// TestCreatePod_ReadsPlacementFromClaim pins where the tier and region come FROM. Unlike the
-// egress policy they cannot be recomputed from the pool — the pool declares an ordered
-// fallback list, and which candidate won depends on the blocklist as it stood when placement
-// ran — so the decision has to be CARRIED. It rides the NodeClaim, not the Pod: the claim is
-// cluster-scoped and controller-written, while the Pod is patchable between ungate and here,
-// where a patched tier bills the cluster owner OnDemand rates for a pool pinned to Spot and a
-// patched region provisions outside a residency boundary.
-func TestCreatePod_ReadsPlacementFromClaim(t *testing.T) {
-	fp := &fakeProvider{provisionID: "inst-1"}
-	cluster := clusterWithPlacement(nebulav1alpha1.CapacitySpot, "us-east-1")
-	h := NewHandler(fp, nil, nil, cluster)
-
-	pod := testPod("default", "p1")
-	// Exactly what such a patch would look like, in the keys this used to read. Spelled out
-	// rather than referenced: the constants are gone, and nothing may resurrect them.
-	pod.Annotations = map[string]string{
-		"nebula.inftyai.com/capacity-type": string(nebulav1alpha1.CapacityOnDemand),
-		"nebula.inftyai.com/region":        "eu-central-1",
-	}
-
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
-	if cluster.claimCalls != 1 {
-		t.Errorf("claim reads = %d, want 1; the placement must be read from the claim", cluster.claimCalls)
-	}
-	if fp.lastReq.CapacityType != nebulav1alpha1.CapacitySpot {
-		t.Errorf("req.CapacityType = %q, want Spot from the claim", fp.lastReq.CapacityType)
-	}
-	if fp.lastReq.Region != "us-east-1" {
-		t.Errorf("req.Region = %q, want us-east-1 from the claim", fp.lastReq.Region)
-	}
-}
-
-// The region a failure is BLOCKLISTED under comes from the claim for a sharper reason: the
-// blocklist is one process-wide map shared by every tenant, so a Pod-borne region would let
-// whoever can patch a Pod fence a region off for everybody by failing a provision once.
-func TestCreatePod_BlocklistRegionComesFromTheClaim(t *testing.T) {
-	fp := &fakeProvider{
-		provisionErr:  errors.New("no capacity"),
-		classifyScope: provider.BlockScope{Deny: provider.DenyAll},
-	}
-	bl := &recordingBlocklist{}
-	h := NewHandler(fp, nil, bl, clusterWithPlacement(nebulav1alpha1.CapacitySpot, "us-east-1"))
-
-	pod := testPod("default", "p1")
-	pod.Annotations = map[string]string{"nebula.inftyai.com/region": "eu-central-1"}
-
-	if err := h.CreatePod(context.Background(), pod); err == nil {
-		t.Fatal("expected CreatePod to return the provision error")
-	}
-	if bl.calls != 1 {
-		t.Fatalf("Record calls = %d, want 1", bl.calls)
-	}
-	if fp.classifyRegion != "us-east-1" {
-		t.Errorf("classified region = %q, want us-east-1 from the claim", fp.classifyRegion)
-	}
-}
-
-// TestCreatePod_FailsClosedWithoutClusterState covers every way the two objects a provision
-// is derived from can fail to resolve. None may fall back to a default: the pool IS the
-// policy and the claim IS the placement decision, so provisioning without either means
-// provisioning on terms nobody chose — the failure this whole path exists to prevent.
-// Nothing is provisioned, and the Pod carries the reason rather than failing silently.
-func TestCreatePod_FailsClosedWithoutClusterState(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		cluster func() ClusterReader
-		pod     func() *corev1.Pod
-	}{{
-		// A Pod that never went through placement: a scheduling gate can be removed by
-		// anyone who can patch the Pod, so reaching a virtual node proves nothing.
-		name:    "no pool label",
-		cluster: func() ClusterReader { return openCluster() },
-		pod: func() *corev1.Pod {
-			pod := testPod("default", "p1")
-			delete(pod.Labels, nebulav1alpha1.PoolLabel)
-			return pod
-		},
-	}, {
-		name:    "pool does not exist",
-		cluster: func() ClusterReader { return &fakeCluster{} },
-		pod:     func() *corev1.Pod { return testPod("default", "p1") },
-	}, {
-		name:    "no reader wired",
-		cluster: func() ClusterReader { return nil },
-		pod:     func() *corev1.Pod { return testPod("default", "p1") },
-	}, {
-		// The claim is the ledger placement writes BEFORE it ungates, so its absence means
-		// this Pod's provisioning terms were never recorded — or never decided.
-		name: "claim does not exist",
-		cluster: func() ClusterReader {
-			c := openCluster()
-			c.claim = nil
-			return c
-		},
-		pod: func() *corev1.Pod { return testPod("default", "p1") },
-	}, {
-		// A same-named claim from a PRIOR Pod incarnation. Its region and tier were chosen
-		// for a different workload, so honouring it would provision on someone else's terms.
-		name: "claim names a different Pod",
-		cluster: func() ClusterReader {
-			c := openCluster()
-			c.claim.Spec.PodRef.UID = "pod-uid-stale"
-			return c
-		},
-		pod: func() *corev1.Pod { return testPod("default", "p1") },
-	}} {
-		t.Run(tc.name, func(t *testing.T) {
-			fp := &fakeProvider{provisionID: "inst-1"}
-			h := NewHandler(fp, nil, nil, tc.cluster())
-			pod := tc.pod()
-
-			if err := h.CreatePod(context.Background(), pod); err == nil {
-				t.Fatal("CreatePod succeeded; unresolvable cluster state must refuse to provision")
-			}
-			if fp.provisionCnt != 0 {
-				t.Errorf("provision calls = %d, want 0; nothing may be requested", fp.provisionCnt)
-			}
-			if pod.Status.Reason != nebulav1alpha1.PodReasonConfigError {
-				t.Errorf("pod reason = %q, want %q", pod.Status.Reason, nebulav1alpha1.PodReasonConfigError)
-			}
-			if _, tracked := h.tracked[key(pod.Namespace, pod.Name)]; tracked {
-				t.Error("pod is tracked; nothing was provisioned for it")
-			}
-		})
 	}
 }
 
@@ -2033,9 +2138,7 @@ func TestReconcileOnce_FailedWithErrBlocksAndFailsPod(t *testing.T) {
 	cluster.claim.Spec.CapacityType = nebulav1alpha1.CapacitySpot
 	h := NewHandler(fp, nil, bl, cluster)
 	h.jitterFn = func() time.Duration { return 0 }
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	fp.list = []provider.Instance{{
 		ID: "inst-1", ClaimName: "default-p1", Region: "eks-use1",
@@ -2073,9 +2176,7 @@ func TestReconcileOnce_SpecErrorBlocksWorkload(t *testing.T) {
 	pod.OwnerReferences = []metav1.OwnerReference{{
 		APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs", UID: "rs-uid", Controller: ptr.To(true),
 	}}
-	if err := h.CreatePod(context.Background(), pod); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, pod)
 
 	const taint = "did not tolerate taint (taint=team=a:NoSchedule)"
 	fp.list = []provider.Instance{{
@@ -2105,9 +2206,7 @@ func TestReconcileOnce_FailedFailsPodWithoutBlock(t *testing.T) {
 	bl := &recordingBlocklist{}
 	h := NewHandler(fp, nil, bl, clusterWithTTL(30*time.Second))
 	h.jitterFn = func() time.Duration { return 0 }
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	fp.list = []provider.Instance{{
 		ID: "inst-1", ClaimName: "default-p1", Region: "eks-use1", State: provider.InstanceFailed,
@@ -2129,9 +2228,7 @@ func TestReconcileOnce_FailedFailsPodWithoutBlock(t *testing.T) {
 func TestReconcileOnce_ProvisioningIsNotInitializing(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 	fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceProvisioning}}
 	h.reconcileOnce(context.Background())
 
@@ -2153,9 +2250,7 @@ func TestReconcileOnce_ProvisioningIsNotInitializing(t *testing.T) {
 func TestReconcileOnce_NotReadyIsShownAndCounted(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, nil, nil, openCluster())
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 	tick := func(state provider.InstanceState) *corev1.Pod {
 		fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: state}}
 		h.reconcileOnce(context.Background())
@@ -2180,7 +2275,7 @@ func TestReconcileOnce_NotReadyIsShownAndCounted(t *testing.T) {
 	}
 }
 
-// The env virtual-kubelet hands CreatePod is literals, later entries winning; one it left
+// The env resolveEnv hands Provision is literals, later entries winning; one it left
 // unresolved is refused rather than dropped.
 func TestLiteralEnv(t *testing.T) {
 	pod := func(c corev1.Container) *corev1.Pod {
