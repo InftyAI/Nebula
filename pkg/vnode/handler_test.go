@@ -1123,7 +1123,6 @@ func TestNotify_PersistsEndpointAnnotationOnce(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, client, nil, openCluster())
 	provisionAndAdopt(t, h, pod)
-	// Register the notify wrapper (this is where persistEndpoint is injected).
 	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
 
 	fp.list = []provider.Instance{{
@@ -1396,12 +1395,8 @@ func TestReconcileOnce_EmptyObservedEndpointDoesNotClearAnnotation(t *testing.T)
 	}
 }
 
-// A create-time URL comes from the provider ONCE and is never re-observed (Modal
-// reports no endpoint on the read path), so a failed patch cannot be recovered from the
-// provider. It is recovered from the tracked Pod instead: adoption stamps the held address
-// there, and every poll tick re-emits it, so persistEndpoint keeps patching until one
-// write lands — then dedups. Without that, one transient 500 leaves the workload
-// permanently unreachable.
+// Modal reports its URL only at create, so a failed patch is retried from the tracked Pod
+// each tick; otherwise one transient 500 leaves the workload unreachable.
 func TestReconcileOnce_FailedEndpointPatchIsRetried(t *testing.T) {
 	const url = "https://sb-1.modal.host"
 	pod := testPod("default", "p1")

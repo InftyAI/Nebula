@@ -160,10 +160,8 @@ type trackedPod struct {
 	claimName string
 	instance  string
 	storeSeq  uint64 // see Handler.storeSeq
-	// patchedEndpoint is the endpoint VK has already patched onto the Pod in the API server.
-	// notify fires every poll tick, and the pod it hands us is our own stamped copy, so it
-	// cannot say whether the value ever reached etcd (see persistEndpoint). A cache, not a
-	// record: losing it on a restart costs one redundant patch.
+	// patchedEndpoint is the endpoint last patched to the API server, so a steady Pod is not
+	// re-patched every tick. Lost on a restart, which costs one redundant patch.
 	patchedEndpoint string
 
 	// initializingAt is when the instance was first observed Initializing, and arms the
@@ -470,10 +468,8 @@ func (h *Handler) GetPods(_ context.Context) ([]*corev1.Pod, error) {
 // NotifyPods registers the async status callback and starts the poll loop. VK calls it
 // once at startup; the loop runs until ctx is cancelled.
 //
-// We WRAP VK's callback: its status path writes only the /status subresource (see
-// statusPods) and drops metadata changes on the same object, but the endpoint has to live on
-// metadata (PodIP cannot hold a DNS name — see applyState). So the wrapper writes that
-// annotation first, then hands the same Pod to VK.
+// The callback is wrapped to patch the endpoint annotation first (see persistEndpoint):
+// VK's status write drops metadata.
 func (h *Handler) NotifyPods(ctx context.Context, cb func(*corev1.Pod)) {
 	h.mu.Lock()
 	h.notify = func(pod *corev1.Pod) {
@@ -741,23 +737,10 @@ func (h *Handler) observeReady(tp *trackedPod, state provider.InstanceState) {
 	p.provisioningAt = time.Time{} // spent; never observe this pod again
 }
 
-// setEndpoint stamps a reachable address onto the Pod's annotation — the one assignment
-// site, wherever the address came from. persistEndpoint then patches it to the API
-// server (PodIP cannot hold a DNS name — see applyState).
-//
-// Callers, and what each knows:
-//
-//   - GetPod — an address MINTED at create (Modal's connect URL, which exists before the
-//     sandbox does and is never reported again), held from Provision until adoption;
-//   - reconcileOnce — one OBSERVED at boot (AWS assigns a public DNS name only once EC2
-//     has one, so it can only arrive on the read path);
-//   - UpdatePod — nothing new; it re-applies what VK's replacement Pod may have dropped.
-//
-// An empty address is ignored, not cleared, which is what lets those coexist: a provider
-// that published at create and reports no observed endpoint never erases a working
-// address. Never a credential — see persistCredential.
-//
-// Callers stamping a tracked pod's own Pod must hold h.mu.
+// setEndpoint stamps the address on the Pod's annotation; persistEndpoint writes it to the
+// API server (PodIP cannot hold a DNS name). An empty address is ignored, never cleared, so
+// a create-time address (Modal) survives polls that report none. Callers stamping a tracked
+// pod's own Pod must hold h.mu.
 func setEndpoint(pod *corev1.Pod, endpoint string) {
 	setAnnotation(pod, nebulav1alpha1.EndpointAnnotation, endpoint)
 }
@@ -836,12 +819,9 @@ func (h *Handler) emit(pod *corev1.Pod) {
 	}
 }
 
-// persistEndpoint writes the emitted Pod's endpoint annotation to the API server, inside
-// the notify wrapper, just before VK's status callback, which would drop it. The poll loop
-// re-emits every pod each tick, so this is also the retry for a failed patch; and since it
-// runs per pod per tick, it patches only a value not yet written (see patchedEndpoint).
-//
-// Best-effort: a nil client (tests) is a no-op. Never a credential — see persistCredential.
+// persistEndpoint patches the emitted Pod's endpoint annotation to the API server, skipping
+// a value already written. Every tick re-emits the Pod, so a failed patch retries on the
+// next one. A nil client (tests) is a no-op.
 func (h *Handler) persistEndpoint(ctx context.Context, pod *corev1.Pod) {
 	endpoint := pod.Annotations[nebulav1alpha1.EndpointAnnotation]
 	if h.client == nil || endpoint == "" {

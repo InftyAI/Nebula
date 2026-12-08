@@ -250,9 +250,8 @@ func TestReconcile_AddsFinalizerBeforePlacing(t *testing.T) {
 }
 
 func TestReconcile_RunningPodDoesNotInferAllocated(t *testing.T) {
-	// The Pod says the claim was seen and nothing more: whether an instance holds capacity is
-	// the provider's to say, recorded by the virtual kubelet. And an instance-id annotation,
-	// which the workload's owner can write, is never read into the claim.
+	// The Pod says only that the claim was seen; the instance is the provider's to report. A
+	// stale instance-id annotation from an older release is never read into the claim.
 	pod := newPod("p1", "default", "uid-1", corev1.PodRunning)
 	pod.Annotations = map[string]string{"nebula.inftyai.com/instance-id": "someone-elses"}
 	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
