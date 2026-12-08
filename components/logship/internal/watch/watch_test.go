@@ -117,7 +117,7 @@ func TestInstanceFor(t *testing.T) {
 	// The one that matters: nothing the Pod's owner writes may name the instance.
 	t.Run("the pod cannot name the instance", func(t *testing.T) {
 		pod := sandboxPod("exp-1-sandbox-0")
-		pod.Annotations = map[string]string{nebulav1alpha1.InstanceIDAnnotation: "sb-someone-else"}
+		pod.Annotations = map[string]string{"nebula.inftyai.com/instance-id": "sb-someone-else"}
 		pod.Spec.NodeSelector[nebulav1alpha1.ProviderLabel] = "aws"
 		inst, ok := instanceFor(pod, claimOf(pod, "sb-own"))
 		if !ok || inst.ID != "sb-own" || inst.Provider != "modal" {

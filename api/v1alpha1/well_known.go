@@ -95,16 +95,6 @@ const (
 	// owner can rewrite annotations.
 	EndpointAnnotation = "nebula.inftyai.com/endpoint"
 
-	// InstanceIDAnnotation carries the provider's id for the external instance backing
-	// this Pod, for whoever reads the Pod (logship, operators). Written by the virtual
-	// kubelet as soon as Provision returns an id, and never cleared.
-	//
-	// Outward only: nothing reads it back into the NodeClaim. The workload's owner can write
-	// a Pod's annotations, so the claim's status.InstanceID comes from the provider instead
-	// (Provision's answer, then List), and teardown, which runs after the Pod is gone, reads
-	// that, falling back to List-by-claim-name.
-	InstanceIDAnnotation = "nebula.inftyai.com/instance-id"
-
 	// TerminateInstanceFinalizer is held by every NodeClaim to guarantee teardown. VK
 	// owns the happy path (DeletePod → provider.Terminate), but its teardown is
 	// edge-triggered and its tracking in-memory, so a Pod force-deleted during a VK

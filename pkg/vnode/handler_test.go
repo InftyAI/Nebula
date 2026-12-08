@@ -1043,10 +1043,6 @@ func TestReconcileOnce_LeavesATerminalPodTerminal(t *testing.T) {
 	if got.Status.Phase != corev1.PodFailed {
 		t.Fatalf("phase = %q, want Failed to survive the poll tick", got.Status.Phase)
 	}
-	if got.Annotations[nebulav1alpha1.InstanceIDAnnotation] != "" {
-		t.Fatalf("instance id = %q, want none: the poll loop never records one",
-			got.Annotations[nebulav1alpha1.InstanceIDAnnotation])
-	}
 }
 
 func TestReconcileOnce_LeavesADeletingPodAlone(t *testing.T) {
@@ -1127,7 +1123,7 @@ func TestNotify_PersistsEndpointAnnotationOnce(t *testing.T) {
 	fp := &fakeProvider{provisionID: "inst-1"}
 	h := NewHandler(fp, client, nil, openCluster())
 	provisionAndAdopt(t, h, pod)
-	// Register the notify wrapper (this is where persistMetadata is injected).
+	// Register the notify wrapper (this is where persistEndpoint is injected).
 	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
 
 	fp.list = []provider.Instance{{
@@ -1153,125 +1149,6 @@ func TestNotify_PersistsEndpointAnnotationOnce(t *testing.T) {
 	h.reconcileOnce(context.Background())
 	if patches != 1 {
 		t.Fatalf("an unchanged endpoint must not re-patch; got %d patches", patches)
-	}
-}
-
-func TestReconcileOnce_PersistsInstanceIDAlongsideEndpoint(t *testing.T) {
-	// The id reaches the Pod for its readers (see InstanceIDAnnotation), on the SAME patch as
-	// the create-time address: both are known once the Pod is adopted, and a second write would
-	// be a second round trip per Pod.
-	const url = "https://sb-1.modal.host"
-	pod := testPod("default", "p1")
-	client := fake.NewSimpleClientset(pod)
-
-	var patches int
-	client.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		patches++
-		return false, nil, nil // fall through to the tracker so the object updates
-	})
-
-	fp := &fakeProvider{provisionID: "inst-1", provisionURL: url, provisionToken: "tok-abc"}
-	h := NewHandler(fp, client, nil, openCluster())
-	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
-	provisionAndAdopt(t, h, pod)
-	h.reconcileOnce(context.Background())
-
-	live, err := client.CoreV1().Pods("default").Get(context.Background(), "p1", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("get patched pod: %v", err)
-	}
-	if got := live.Annotations[nebulav1alpha1.InstanceIDAnnotation]; got != "inst-1" {
-		t.Fatalf("instance id annotation = %q, want inst-1", got)
-	}
-	if got := live.Annotations[nebulav1alpha1.EndpointAnnotation]; got != url {
-		t.Fatalf("endpoint annotation = %q, want %q", got, url)
-	}
-	if patches != 1 {
-		t.Fatalf("endpoint and instance id must ride one patch, got %d patches", patches)
-	}
-
-	// A steady pod is re-emitted every tick with both values unchanged: no further write.
-	h.reconcileOnce(context.Background())
-	if patches != 1 {
-		t.Fatalf("unchanged metadata must not re-patch; got %d patches", patches)
-	}
-}
-
-// A pod re-adopted after a VK restart has its id stamped on the stub GetPod builds, which the
-// real Pod from UpdatePod then replaces. Nothing re-derives it later either (see setInstanceID),
-// so without persistMetadata's fallback the Pod never carries it.
-func TestReadoptedPod_PersistsInstanceIDFromTracking(t *testing.T) {
-	pod := testPod("default", "p1")
-	client := fake.NewSimpleClientset(pod)
-
-	var patches int
-	client.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		patches++
-		return false, nil, nil // fall through to the tracker so the object updates
-	})
-
-	fp := &fakeProvider{list: []provider.Instance{
-		{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning},
-	}}
-	h := NewHandler(fp, client, nil, recordedClaim(openCluster(), "default", "p1", "inst-1"))
-	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
-
-	if _, err := h.GetPod(context.Background(), "default", "p1"); err != nil {
-		t.Fatalf("GetPod: %v", err)
-	}
-	if err := h.UpdatePod(context.Background(), pod); err != nil {
-		t.Fatalf("UpdatePod: %v", err)
-	}
-	h.reconcileOnce(context.Background())
-
-	live, err := client.CoreV1().Pods("default").Get(context.Background(), "p1", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("get patched pod: %v", err)
-	}
-	if got := live.Annotations[nebulav1alpha1.InstanceIDAnnotation]; got != "inst-1" {
-		t.Fatalf("instance id annotation = %q, want inst-1 — a re-adopted pod's id never reaches "+
-			"a reader otherwise", got)
-	}
-
-	// The fallback feeds the same dedup as a stamped value, or every tick re-patches the fleet.
-	h.reconcileOnce(context.Background())
-	if patches != 1 {
-		t.Fatalf("an unchanged instance id must not re-patch; got %d patches", patches)
-	}
-}
-
-// The dedup is only safe because the write is a MERGE patch: a body carrying one annotation
-// leaves every other one alone. So once the endpoint has been patched, minus drops it from every
-// later body and the id travels by itself without erasing the address. Sending "" for the omitted
-// field instead — the obvious-looking alternative to podMeta.annotations omitting it — would
-// overwrite a working address with an empty string.
-func TestPersistMetadata_OneFieldPatchLeavesTheOtherAlone(t *testing.T) {
-	const dns = "ec2-1-2-3-4.compute.amazonaws.com"
-	pod := testPod("default", "p1")
-	pod.Annotations = map[string]string{nebulav1alpha1.EndpointAnnotation: dns}
-	client := fake.NewSimpleClientset(pod)
-
-	h := NewHandler(&fakeProvider{}, client, nil, openCluster())
-	// The endpoint is already durable, the id is not — the state after any tick that patched
-	// the address before the id was known.
-	h.tracked[key("default", "p1")] = &trackedPod{
-		pod:         pod.DeepCopy(),
-		claimName:   "default-p1",
-		instance:    "inst-1",
-		patchedMeta: podMeta{endpoint: dns},
-	}
-
-	h.persistMetadata(context.Background(), pod.DeepCopy())
-
-	live, err := client.CoreV1().Pods("default").Get(context.Background(), "p1", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("get patched pod: %v", err)
-	}
-	if got := live.Annotations[nebulav1alpha1.InstanceIDAnnotation]; got != "inst-1" {
-		t.Fatalf("instance id annotation = %q, want inst-1", got)
-	}
-	if got := live.Annotations[nebulav1alpha1.EndpointAnnotation]; got != dns {
-		t.Fatalf("endpoint annotation = %q, want %q — a patch that omits a field must not clear it", got, dns)
 	}
 }
 
@@ -1522,7 +1399,7 @@ func TestReconcileOnce_EmptyObservedEndpointDoesNotClearAnnotation(t *testing.T)
 // A create-time URL comes from the provider ONCE and is never re-observed (Modal
 // reports no endpoint on the read path), so a failed patch cannot be recovered from the
 // provider. It is recovered from the tracked Pod instead: adoption stamps the held address
-// there, and every poll tick re-emits it, so persistMetadata keeps patching until one
+// there, and every poll tick re-emits it, so persistEndpoint keeps patching until one
 // write lands — then dedups. Without that, one transient 500 leaves the workload
 // permanently unreachable.
 func TestReconcileOnce_FailedEndpointPatchIsRetried(t *testing.T) {
@@ -1978,9 +1855,6 @@ func TestGetPod_AdoptsTheInstanceItsClaimRecords(t *testing.T) {
 	}
 	if got.Status.Phase != corev1.PodRunning || got.Status.PodIP != "1.2.3.4" {
 		t.Fatalf("adopted %s with PodIP %q, want Running at 1.2.3.4", got.Status.Phase, got.Status.PodIP)
-	}
-	if id := got.Annotations[nebulav1alpha1.InstanceIDAnnotation]; id != "inst-9" {
-		t.Fatalf("instance id annotation = %q, want inst-9", id)
 	}
 	tp := h.tracked[key("default", "p1")]
 	if tp == nil || tp.instance != "inst-9" || tp.placement == nil ||

@@ -254,7 +254,7 @@ func TestReconcile_RunningPodDoesNotInferAllocated(t *testing.T) {
 	// the provider's to say, recorded by the virtual kubelet. And an instance-id annotation,
 	// which the workload's owner can write, is never read into the claim.
 	pod := newPod("p1", "default", "uid-1", corev1.PodRunning)
-	pod.Annotations = map[string]string{nebulav1alpha1.InstanceIDAnnotation: "someone-elses"}
+	pod.Annotations = map[string]string{"nebula.inftyai.com/instance-id": "someone-elses"}
 	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
 	r, c := newClaimReconciler(t, []client.Object{pod, claim})
 

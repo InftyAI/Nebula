@@ -298,8 +298,8 @@ Important details:
 - Phases only move forward (`Provisioning < Allocated < Terminating < Terminated`), so
   the two writers cannot undo each other. The virtual kubelet's writes carry a
   `resourceVersion` precondition and are redone next tick on conflict.
-- The claim's facts come from the provider, never from the Pod: the `instance-id`
-  annotation is for the Pod's readers and is not read back.
+- The claim's facts come from the provider, never from the Pod, whose annotations
+  its owner can write.
 - `Allocated` is the teardown guard: the instance exists, so a later Pod disappearance
   is real teardown, not cache lag.
 - If the Pod is absent before the claim has any phase, the controller waits

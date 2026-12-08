@@ -34,8 +34,8 @@ import (
 // provider's copy of the whole Pod, and the pods/status endpoint keeps that copy's labels and
 // annotations: it resets only spec, deletionTimestamp and ownerReferences. The copy dates from
 // CreatePod, so the push removed anything added since, a ReplicaSet's
-// controller.kubernetes.io/pod-deletion-cost among them. Nebula's own annotations are written
-// by patchMeta, not by the push.
+// controller.kubernetes.io/pod-deletion-cost among them. Nebula's endpoint annotation is
+// written by persistEndpoint, not by the push.
 type statusPods struct{ corev1client.PodsGetter }
 
 func (s statusPods) Pods(namespace string) corev1client.PodInterface {

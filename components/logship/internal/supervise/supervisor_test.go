@@ -122,8 +122,8 @@ func TestSupervisor_TellsTwoProvidersApartOnTheSameID(t *testing.T) {
 }
 
 func TestEnsure_IgnoresAnInstanceWithNoID(t *testing.T) {
-	// The provider half of a Ref is no identity on its own. A Pod whose instance-id annotation has not
-	// landed yet is not an instance called "" — it is one we cannot track, and the next resync gets it.
+	// The provider half of a Ref is no identity on its own. A Pod whose claim has no instance id
+	// yet is not an instance called "" — it is one we cannot track, and the next resync gets it.
 	b := &builder{block: true}
 	s := New(context.Background(), Config{Streams: only("stdout"), Build: b.build})
 	defer s.Shutdown()
