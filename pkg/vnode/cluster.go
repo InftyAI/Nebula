@@ -33,7 +33,7 @@ import (
 //
 //	NodePool  - the pool's POLICY (the egress policy, the failover TTL). Admin-owned.
 //	NodeClaim - the placement DECISION for this Pod (capacity tier, region), recorded by
-//	            the placement controller before it ungated. Controller-owned, except for the
+//	            the placement controller before provisioning. Controller-owned, except for the
 //	            facts about its instance, which only the provider can supply (see recordInstance).
 //
 // Cluster-scoped is the point, not an incidental: it puts both objects out of reach of the
@@ -114,6 +114,17 @@ func recordInstance(nc *nebulav1alpha1.NodeClaim, id string, allocated bool) boo
 		changed = true
 	}
 	return changed
+}
+
+// recordEndpoint records a create-time address on the claim, for GetPod to put on the Pod: no
+// later call returns it. Only for the instance the claim records, and never overwritten,
+// since a re-ask (an adopt) returns none.
+func recordEndpoint(nc *nebulav1alpha1.NodeClaim, id, url string) bool {
+	if url == "" || nc.Status.InstanceID != id || nc.Status.Endpoint != "" {
+		return false
+	}
+	nc.Status.Endpoint = url
+	return true
 }
 
 // holdsCapacity reports whether an instance in this state has its capacity committed: it

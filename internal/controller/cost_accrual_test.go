@@ -64,8 +64,8 @@ func billingClaim(name, price string, ago *time.Duration) *nebulav1alpha1.NodeCl
 	return nc
 }
 
-// newAccrual wires the loop over a fake client seeded with claims, with the clock pinned so a
-// whole window can be charged without sleeping.
+// newAccrual wires the loop over a fake client seeded with claims. Its clock is the real one: a
+// test that asserts an exact window pins a.now (see billingClaim's truncation).
 func newAccrual(t *testing.T, claims ...*nebulav1alpha1.NodeClaim) (*CostAccrual, client.Client) {
 	t.Helper()
 	metrics.CostTotal.Reset()
@@ -120,7 +120,10 @@ func booked(t *testing.T) float64 {
 
 func TestCostAccrual_ChargesFromTheAnchor(t *testing.T) {
 	halfHour := 30 * time.Minute
-	a, c := newAccrual(t, billingClaim("bound", "98.3200", &halfHour))
+	nc := billingClaim("bound", "98.3200", &halfHour)
+	a, c := newAccrual(t, nc)
+	// A second boundary between the fixture and the tick would otherwise charge 30m+1s.
+	a.now = func() time.Time { return nc.Status.LastAccruedAt.Add(halfHour) }
 
 	a.accrueAll(context.Background())
 

@@ -48,9 +48,10 @@ func SetupPodWebhookWithManager(mgr ctrl.Manager) error {
 // +kubebuilder:webhook:path=/mutate--v1-pod,mutating=true,failurePolicy=fail,sideEffects=None,groups="",resources=pods,verbs=create,versions=v1,name=mpod-v1.nebula.inftyai.com,admissionReviewVersions=v1
 
 // PodCustomDefaulter injects Nebula's provider-selection scheduling gate onto
-// opted-in Pods at CREATE. The gate holds the Pod as SchedulingGated until the
-// placement controller has chosen a provider (adding a provider nodeSelector)
-// and removes the gate, releasing the Pod to the native scheduler. This is the
+// opted-in Pods at CREATE. The gate holds the Pod as SchedulingGated while placement
+// chooses a provider and the Provisioner creates the instance; the Provisioner then adds
+// the provider nodeSelector and removes the gate, releasing the Pod to the native
+// scheduler. This is the
 // entry point of the whole placement flow: no gate means the Pod is scheduled
 // immediately by vanilla Kubernetes with no Nebula involvement.
 //

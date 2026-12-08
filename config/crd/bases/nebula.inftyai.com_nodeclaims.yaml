@@ -180,8 +180,10 @@ spec:
                   the claim's attribution.
                 type: object
               endpoint:
-                description: Endpoint is the reachable address (e.g. SSH host:port)
-                  once ready.
+                description: |-
+                  Endpoint is the address the provider returned at create (Modal's connect URL), written
+                  with InstanceID because no later call may return it. Empty for a provider that returns
+                  none (AWS, kubernetes); the Pod's endpoint annotation carries every provider's.
                 type: string
               estimatedCostUSD:
                 description: |-

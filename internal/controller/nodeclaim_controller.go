@@ -61,9 +61,9 @@ const placementGracePeriod = 15 * time.Second
 
 // NodeClaimReconciler reconciles a NodeClaim object.
 //
-// Ownership model: the virtual kubelet owns the instance lifecycle (provision on CreatePod,
-// terminate on DeletePod), and workload status is the POD's job. The claim exists for one
-// reason: to be a durable, cluster-scoped TEARDOWN BACKSTOP.
+// Ownership model: the Provisioner creates the instance, the virtual kubelet terminates it on
+// DeletePod, and workload status is the POD's job. The claim's job here is to be a durable,
+// cluster-scoped TEARDOWN BACKSTOP.
 //
 // Why a backstop is needed: VK's teardown is edge-triggered and its tracking in-memory, so a
 // Pod force-deleted while that provider's VK is down leaks a paid instance — on restart VK
@@ -82,7 +82,14 @@ type NodeClaimReconciler struct {
 	// the teardown path (Terminate) and for pricing (the optional provider.Pricer).
 	// Defaults to the process-wide registry; overridable in tests.
 	Providers func(name string) (provider.Provider, bool)
+
+	// InFlight holds the claims the Provisioner is still provisioning; teardown waits for them
+	// (see InFlight). Nil waits for nothing.
+	InFlight *InFlight
 }
+
+// inFlightRequeue is how soon teardown looks again at a claim still being provisioned.
+const inFlightRequeue = 2 * time.Second
 
 // +kubebuilder:rbac:groups=nebula.inftyai.com,resources=nodeclaims,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=nebula.inftyai.com,resources=nodeclaims/status,verbs=get;update;patch
@@ -177,6 +184,9 @@ func (r *NodeClaimReconciler) reconcileDelete(ctx context.Context, nc *nebulav1a
 
 	if !controllerutil.ContainsFinalizer(nc, nebulav1alpha1.TerminateInstanceFinalizer) {
 		return ctrl.Result{}, nil // already cleaned up
+	}
+	if r.InFlight.has(nc.Name) {
+		return ctrl.Result{RequeueAfter: inFlightRequeue}, nil
 	}
 
 	prov, ok := r.provider(nc.Spec.Provider)
@@ -310,8 +320,8 @@ var phaseRank = map[nebulav1alpha1.NodeClaimPhase]int{
 //   - Pod being deleted => Terminating. Terminal wins: an already-gone instance is Terminated.
 //   - Otherwise => Provisioning, the record that the Pod was seen (see Reconcile's Pod-gone path).
 //
-// Allocated is not here: it is the instance's fact, recorded by the virtual kubelet from
-// Provision's answer and List (see vnode.recordInstance), never inferred from the Pod.
+// Allocated is not here: it is the instance's fact, recorded from Provision's answer (see
+// vnode.Handler.Provision) and List (see vnode.recordInstance), never inferred from the Pod.
 // Terminated after bind is the instance's fact too, reaching the claim through the Pod VK fails.
 //
 // Returns "" when that would not move the claim forward (see phaseRank).

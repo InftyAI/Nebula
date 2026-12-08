@@ -18,8 +18,9 @@ limitations under the License.
 // Node per provider, whose PodLifecycleHandler provisions/terminates external
 // instances through the provider seam. See docs/architecture.md §3.
 //
-// Ownership model ("VK owns provisioning"): the pod controller's CreatePod calls
-// provider.Provision and DeletePod calls provider.Terminate directly. The Pod is
+// Ownership model: the handler provisions while the Pod is still gated (the Provisioner calls
+// Handler.Provision), the pod controller adopts the instance once the Pod binds (GetPod), and
+// DeletePod calls provider.Terminate. The Pod is
 // the single source of truth for the workload's SHAPE, and nothing more: every
 // provisioning input that constrains rather than describes it is read from
 // cluster state the workload's owner cannot patch — the NodePool for policy, the

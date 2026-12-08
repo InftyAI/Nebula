@@ -3,23 +3,22 @@
 What Nebula instruments, and what each series is for.
 
 The instrumented surface is the path a Pod takes from admission to a running external
-instance — **placement**, then **provisioning**:
+instance — **placement** and **provisioning**, both while the Pod is still gated:
 
 ```
-Pod created (gated)
-        |  nebula_placement_wait_duration_seconds
-        |  nebula_placement_deferrals_total       <- why it is still waiting
-        |  nebula_placement_candidate_skips_total <- why a candidate was passed over
-        v
-placed (gate removed)         nebula_placement_decisions_total
-        |  nebula_provision_duration_seconds     <- the provider API call alone
-        |  nebula_provision_attempts_total
-        |  nebula_provision_failures_total
-        v
-instance accepted
-        |  nebula_instance_ready_duration_seconds
-        v
-Running                       nebula_cost_usd_total      <- dollars, while it bills
+Pod created (gated) ------------------------------------------+
+   |  nebula_placement_deferrals_total        <- why it waits   |
+   |  nebula_placement_candidate_skips_total  <- why a          |
+   v                                            candidate lost  |
+NodeClaim created                                               |  nebula_placement_wait_duration_seconds
+   |  nebula_provision_attempts_total         <- how it ended   |
+   |  nebula_provision_duration_seconds       <- the API call   |
+   |  nebula_provision_failures_total         <- why it failed  |
+   v  (refused: claim deleted, placed again)                    |
+capacity committed, gate removed -------------------------------+
+   |  nebula_instance_ready_duration_seconds  (from the claim's creation)
+   v
+bound, Running                 nebula_cost_usd_total  <- dollars, while it bills
 ```
 
 Those are the parts whose cost and failure modes are otherwise invisible: placement can
@@ -59,8 +58,7 @@ Where Pods land, and why they don't.
 
 | Metric | Type | What it answers |
 | --- | --- | --- |
-| `nebula_placement_decisions_total` | counter | Where Pods actually land. The `capacity_type` breakdown is the cost question: a fleet sliding from Spot to OnDemand is a regression with no error anywhere. |
-| `nebula_placement_wait_duration_seconds` | histogram | How long a Pod sat gated, from Pod creation to the gate being removed. |
+| `nebula_placement_wait_duration_seconds` | histogram | How long a Pod sat gated, from Pod creation to the gate being removed. The gate comes off only once a provider committed capacity, so this is the wait for capacity: every refused attempt and failover is inside it, and so is the successful `Provision` call. Where Pods land is `nebula_provision_attempts_total{result="allocated"}`, not this histogram's `_count`. |
 | `nebula_placement_deferrals_total{pool,reason}` | counter | *Why* a reconcile placed nothing. |
 | `nebula_placement_candidate_skips_total{provider,capacity_type,region,reason}` | counter | Why the walk passed over one candidate. The only view into failover actually working. |
 
@@ -87,18 +85,17 @@ What the external call cost, and how it failed.
 
 | Metric | Type | What it answers |
 | --- | --- | --- |
-| `nebula_provision_attempts_total{result}` | counter | Provisioning volume and error rate, per candidate. |
-| `nebula_provision_failures_total{reason}` | counter | *Why* provisioning fails. |
-| `nebula_provision_duration_seconds{result}` | histogram | Latency of the `Provision` call alone. What lands here is provider-specific: AWS sweeps a region's availability zones inside the call, so a capacity shortage shows up as latency *here*; Modal builds the image inside it, so a build-cache miss does. Bucketed to 600s, the largest `ProvisionTimeout` — so `+Inf` means a call outran its own deadline. |
-| `nebula_instance_ready_duration_seconds` | histogram | The whole user-visible wait, from `CreatePod` to the first poll tick reporting `Running` — including provider-side queueing, image pull, GPU attach and up to one poll interval of detection lag. |
+| `nebula_provision_attempts_total{result}` | counter | How each attempt (one NodeClaim) ended: `allocated` (the Pod was released to bind), `refused` (the claim was deleted and the next candidate tried), `failed` (nothing to block, so the same claim is retried every 30s; each retry counts) or `lost` (a re-ask found another instance than the claim records; that one is terminated and a fresh claim made). The attempt count, the error rate and where Pods land all come from here. `allocated` is the cost question too, by `capacity_type`: a fleet sliding from Spot to OnDemand is a regression with no error anywhere. |
+| `nebula_provision_failures_total{reason}` | counter | *Why* a provider call failed. |
+| `nebula_provision_duration_seconds{result}` | histogram | Latency of the `Provision` call alone, not the attempt count. A claim that already records an instance is re-asked until its capacity is committed (a target cluster's Pod not yet scheduled); a re-ask is an adopt, not a create, so it is not observed. What lands here is provider-specific: AWS sweeps a region's availability zones inside the call, so a capacity shortage shows up as latency *here*; Modal builds the image inside it, so a build-cache miss does. Bucketed to 600s, the largest `ProvisionTimeout` — so `+Inf` means a call outran its own deadline. |
+| `nebula_instance_ready_duration_seconds` | histogram | The whole user-visible wait, from the creation of the NodeClaim the Pod landed on to the first poll tick reporting `Running` — including the wait for a Provisioner worker, provider-side queueing, the bind, image pull, GPU attach and up to one poll interval of detection lag. Observed once per Pod, and only for a claim made since the manager started, so a Pod still booting across a restart records nothing. |
 | `nebula_teardown_duration_seconds` | histogram | The other end of an instance's life: from its Pod's deletion to its NodeClaim's release, so graceful termination through the virtual kubelet, the provider's `Terminate` and the backstop together. The same interval as the perf test's "NodeClaims gone" curve, measured on every teardown. Not observed for an instance that ended on its own, and skipped for a Pod gone before its claim saw it deleting, so the very fastest teardowns are under-sampled. A growing tail is a stuck finalizer. |
 | `nebula_nodeclaims{phase}` | gauge | The claims in each phase, by candidate, counted from the manager's cache at scrape time. `Allocated` claims hold an instance; series recorded before the rename call it `Bound`, so a range query across the upgrade should match `phase=~"Allocated\|Bound"`. `phase=~"Provisioning\|Allocated\|Terminating"` counts active claims, an upper bound on instances: a `Provisioning` claim may not have one yet and a `Terminating` one may have released it. A `Terminated` claim has none. Every replica exports the same counts, so aggregate across scrape targets with `max`, not `sum`. |
 | `nebula_nodeclaim_accelerators{phase}` | gauge | The GPUs those claims ask for, on the same labels: claims times `accelerator_count`, as a value so it can be summed (`sum by (accelerator)` is the GPU count by type). CPU-only claims export none. |
 
-`nebula_provision_failures_total` deliberately overlaps
-`nebula_provision_attempts_total{result="failure"}` rather than adding a `reason` label
-there: `reason` is only meaningful on failure, and carrying it on the attempts counter
-would multiply the success series by a label that is constant for them.
+`nebula_provision_failures_total` carries the `reason` that `nebula_provision_attempts_total`
+does not: `reason` is only meaningful on failure, and carrying it on the attempts counter
+would multiply the `allocated` series by a label that is constant for them.
 
 The failure `reason` is a coarse, closed set, mapped from the shared sentinels in
 `pkg/provider` — *not* from message text, which is what keeps the label bounded:
@@ -434,23 +431,20 @@ admission policy puts on those label values.
 
 ```promql
 # Provisioning error rate, by candidate.
-sum by (provider, region, capacity_type) (rate(nebula_provision_attempts_total{result="failure"}[15m]))
+sum by (provider, region, capacity_type) (rate(nebula_provision_attempts_total{result!="allocated"}[15m]))
   / sum by (provider, region, capacity_type) (rate(nebula_provision_attempts_total[15m]))
 
+# Average attempts per allocated Pod. Slightly high: attempts by Pods that never got
+# allocated are counted too.
+sum(increase(nebula_provision_attempts_total[1d]))
+  / sum(increase(nebula_provision_attempts_total{result="allocated"}[1d]))
+
 # Cost regression: what fraction of placements are falling back off Spot?
-sum(rate(nebula_placement_decisions_total{capacity_type="OnDemand"}[1h]))
-  / sum(rate(nebula_placement_decisions_total[1h]))
+sum(rate(nebula_provision_attempts_total{result="allocated",capacity_type="OnDemand"}[1h]))
+  / sum(rate(nebula_provision_attempts_total{result="allocated"}[1h]))
 
 # ...and whether failover explains it.
 sum by (provider, region) (rate(nebula_placement_candidate_skips_total{capacity_type="Spot",reason="blocked"}[1h]))
-
-# Placements that never led to a provisioning attempt (stuck between the two halves).
-sum by (provider, region, capacity_type) (increase(nebula_placement_decisions_total[1h]))
-  - sum by (provider, region, capacity_type) (increase(nebula_provision_attempts_total[1h]))
-
-# End-to-end p95, apply to Running: the two legs summed.
-histogram_quantile(0.95, sum by (le) (rate(nebula_placement_wait_duration_seconds_bucket[1h])))
-  + histogram_quantile(0.95, sum by (le) (rate(nebula_instance_ready_duration_seconds_bucket[1h])))
 
 # Adapters that are not wrapping their errors (a to-do, not an incident).
 sum by (provider) (rate(nebula_provision_failures_total{reason="other"}[6h]))
@@ -465,7 +459,7 @@ sum by (capacity_type) (increase(nebula_cost_usd_total[7d]))
 # Dollars per placement, by candidate. Rising without a price change means instances are
 # being held longer per workload.
 sum by (provider, accelerator) (increase(nebula_cost_usd_total[1d]))
-  / sum by (provider, accelerator) (increase(nebula_placement_decisions_total[1d]))
+  / sum by (provider, accelerator) (increase(nebula_provision_attempts_total{result="allocated"}[1d]))
 
 # Current burn rate in USD/hour, by accelerator.
 sum by (accelerator) (rate(nebula_cost_usd_total[30m])) * 3600

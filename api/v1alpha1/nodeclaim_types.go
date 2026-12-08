@@ -139,7 +139,9 @@ type NodeClaimStatus struct {
 	// +optional
 	NodeName string `json:"nodeName,omitempty"`
 
-	// Endpoint is the reachable address (e.g. SSH host:port) once ready.
+	// Endpoint is the address the provider returned at create (Modal's connect URL), written
+	// with InstanceID because no later call may return it. Empty for a provider that returns
+	// none (AWS, kubernetes); the Pod's endpoint annotation carries every provider's.
 	// +optional
 	Endpoint string `json:"endpoint,omitempty"`
 

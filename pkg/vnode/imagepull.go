@@ -92,8 +92,8 @@ func registryAuthFromSecret(
 	s, err := client.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		// Includes NotFound. Still worth retrying when it is the only entry, which the
-		// caller's aggregate error gets for free: it stamps ConfigError and comes back, and a
-		// Secret written moments after the Pod then resolves.
+		// caller's aggregate error gets for free: Provision is retried, and a Secret written
+		// moments after the Pod then resolves.
 		return nil, fmt.Errorf("read imagePullSecret %q: %w", name, err)
 	}
 
