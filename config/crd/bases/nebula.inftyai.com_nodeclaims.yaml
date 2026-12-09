@@ -160,8 +160,7 @@ spec:
               conditions:
                 description: |-
                   Conditions are what the provider reports about the instance: Ready (see
-                  NodeClaimConditionReady). Written by the virtual node's poll loop when it changes; none
-                  until the first poll after the bind.
+                  NodeClaimConditionReady). None until the first poll after the bind.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

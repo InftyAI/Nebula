@@ -108,15 +108,16 @@ const (
 	// deleting Pod is on its way out regardless of provisioning progress. The claim
 	// self-deletes (firing the backstop) once the Pod object is fully gone.
 	NodeClaimTerminating NodeClaimPhase = "Terminating"
-	// NodeClaimTerminated: the instance ended. The virtual node's poll loop sets it, with Ready's
-	// reason saying how, and the record is frozen after; the served Pod's terminal phase follows. The claim stays
+	// NodeClaimTerminated: the instance ended. Set with Ready False, whose reason says how: by the
+	// virtual node's poll loop, or by the NodeClaim controller from a finished Pod for the endings
+	// no poll reports. The record is frozen after. The claim stays
 	// as the ledger of the ended instance until its Pod is deleted, and does NOT self-delete here.
 	NodeClaimTerminated NodeClaimPhase = "Terminated"
 )
 
 // NodeClaimConditionReady is the NodeClaim's one condition, set by the virtual node's poll loop
-// from what the provider reports; the served Pod's status is derived from it, never the other way
-// round. True once the instance is up and reachable. Its reason is otherwise the instance's state
+// from what the provider reports; the served Pod's status is derived from it. The one exception
+// is an ending no poll reports (see NodeClaimTerminated). True once the instance is up and reachable. Its reason is otherwise the instance's state
 // (Provisioning, Initializing, NotReady) or, once Phase is Terminated, how it ended: one of the
 // PodReason values ProvisionFailed, Failed, Terminated or ReadinessTimeout.
 const NodeClaimConditionReady = "Ready"
@@ -142,8 +143,7 @@ type NodeClaimStatus struct {
 	NodeName string `json:"nodeName,omitempty"`
 
 	// Conditions are what the provider reports about the instance: Ready (see
-	// NodeClaimConditionReady). Written by the virtual node's poll loop when it changes; none
-	// until the first poll after the bind.
+	// NodeClaimConditionReady). None until the first poll after the bind.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
