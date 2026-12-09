@@ -334,6 +334,46 @@ func TestProvisioner_DeletingClaimIsNotProvisioned(t *testing.T) {
 	}
 }
 
+// The claim is deleted after the Provisioner's first read, before it registers in InFlight.
+// Teardown then sees nothing in flight and looks for an instance, so a create after that point
+// would make one nothing reclaims.
+func TestProvisioner_ClaimDeletedBeforeAdmissionIsNotProvisioned(t *testing.T) {
+	prov := &fakeClaimProvisioner{}
+	inFlight := NewInFlight()
+	var tornDown bool
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).
+		WithObjects(gatedPod("p1", "default", "uid-1", "pool-a", ""), provisionClaim()).
+		WithStatusSubresource(&corev1.Pod{}, &nebulav1alpha1.NodeClaim{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, isPod := obj.(*corev1.Pod); isPod && !tornDown {
+					tornDown = true
+					if err := cl.Delete(ctx, provisionClaim()); err != nil {
+						t.Fatalf("delete claim: %v", err)
+					}
+					if inFlight.has("default-p1") {
+						t.Fatal("the claim is in flight before the Provisioner admitted it")
+					}
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	r := &ProvisionerReconciler{Client: c, Provider: "modal", Provisioner: prov, InFlight: inFlight}
+
+	if _, err := reconcileProvisioner(r); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if !tornDown {
+		t.Fatal("the Pod read never ran; the test no longer splits the first read from admission")
+	}
+	if len(prov.provision) != 0 {
+		t.Fatalf("provisioned %v after teardown found nothing in flight; the instance would leak", prov.provision)
+	}
+	if inFlight.has("default-p1") {
+		t.Fatal("a refused admission must not stay in flight")
+	}
+}
+
 func TestProvisioner_MissingClaimIsNothingToDo(t *testing.T) {
 	prov := &fakeClaimProvisioner{}
 	r, _ := newProvisioner(t, nil, prov)
@@ -349,8 +389,8 @@ func TestProvisioner_MissingClaimIsNothingToDo(t *testing.T) {
 // Overlapping calls for one claim (a cache-lagged retry) must not clear it while one still runs.
 func TestInFlight_CountsOverlappingCalls(t *testing.T) {
 	f := NewInFlight()
-	f.start("c1")
-	f.start("c1")
+	start(t, f, "c1")
+	start(t, f, "c1")
 	f.done("c1")
 	if !f.has("c1") {
 		t.Fatal("expected c1 in flight while one call remains")
@@ -361,10 +401,33 @@ func TestInFlight_CountsOverlappingCalls(t *testing.T) {
 	}
 
 	var none *InFlight
-	none.start("c1")
+	start(t, none, "c1")
 	none.done("c1")
 	if none.has("c1") {
 		t.Fatal("a nil set has nothing in flight")
+	}
+}
+
+// A claim the re-read says is going away is never registered, so teardown never waits on it.
+func TestInFlight_AdmitRefusesAReleasedClaim(t *testing.T) {
+	f := NewInFlight()
+	if ok, err := f.admit("c1", func() (bool, error) { return true, nil }); ok || err != nil {
+		t.Fatalf("admit = %v, %v; want refused", ok, err)
+	}
+	if f.has("c1") {
+		t.Fatal("a refused claim must not be in flight")
+	}
+	readErr := errors.New("cache read failed")
+	if ok, err := f.admit("c1", func() (bool, error) { return false, readErr }); ok || !errors.Is(err, readErr) {
+		t.Fatalf("admit = %v, %v; want refused with the read error", ok, err)
+	}
+}
+
+// start admits claim as a Provision whose claim is live.
+func start(t *testing.T, f *InFlight, claim string) {
+	t.Helper()
+	if ok, err := f.admit(claim, func() (bool, error) { return false, nil }); !ok || err != nil {
+		t.Fatalf("admit %s = %v, %v", claim, ok, err)
 	}
 }
 

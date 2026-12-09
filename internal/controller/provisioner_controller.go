@@ -24,6 +24,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -100,7 +101,10 @@ func (r *ProvisionerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, nil
 	}
 
-	r.InFlight.start(nc.Name)
+	admitted, err := r.InFlight.admit(nc.Name, func() (bool, error) { return r.released(ctx, &nc) })
+	if err != nil || !admitted {
+		return ctrl.Result{}, err
+	}
 	err = r.Provisioner.Provision(ctx, pod, &nc)
 	r.InFlight.done(nc.Name)
 
@@ -189,6 +193,19 @@ func landingLabels(pod *corev1.Pod, nc *nebulav1alpha1.NodeClaim) metrics.Labels
 	}
 }
 
+// released reports whether nc is gone, deleting, or replaced by a new incarnation, as the
+// shared cache has it now. Run under InFlight's lock (see InFlight.admit).
+func (r *ProvisionerReconciler) released(ctx context.Context, nc *nebulav1alpha1.NodeClaim) (bool, error) {
+	var now nebulav1alpha1.NodeClaim
+	if err := r.Get(ctx, client.ObjectKeyFromObject(nc), &now); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	return now.UID != nc.UID || !now.DeletionTimestamp.IsZero(), nil
+}
+
 // deleteClaim deletes this incarnation of the claim, so placement can make the next attempt.
 func (r *ProvisionerReconciler) deleteClaim(ctx context.Context, nc *nebulav1alpha1.NodeClaim) error {
 	return client.IgnoreNotFound(r.Delete(ctx, nc, client.Preconditions{UID: &nc.UID}))
@@ -212,6 +229,11 @@ func (r *ProvisionerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // InFlight is the set of claims with a Provision call in progress. The NodeClaim finalizer
 // waits for a claim to leave it: a gated Pod's deletion is immediate, so without the wait
 // teardown could look for the instance before the create that makes it has answered.
+//
+// A Provision registers through admit, which re-reads the claim under the same lock has takes.
+// Teardown runs only once the deletion is in the cache, so either it sees the Provision or the
+// re-read sees the deletion. That holds only while the Provisioner and the NodeClaim controller
+// share one cache.
 type InFlight struct {
 	mu sync.Mutex
 	m  map[string]int
@@ -220,13 +242,20 @@ type InFlight struct {
 // NewInFlight returns an empty set.
 func NewInFlight() *InFlight { return &InFlight{m: map[string]int{}} }
 
-func (f *InFlight) start(claim string) {
+// admit registers a Provision for claim unless released says the claim is going away. A nil
+// set tracks nothing and only checks released.
+func (f *InFlight) admit(claim string, released func() (bool, error)) (bool, error) {
 	if f == nil {
-		return
+		gone, err := released()
+		return err == nil && !gone, err
 	}
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if gone, err := released(); err != nil || gone {
+		return false, err
+	}
 	f.m[claim]++
-	f.mu.Unlock()
+	return true, nil
 }
 
 func (f *InFlight) done(claim string) {

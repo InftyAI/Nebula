@@ -635,7 +635,7 @@ func TestReconcileDelete_WaitsForAnInFlightProvision(t *testing.T) {
 	prov := &fakeProvider{name: "fake", list: []provider.Instance{{ID: "inst-1", ClaimName: "default-p1"}}}
 	r, c := newClaimReconciler(t, []client.Object{claim}, prov)
 	r.InFlight = NewInFlight()
-	r.InFlight.start("c1")
+	start(t, r.InFlight, "c1")
 
 	if res := reconcileClaim(t, r, "c1"); res.RequeueAfter != inFlightRequeue {
 		t.Fatalf("RequeueAfter = %v, want %v while in flight", res.RequeueAfter, inFlightRequeue)
