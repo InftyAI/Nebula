@@ -186,6 +186,8 @@ func (r *NodeClaimReconciler) reconcileDelete(ctx context.Context, nc *nebulav1a
 	if !controllerutil.ContainsFinalizer(nc, nebulav1alpha1.TerminateInstanceFinalizer) {
 		return ctrl.Result{}, nil // already cleaned up
 	}
+	// A Provision still answering can create the instance after the lookup below finds none,
+	// and nothing would reclaim it once the finalizer is gone (see InFlight).
 	if r.InFlight.has(nc.Name) {
 		return ctrl.Result{RequeueAfter: inFlightRequeue}, nil
 	}
