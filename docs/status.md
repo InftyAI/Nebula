@@ -55,7 +55,8 @@ Phase `Terminated` says the instance ended, and `Ready`'s reason and message say
 condition's `lastTransitionTime` records when the instance became ready, and when it stopped.
 
 Two endings have no instance report behind them, so the virtual node writes the Pod and the
-NodeClaim controller records `Terminated` from it, with `Ready=False` and the Pod's reason:
+NodeClaim controller records `Terminated` from it, with `Ready=False` and reason `Terminated`
+(the Pod keeps the specific one):
 `CreatePod` failing a bound Pod with nothing to adopt (`ProvisionFailed`), and `DeletePod`
 (`Succeeded` / `Terminated`).
 

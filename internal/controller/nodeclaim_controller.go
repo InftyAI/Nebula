@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"regexp"
 	"strconv"
 	"time"
 
@@ -341,25 +340,6 @@ func phaseFromPod(nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) nebulav1alpha1.
 	return want
 }
 
-// endedBy is the Ready condition for a claim the finished Pod ends, so it cannot keep a Ready
-// the poll loop wrote while the instance ran. The Pod's reason is free text and the CRD only
-// admits a CamelCase one, so anything else reads as Terminated rather than failing the write.
-func endedBy(pod *corev1.Pod) metav1.Condition {
-	reason := pod.Status.Reason
-	if !conditionReason.MatchString(reason) {
-		reason = nebulav1alpha1.PodReasonTerminated
-	}
-	return metav1.Condition{
-		Type:    nebulav1alpha1.NodeClaimConditionReady,
-		Status:  metav1.ConditionFalse,
-		Reason:  reason,
-		Message: pod.Status.Message,
-	}
-}
-
-// conditionReason is metav1.Condition's reason pattern, as the CRD enforces it.
-var conditionReason = regexp.MustCompile(`^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`)
-
 // markPhase reflects the served Pod into the claim's status: the phase phaseFromPod maps it
 // to, the teardown start, the price, the cost labels and the start of accrual, in one
 // idempotent write. A no-op writes nothing.
@@ -379,8 +359,13 @@ func (r *NodeClaimReconciler) markPhase(ctx context.Context, nc *nebulav1alpha1.
 	}
 	if phase != "" {
 		nc.Status.Phase = phase
+		// Or a Ready the poll loop wrote while the instance ran outlives it; the Pod keeps the
+		// specific reason.
 		if phase == nebulav1alpha1.NodeClaimTerminated {
-			meta.SetStatusCondition(&nc.Status.Conditions, endedBy(pod))
+			meta.SetStatusCondition(&nc.Status.Conditions, metav1.Condition{
+				Type: nebulav1alpha1.NodeClaimConditionReady, Status: metav1.ConditionFalse,
+				Reason: nebulav1alpha1.PodReasonTerminated,
+			})
 		}
 		changed = true
 	}

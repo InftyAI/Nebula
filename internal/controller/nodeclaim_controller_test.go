@@ -421,38 +421,33 @@ func TestReconcile_TerminalPodMarksTerminated(t *testing.T) {
 
 // The fallback ending replaces a Ready the poll loop wrote while the instance ran: CreatePod
 // failing a Pod after a restart leaves no poll to do it, and a stale True would satisfy
-// kubectl wait on a dead instance. An ending the poll loop recorded stays as it wrote it.
+// kubectl wait on a dead instance. An ending the poll loop recorded keeps its reason.
 func TestReconcile_TerminalPodEndsTheReadyCondition(t *testing.T) {
 	ready := func(status metav1.ConditionStatus, reason string) []metav1.Condition {
 		return []metav1.Condition{{Type: nebulav1alpha1.NodeClaimConditionReady, Status: status, Reason: reason,
 			LastTransitionTime: metav1.Now()}}
 	}
 	for name, tc := range map[string]struct {
-		phase              nebulav1alpha1.NodeClaimPhase
-		conditions         []metav1.Condition
-		podReason, wantWhy string
+		phase      nebulav1alpha1.NodeClaimPhase
+		conditions []metav1.Condition
+		wantWhy    string
 	}{
 		"ready claim, failed by CreatePod": {
 			phase: nebulav1alpha1.NodeClaimAllocated, conditions: ready(metav1.ConditionTrue, "Running"),
-			podReason: nebulav1alpha1.PodReasonProvisionFailed, wantWhy: nebulav1alpha1.PodReasonProvisionFailed,
+			wantWhy: nebulav1alpha1.PodReasonTerminated,
 		},
 		"claim with no conditions": {
-			phase: nebulav1alpha1.NodeClaimAllocated, podReason: nebulav1alpha1.PodReasonProvisionFailed,
-			wantWhy: nebulav1alpha1.PodReasonProvisionFailed,
-		},
-		"a reason the CRD would reject": {
-			phase: nebulav1alpha1.NodeClaimAllocated, conditions: ready(metav1.ConditionTrue, "Running"),
-			podReason: "not a reason!", wantWhy: nebulav1alpha1.PodReasonTerminated,
+			phase: nebulav1alpha1.NodeClaimAllocated, wantWhy: nebulav1alpha1.PodReasonTerminated,
 		},
 		"ending the poll loop recorded": {
 			phase:      nebulav1alpha1.NodeClaimTerminated,
 			conditions: ready(metav1.ConditionFalse, nebulav1alpha1.PodReasonReadinessTimeout),
-			podReason:  nebulav1alpha1.PodReasonFailed, wantWhy: nebulav1alpha1.PodReasonReadinessTimeout,
+			wantWhy:    nebulav1alpha1.PodReasonReadinessTimeout,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			pod := newPod("p1", "default", "uid-1", corev1.PodFailed)
-			pod.Status.Reason, pod.Status.Message = tc.podReason, "it ended"
+			pod.Status.Reason = nebulav1alpha1.PodReasonProvisionFailed
 			claim := newClaim("c1", "p1", "default", "uid-1", "fake")
 			claim.Status.Phase, claim.Status.Conditions = tc.phase, tc.conditions
 			r, c := newClaimReconciler(t, []client.Object{pod, claim}, &fakeProvider{name: "fake"})
