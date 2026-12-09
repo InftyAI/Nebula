@@ -114,9 +114,8 @@ type Watcher struct {
 	// Log matches supervise's, so cmd passes the same function to both. Nil is silent.
 	Log func(msg string, keysAndValues ...any)
 
-	// events serializes ensure and forget across the two informers; mu guards shipped alone.
+	// events serializes ensure and forget across the two informers, and guards shipped.
 	events sync.Mutex
-	mu     sync.Mutex
 
 	// shipped is the instance each Pod was last started for, keyed namespace/name because instance Pod
 	// names repeat across the one-namespace-per-org layout.
@@ -290,9 +289,8 @@ type shippedEntry struct {
 
 // replace records the instance now on this Pod and returns the one it displaced, if there was one.
 // An entry of another UID is a previous incarnation's, whose instance is displaced just the same.
+// Caller holds events.
 func (w *Watcher) replace(key string, uid types.UID, ref supervise.Ref) (supervise.Ref, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.shipped == nil {
 		w.shipped = map[string]shippedEntry{}
 	}
@@ -304,10 +302,8 @@ func (w *Watcher) replace(key string, uid types.UID, ref supervise.Ref) (supervi
 }
 
 // drop stops tracking the Pod, returning the instance it was started for. Only that incarnation's:
-// an entry of another UID belongs to the Pod that replaced it.
+// an entry of another UID belongs to the Pod that replaced it. Caller holds events.
 func (w *Watcher) drop(key string, uid types.UID) supervise.Ref {
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	s, ok := w.shipped[key]
 	if !ok || s.uid != uid {
 		return supervise.Ref{}
