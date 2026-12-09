@@ -90,7 +90,7 @@ type NodeClaimReconciler struct {
 }
 
 // inFlightRequeue is how soon teardown looks again at a claim still being provisioned.
-const inFlightRequeue = 2 * time.Second
+const inFlightRequeue = 1 * time.Second
 
 // +kubebuilder:rbac:groups=nebula.inftyai.com,resources=nodeclaims,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=nebula.inftyai.com,resources=nodeclaims/status,verbs=get;update;patch
