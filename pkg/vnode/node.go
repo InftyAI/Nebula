@@ -18,6 +18,7 @@ package vnode
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -30,10 +31,13 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
+	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
 	"github.com/InftyAI/Nebula/pkg/provider"
@@ -109,6 +113,7 @@ func NodeName(providerName string) string {
 // input that is not the workload's own shape is resolved from cluster state at provision
 // time rather than from the Pod (see Handler.poolFor and Handler.claimFor).
 // +kubebuilder:rbac:groups=nebula.inftyai.com,resources=nodepools;nodeclaims,verbs=get;list;watch
+// +kubebuilder:rbac:groups=nebula.inftyai.com,resources=nodeclaims/status,verbs=get;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;create;update;patch;delete
@@ -130,13 +135,21 @@ type Runner struct {
 	prov      provider.Provider
 	client    kubernetes.Interface
 	blocklist Blocklister
-	cluster   ClusterReader
+	cluster   Cluster
 	nodeName  string
 
 	// kubelet is the shared endpoint serving `kubectl logs` for every node. Nil is
 	// supported: the node then advertises no address, so the API server reports "node does
 	// not have an address" instead of hanging on a port nothing serves.
 	kubelet *KubeletServer
+
+	// Built before Start, because the Provisioner calls the handler while the Pod is still
+	// gated, and the handler resolves env from these informers. Start starts them.
+	handler    *Handler
+	scmFactory informers.SharedInformerFactory
+	svcFactory informers.SharedInformerFactory
+	events     record.EventBroadcaster
+	recorder   record.EventRecorder
 }
 
 // NewRunner builds the virtual-node runner for one provider. blocklist (Provision
@@ -145,17 +158,61 @@ type Runner struct {
 // the Pod, so a nil one leaves this node unable to provision at all (see Handler.poolFor).
 func NewRunner(
 	prov provider.Provider, client kubernetes.Interface, blocklist Blocklister,
-	kubelet *KubeletServer, cluster ClusterReader,
+	kubelet *KubeletServer, cluster Cluster,
 ) *Runner {
-	return &Runner{
+	r := &Runner{
 		prov:      prov,
 		client:    client,
 		blocklist: blocklist,
 		cluster:   cluster,
 		nodeName:  NodeName(prov.Name()),
 		kubelet:   kubelet,
+		// Cluster-wide, for the Secret and ConfigMap references a Pod's env resolves.
+		scmFactory: informers.NewSharedInformerFactoryWithOptions(client, informerResync),
+		// Services come from their own factory; see noServiceLinksFactory.
+		svcFactory: noServiceLinksFactory(client),
+		events:     record.NewBroadcaster(),
 	}
+	r.recorder = r.events.NewRecorder(scheme.Scheme, corev1.EventSource{Component: r.nodeName + "/pod-controller"})
+
+	secrets := r.scmFactory.Core().V1().Secrets()
+	configMaps := r.scmFactory.Core().V1().ConfigMaps()
+	services := r.svcFactory.Core().V1().Services()
+	r.handler = NewHandler(prov, client, blocklist, cluster)
+	r.handler.env = listerResources{
+		secrets: secrets.Lister(), configMaps: configMaps.Lister(), services: services.Lister(),
+	}
+	r.handler.recorder = r.recorder
+	return r
 }
+
+// Handler is this node's handler, which the Provisioner provisions through.
+func (r *Runner) Handler() *Handler { return r.handler }
+
+// EnvCaches is a source that enqueues nothing and syncs with the informers the handler resolves
+// env from. The Provisioner watches it so its workers start only once they have synced: before,
+// a lister reads every object as absent, which turns a missing OPTIONAL reference into a
+// silently skipped variable.
+func (r *Runner) EnvCaches() source.SyncingSource {
+	core, svc := r.scmFactory.Core().V1(), r.svcFactory.Core().V1()
+	return cachesSynced{core.Secrets().Informer().HasSynced, core.ConfigMaps().Informer().HasSynced,
+		svc.Services().Informer().HasSynced}
+}
+
+type cachesSynced []toolscache.InformerSynced
+
+func (cachesSynced) Start(context.Context, workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+	return nil
+}
+
+func (c cachesSynced) WaitForSync(ctx context.Context) error {
+	if !toolscache.WaitForCacheSync(ctx.Done(), c...) {
+		return errors.New("the Secret, ConfigMap and Service caches did not sync")
+	}
+	return nil
+}
+
+func (cachesSynced) String() string { return "env caches" }
 
 var _ manager.Runnable = (*Runner)(nil)
 
@@ -164,7 +221,8 @@ var _ manager.Runnable = (*Runner)(nil)
 func (r *Runner) Start(ctx context.Context) error {
 	log := logf.FromContext(ctx).WithValues("virtualNode", r.nodeName, "provider", r.prov.Name())
 
-	handler := NewHandler(r.prov, r.client, r.blocklist, r.cluster)
+	handler := r.handler
+	handler.startedAt = time.Now()
 	nodeSpec := nodeSpec(r.nodeName, r.prov.Name(), r.prov.Capabilities().MaxDiskGiBPerPod)
 
 	// Register on the endpoint AND advertise it, so the API server can proxy `kubectl
@@ -184,12 +242,7 @@ func (r *Runner) Start(ctx context.Context) error {
 			o.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", r.nodeName).String()
 		}),
 	)
-	// Cluster-wide factory for the config/secret informers the pod controller needs
-	// to resolve pod references.
-	scmFactory := informers.NewSharedInformerFactoryWithOptions(r.client, informerResync)
-
-	// Services come from their own factory; see noServiceLinksFactory.
-	svcFactory := noServiceLinksFactory(r.client)
+	scmFactory, svcFactory := r.scmFactory, r.svcFactory
 
 	podInformer := podFactory.Core().V1().Pods()
 	secretInformer := scmFactory.Core().V1().Secrets()
@@ -205,17 +258,18 @@ func (r *Runner) Start(ctx context.Context) error {
 		}
 	}
 
-	eb := record.NewBroadcaster()
-	recorder := eb.NewRecorder(scheme.Scheme, corev1.EventSource{Component: r.nodeName + "/pod-controller"})
-
+	eb := r.events
 	pc, err := vknode.NewPodController(vknode.PodControllerConfig{
 		PodClient:         statusPods{r.client.CoreV1()},
-		EventRecorder:     recorder,
+		EventRecorder:     r.recorder,
 		Provider:          handler,
 		PodInformer:       podInformer,
 		SecretInformer:    secretInformer,
 		ConfigMapInformer: configMapInformer,
 		ServiceInformer:   serviceInformer,
+		// The Provisioner resolved the env before Provision. After bind this node only adopts,
+		// so a second pass could only fail a Pod whose instance is already running.
+		SkipDownwardAPIResolution: true,
 		// All three set EXPLICITLY, because a nil one silently gets a 10 items/s bucket
 		// (see podQueueRateLimiter). Each gets its own limiter so the three cannot starve
 		// each other: work arrives here from Kubernetes, status arrives from the provider,
@@ -305,15 +359,15 @@ const noSuchServiceName = "nebula.no-service-links"
 // noServiceLinksFactory is the Services source the pod controller gets, and its lister is empty
 // by construction.
 //
-// The pod controller populates each container's env before calling CreatePod, and part of what it
-// populates is kubelet's service links: ~8 vars per Service in the Pod's namespace, plus
+// Provision resolves each container's env from these listers (see Handler.resolveEnv), and part
+// of what it resolves is kubelet's service links: ~8 vars per Service in the Pod's namespace, plus
 // default/kubernetes whatever enableServiceLinks says. Every one of them is a ClusterIP an
 // off-cluster instance cannot route to, so all they do is hand a third party the cluster's
 // internal topology and hand the workload an address that black-holes. An empty service lister is
 // how that is turned off — enableServiceLinks cannot, since the master service ignores it.
 //
 // A separate factory because the selector would otherwise narrow the Secret and ConfigMap
-// informers too, and those must be real: a missing MANDATORY reference fails CreatePod.
+// informers too, and those must be real: a missing MANDATORY reference holds the Pod gated.
 func noServiceLinksFactory(client kubernetes.Interface) informers.SharedInformerFactory {
 	return informers.NewSharedInformerFactoryWithOptions(
 		client, informerResync,

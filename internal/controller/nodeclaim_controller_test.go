@@ -24,6 +24,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -191,15 +192,6 @@ func newPod(name, ns, uid string, phase corev1.PodPhase) *corev1.Pod {
 	}
 }
 
-// withInstanceID stamps the annotation the virtual kubelet writes once Provision returns,
-// which is where the claim controller reads the id from (see recordInstanceID).
-func withInstanceID(pod *corev1.Pod, id string) {
-	if pod.Annotations == nil {
-		pod.Annotations = map[string]string{}
-	}
-	pod.Annotations[nebulav1alpha1.InstanceIDAnnotation] = id
-}
-
 // newClaim builds a steady-state claim: it already carries the terminate
 // finalizer, since the normal reconcile adds that before doing anything else.
 // Use newClaimNoFinalizer to exercise the finalizer-addition path itself.
@@ -258,69 +250,71 @@ func TestReconcile_AddsFinalizerBeforePlacing(t *testing.T) {
 	}
 }
 
-func TestReconcile_MarksBoundWhenPodPresent(t *testing.T) {
-	// With the finalizer already present and the served Pod alive, the claim is
-	// marked Allocated (the durable guard) and nothing is torn down.
+func TestReconcile_RunningPodDoesNotInferAllocated(t *testing.T) {
+	// The Pod says only that the claim was seen; the instance is the provider's to report. A
+	// stale instance-id annotation from an older release is never read into the claim.
 	pod := newPod("p1", "default", "uid-1", corev1.PodRunning)
+	pod.Annotations = map[string]string{"nebula.inftyai.com/instance-id": "someone-elses"}
 	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
 	r, c := newClaimReconciler(t, []client.Object{pod, claim})
 
 	reconcileClaim(t, r, "c1")
 
 	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
-		t.Fatalf("expected phase Allocated, got %q", got.Status.Phase)
+	if got.Status.Phase != nebulav1alpha1.NodeClaimProvisioning {
+		t.Fatalf("expected phase Provisioning, got %q", got.Status.Phase)
+	}
+	if got.Status.InstanceID != "" {
+		t.Fatalf("status.instanceID %q was read off the Pod", got.Status.InstanceID)
 	}
 	if !got.DeletionTimestamp.IsZero() {
 		t.Fatal("must not delete a claim whose Pod is present")
 	}
 }
 
-func TestReconcile_PendingPodDoesNotMarkBound(t *testing.T) {
-	// A served Pod that exists but is still provisioning (PodPending) must NOT
-	// flip the claim to Allocated — Allocated is the teardown guard, earned only once the
-	// instance is actually running. The instance id is still captured early.
-	pod := newPod("p1", "default", "uid-1", corev1.PodPending)
-	withInstanceID(pod, "inst-1")
-	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
-	r, c := newClaimReconciler(t, []client.Object{pod, claim})
-
-	reconcileClaim(t, r, "c1")
-
-	got := getClaim(t, c, "c1")
-	if got.Status.Phase == nebulav1alpha1.NodeClaimAllocated {
-		t.Fatal("must not mark Allocated while the Pod is still provisioning")
+func TestReconcile_PhaseOnlyMovesForward(t *testing.T) {
+	// The virtual kubelet and this controller both write the phase; neither may undo the other.
+	cases := map[string]struct {
+		have nebulav1alpha1.NodeClaimPhase
+		pod  func(*corev1.Pod)
+		want nebulav1alpha1.NodeClaimPhase
+	}{
+		"Allocated holds while the Pod runs": {
+			have: nebulav1alpha1.NodeClaimAllocated, want: nebulav1alpha1.NodeClaimAllocated,
+		},
+		"Allocated moves to Terminating on deletion": {
+			have: nebulav1alpha1.NodeClaimAllocated, want: nebulav1alpha1.NodeClaimTerminating,
+			pod: func(p *corev1.Pod) {
+				now := metav1.Now()
+				p.DeletionTimestamp = &now
+				p.Finalizers = []string{"test.nebula.inftyai.com/hold"}
+			},
+		},
+		"Terminated never returns to Terminating": {
+			have: nebulav1alpha1.NodeClaimTerminated, want: nebulav1alpha1.NodeClaimTerminated,
+			pod: func(p *corev1.Pod) {
+				now := metav1.Now()
+				p.DeletionTimestamp = &now
+				p.Finalizers = []string{"test.nebula.inftyai.com/hold"}
+			},
+		},
 	}
-	if got.Status.Phase != nebulav1alpha1.NodeClaimProvisioning {
-		t.Fatalf("expected phase Provisioning, got %q", got.Status.Phase)
-	}
-	if got.Status.InstanceID != "inst-1" {
-		t.Fatalf("expected instance id captured early, got %q", got.Status.InstanceID)
-	}
-}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			pod := newPod("p1", "default", "uid-1", corev1.PodRunning)
+			if tc.pod != nil {
+				tc.pod(pod)
+			}
+			claim := newClaim("c1", "p1", "default", "uid-1", "fake")
+			claim.Status.Phase = tc.have
+			r, c := newClaimReconciler(t, []client.Object{pod, claim})
 
-func TestReconcile_BootingPodEarnsBound(t *testing.T) {
-	// A served Pod that is Pending with reason Initializing means the instance EXISTS
-	// and is booting (e.g. EC2 running but <2/2 checks, or a Modal sandbox whose
-	// readiness probe has not passed). vnode stamps that reason only for an instance
-	// it observed in the provider's List, so it is positive evidence of existence —
-	// and existence, not readiness, is what the claim tracks. It must earn Allocated: the
-	// box is real and billable, so if its Pod later vanishes it has to be reclaimed
-	// immediately rather than waiting out the grace window.
-	pod := newPod("p1", "default", "uid-1", corev1.PodPending)
-	pod.Status.Reason = podReasonInitializing
-	withInstanceID(pod, "inst-1")
-	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
-	r, c := newClaimReconciler(t, []client.Object{pod, claim})
+			reconcileClaim(t, r, "c1")
 
-	reconcileClaim(t, r, "c1")
-
-	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
-		t.Fatalf("expected phase Allocated for a booting instance, got %q", got.Status.Phase)
-	}
-	if got.Status.InstanceID != "inst-1" {
-		t.Fatalf("expected instance id captured, got %q", got.Status.InstanceID)
+			if got := getClaim(t, c, "c1").Status.Phase; got != tc.want {
+				t.Fatalf("phase %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -354,7 +348,7 @@ func TestReconcile_AllocatedClaimDoesNotDowngradeOnStatusFlap(t *testing.T) {
 	// teardown guard, and losing it would make a later disappearance read as cache
 	// lag and skip teardown. The phase holds at Allocated.
 	pod := newPod("p1", "default", "uid-1", corev1.PodPending)
-	pod.Status.Reason = podReasonInitializing
+	pod.Status.Reason = nebulav1alpha1.PodReasonInitializing
 	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
 	claim.Status.Phase = nebulav1alpha1.NodeClaimAllocated
 	prov := &fakeProvider{
@@ -403,27 +397,6 @@ func TestReconcile_MigratesDeprecatedBoundClaim(t *testing.T) {
 	}
 }
 
-func TestReconcile_RecordsInstanceIDOnAllocated(t *testing.T) {
-	// When the served Pod is running, the claim is marked Allocated AND its
-	// status.InstanceID is copied off the Pod annotation VK stamped, so the teardown
-	// backstop can reclaim the instance even if VK forgets the id. No provider is
-	// registered here on purpose: the id must come from the Pod, not from a List.
-	pod := newPod("p1", "default", "uid-1", corev1.PodRunning)
-	withInstanceID(pod, "inst-1")
-	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
-	r, c := newClaimReconciler(t, []client.Object{pod, claim})
-
-	reconcileClaim(t, r, "c1")
-
-	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
-		t.Fatalf("expected phase Allocated, got %q", got.Status.Phase)
-	}
-	if got.Status.InstanceID != "inst-1" {
-		t.Fatalf("expected status.InstanceID recorded as inst-1, got %q", got.Status.InstanceID)
-	}
-}
-
 func TestReconcile_TerminalPodMarksTerminated(t *testing.T) {
 	// A served Pod that has reached a terminal phase (VK reports the external
 	// instance gone) must move the claim to Terminated rather than wedge it at
@@ -443,6 +416,52 @@ func TestReconcile_TerminalPodMarksTerminated(t *testing.T) {
 	}
 	if !got.DeletionTimestamp.IsZero() {
 		t.Fatal("must not delete a Terminated claim whose Pod still exists")
+	}
+}
+
+// The fallback ending replaces a Ready the poll loop wrote while the instance ran: CreatePod
+// failing a Pod after a restart leaves no poll to do it, and a stale True would satisfy
+// kubectl wait on a dead instance. An ending the poll loop recorded keeps its reason.
+func TestReconcile_TerminalPodEndsTheReadyCondition(t *testing.T) {
+	ready := func(status metav1.ConditionStatus, reason string) []metav1.Condition {
+		return []metav1.Condition{{Type: nebulav1alpha1.NodeClaimConditionReady, Status: status, Reason: reason,
+			LastTransitionTime: metav1.Now()}}
+	}
+	for name, tc := range map[string]struct {
+		phase      nebulav1alpha1.NodeClaimPhase
+		conditions []metav1.Condition
+		wantWhy    string
+	}{
+		"ready claim, failed by CreatePod": {
+			phase: nebulav1alpha1.NodeClaimAllocated, conditions: ready(metav1.ConditionTrue, "Running"),
+			wantWhy: nebulav1alpha1.PodReasonTerminated,
+		},
+		"claim with no conditions": {
+			phase: nebulav1alpha1.NodeClaimAllocated, wantWhy: nebulav1alpha1.PodReasonTerminated,
+		},
+		"ending the poll loop recorded": {
+			phase:      nebulav1alpha1.NodeClaimTerminated,
+			conditions: ready(metav1.ConditionFalse, nebulav1alpha1.PodReasonReadinessTimeout),
+			wantWhy:    nebulav1alpha1.PodReasonReadinessTimeout,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := newPod("p1", "default", "uid-1", corev1.PodFailed)
+			pod.Status.Reason = nebulav1alpha1.PodReasonProvisionFailed
+			claim := newClaim("c1", "p1", "default", "uid-1", "fake")
+			claim.Status.Phase, claim.Status.Conditions = tc.phase, tc.conditions
+			r, c := newClaimReconciler(t, []client.Object{pod, claim}, &fakeProvider{name: "fake"})
+
+			reconcileClaim(t, r, "c1")
+
+			got := getClaim(t, c, "c1")
+			cond := meta.FindStatusCondition(got.Status.Conditions, nebulav1alpha1.NodeClaimConditionReady)
+			if got.Status.Phase != nebulav1alpha1.NodeClaimTerminated || cond == nil ||
+				cond.Status != metav1.ConditionFalse || cond.Reason != tc.wantWhy {
+				t.Fatalf("phase %q, Ready %+v; want Terminated, Ready False with reason %s",
+					got.Status.Phase, cond, tc.wantWhy)
+			}
+		})
 	}
 }
 
@@ -652,6 +671,37 @@ func TestReconcileDelete_ListErrorRetries(t *testing.T) {
 	}
 	if !claimExists(t, c, "c1") {
 		t.Fatal("must not release the finalizer while teardown is unresolved")
+	}
+}
+
+// Teardown must not look for the instance while its create may still be answering: it would
+// find nothing, drop the finalizer, and leak what the create then makes.
+func TestReconcileDelete_WaitsForAnInFlightProvision(t *testing.T) {
+	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
+	deleteClaim(t, claim)
+	prov := &fakeProvider{name: "fake", list: []provider.Instance{{ID: "inst-1", ClaimName: "default-p1"}}}
+	r, c := newClaimReconciler(t, []client.Object{claim}, prov)
+	r.InFlight = NewInFlight()
+	start(t, r.InFlight, "c1")
+
+	if res := reconcileClaim(t, r, "c1"); res.RequeueAfter != inFlightRequeue {
+		t.Fatalf("RequeueAfter = %v, want %v while in flight", res.RequeueAfter, inFlightRequeue)
+	}
+	if len(prov.terminated) != 0 || len(prov.findRegions) != 0 {
+		t.Fatalf("teardown reached the provider while in flight: terminated %v, lookups %d",
+			prov.terminated, len(prov.findRegions))
+	}
+	if !hasFinalizer(getClaim(t, c, "c1")) {
+		t.Fatal("expected the finalizer kept while in flight")
+	}
+
+	r.InFlight.done("c1")
+	reconcileClaim(t, r, "c1")
+	if len(prov.terminated) != 1 || prov.terminated[0] != "inst-1" {
+		t.Fatalf("expected Terminate(inst-1) once the Provision answered, got %v", prov.terminated)
+	}
+	if claimExists(t, c, "c1") {
+		t.Fatal("expected the claim gone after teardown")
 	}
 }
 

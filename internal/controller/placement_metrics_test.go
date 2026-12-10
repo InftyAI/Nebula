@@ -17,8 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"testing"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -273,65 +273,52 @@ func TestPlacement_UnresolvedPoolNameNeverBecomesALabel(t *testing.T) {
 	}
 }
 
-// A placed Pod is counted on the candidate it actually landed on, and its wait is
-// measured from POD CREATION — not from the reconcile that placed it. The distinction is
-// the whole value of the metric: a Pod that sat gated for two minutes waiting out a
-// failover block must report two minutes, not the microseconds the final pass took.
-func TestPlacement_RecordsDecisionAndWaitFromPodCreation(t *testing.T) {
-	landed := decisionLabels("p1", nebulav1alpha1.CapacityOnDemand, "", "H100")
-	beforeCount := counterVal(t, metrics.PlacementDecisions, landed)
-	beforeSamples, beforeSum := histStats(t, metrics.PlacementWaitDuration, landed)
-
-	pod := gatedPod("m1", "default", "uid-m1", "pool", "H100")
-	pod.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Minute))
-	pool := poolWith("pool", []nebulav1alpha1.CapacityType{nebulav1alpha1.CapacityOnDemand}, "p1")
-	r, _ := newPlacementReconciler(t, []client.Object{pod, pool}, &fakeProvider{name: "p1"})
-	reconcilePod(t, r, "default", "m1")
-
-	if got := counterVal(t, metrics.PlacementDecisions, landed) - beforeCount; got != 1 {
-		t.Fatalf("decisions delta = %v, want 1", got)
-	}
-	samples, sum := histStats(t, metrics.PlacementWaitDuration, landed)
-	if got := samples - beforeSamples; got != 1 {
-		t.Fatalf("wait observations delta = %d, want 1", got)
-	}
-	// Two minutes of gated time, minus nothing: anything near zero means the clock
-	// started at the reconcile instead of at the Pod.
-	if got := sum - beforeSum; got < 100 {
-		t.Fatalf("observed wait = %vs, want >= 100s (measured from Pod creation)", got)
-	}
-}
-
-// The tier a Pod LANDS on is the cost question, so the decision must be filed against
-// the fallback actually used — not the tier the pool asked for first. A fleet sliding
-// from Spot to OnDemand is a cost regression with no error anywhere; this series and the
-// skip counter that explains it are the only signals.
-func TestPlacement_DecisionRecordsTheFallbackTierActuallyUsed(t *testing.T) {
-	spot := decisionLabels("p1", nebulav1alpha1.CapacitySpot, "", "H100")
-	onDemand := decisionLabels("p1", nebulav1alpha1.CapacityOnDemand, "", "H100")
+// The tier a Pod LANDS on is the cost question, so the claim must carry the fallback actually
+// used, not the tier the pool asked for first: it is what the decision is filed under once the
+// gate comes off (see TestProvisioner_UngateRecordsTheDecision).
+func TestPlacement_ClaimRecordsTheFallbackTierActuallyUsed(t *testing.T) {
 	blockedSkip := skipLabels("p1", nebulav1alpha1.CapacitySpot, "", metrics.SkipBlocked)
-	beforeSpot := counterVal(t, metrics.PlacementDecisions, spot)
-	beforeOnDemand := counterVal(t, metrics.PlacementDecisions, onDemand)
 	beforeSkip := counterVal(t, metrics.CandidateSkips, blockedSkip)
 
 	pod := gatedPod("m2", "default", "uid-m2", "pool", "H100")
 	pool := poolWith("pool", []nebulav1alpha1.CapacityType{
 		nebulav1alpha1.CapacitySpot, nebulav1alpha1.CapacityOnDemand,
 	}, "p1")
-	r, _ := newPlacementReconciler(t, []client.Object{pod, pool}, &fakeProvider{name: "p1", spot: true})
+	r, c := newPlacementReconciler(t, []client.Object{pod, pool}, &fakeProvider{name: "p1", spot: true})
 	r.Blocklist = &fakeBlocklist{blocked: []failover.Candidate{
 		{Provider: "p1", CapacityType: nebulav1alpha1.CapacitySpot},
 	}}
 	reconcilePod(t, r, "default", "m2")
 
-	if got := counterVal(t, metrics.PlacementDecisions, onDemand) - beforeOnDemand; got != 1 {
-		t.Fatalf("OnDemand decisions delta = %v, want 1", got)
+	var nc nebulav1alpha1.NodeClaim
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "default-m2"}, &nc); err != nil {
+		t.Fatalf("get claim: %v", err)
 	}
-	if got := counterVal(t, metrics.PlacementDecisions, spot) - beforeSpot; got != 0 {
-		t.Fatalf("Spot decisions delta = %v, want 0 (Spot was blocked)", got)
+	if nc.Spec.CapacityType != nebulav1alpha1.CapacityOnDemand {
+		t.Fatalf("claim tier = %q, want OnDemand (Spot was blocked)", nc.Spec.CapacityType)
 	}
 	// And the skip counter is what explains the fallback after the fact.
 	if got := counterVal(t, metrics.CandidateSkips, blockedSkip) - beforeSkip; got != 1 {
 		t.Fatalf("blocked Spot skips delta = %v, want 1", got)
+	}
+}
+
+// Creating a claim is not a landing: the attempt may still be refused, so placement observes
+// no wait.
+func TestPlacement_CreatingAClaimRecordsNoDecision(t *testing.T) {
+	landed := decisionLabels("p1", nebulav1alpha1.CapacityOnDemand, "", "H100")
+	beforeSamples, _ := histStats(t, metrics.PlacementWaitDuration, landed)
+
+	pod := gatedPod("m3", "default", "uid-m3", "pool", "H100")
+	pool := poolWith("pool", []nebulav1alpha1.CapacityType{nebulav1alpha1.CapacityOnDemand}, "p1")
+	r, c := newPlacementReconciler(t, []client.Object{pod, pool}, &fakeProvider{name: "p1"})
+	reconcilePod(t, r, "default", "m3")
+
+	var nc nebulav1alpha1.NodeClaim
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "default-m3"}, &nc); err != nil {
+		t.Fatalf("expected the claim created: %v", err)
+	}
+	if samples, _ := histStats(t, metrics.PlacementWaitDuration, landed); samples != beforeSamples {
+		t.Fatalf("decisions delta = %d, want 0", samples-beforeSamples)
 	}
 }

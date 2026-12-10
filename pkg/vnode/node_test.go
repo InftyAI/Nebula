@@ -24,20 +24,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/virtual-kubelet/virtual-kubelet/errdefs"
-	vknode "github.com/virtual-kubelet/virtual-kubelet/node"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
-// Nothing here can be tested against a fake clientset: the emptiness of the service informer is
+// Provision resolves env from the Runner's informers, so that is where service links must not
+// come from. Nothing here can be tested against a fake clientset: the emptiness of the service informer is
 // the API server honouring a field selector, and the fake tracker ignores field selectors — a
 // fake-backed test would report the opposite of production.
 func TestServiceLinksNeverReachTheProvider(t *testing.T) {
@@ -67,28 +65,22 @@ func TestServiceLinksNeverReachTheProvider(t *testing.T) {
 	t.Logf("naming a Service %q: %v", noSuchServiceName, err)
 
 	// Two wirings, ours and the one that used to be here. The second is the control: without it
-	// this test would also pass on a pod controller that populated no environment at all.
+	// this test would also pass on a resolver that populated no environment at all.
 	for _, tc := range []struct {
 		name      string
-		node      string
-		factory   func(kubernetes.Interface) informers.SharedInformerFactory
+		handler   func(kubernetes.Interface) (*Handler, []informers.SharedInformerFactory)
 		wantLinks bool
 	}{
-		{"ours", "nebula-test-ours", noServiceLinksFactory, false},
-		{
-			"a cluster-wide service informer", "nebula-test-clusterwide",
-			func(c kubernetes.Interface) informers.SharedInformerFactory {
-				return informers.NewSharedInformerFactory(c, informerResync)
-			},
-			true,
-		},
+		{"ours", runnerHandler, false},
+		{"a cluster-wide service informer", clusterWideServicesHandler, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env := envSeenByProvider(t, ctx, client, tc.node, tc.factory)
+			h, factories := tc.handler(client)
+			env := envResolvedForProvision(t, ctx, h, factories...)
 
 			// The Pod's own variable, and the proof that env population ran at all.
 			if env["MY_OWN"] != "mine" {
-				t.Fatalf("the provider saw env %v, want the Pod's own MY_OWN", env)
+				t.Fatalf("the provider would see env %v, want the Pod's own MY_OWN", env)
 			}
 			var links []string
 			for name := range env {
@@ -103,7 +95,7 @@ func TestServiceLinksNeverReachTheProvider(t *testing.T) {
 				t.Fatalf("no service links in %v: the control case must show what ours suppresses", env)
 			}
 			if !tc.wantLinks && len(links) > 0 {
-				t.Errorf("the provider was handed service links %v", links)
+				t.Errorf("the provider would be handed service links %v", links)
 			}
 			// The master service is the half enableServiceLinks=false cannot reach, so it gets
 			// its own assertion rather than riding on the suffix match above.
@@ -114,113 +106,52 @@ func TestServiceLinksNeverReachTheProvider(t *testing.T) {
 	}
 }
 
-// envSeenByProvider runs a pod controller wired like Runner.Start, with the given Services source,
-// and returns the environment of the one container in the Pod it hands to the provider. Everything
-// but the Services source is production's own wiring, since that is what the assertion is about.
-func envSeenByProvider(
-	t *testing.T, ctx context.Context, client kubernetes.Interface, nodeName string,
-	svcFactoryFor func(kubernetes.Interface) informers.SharedInformerFactory,
+// runnerHandler is production's wiring, from NewRunner.
+func runnerHandler(client kubernetes.Interface) (*Handler, []informers.SharedInformerFactory) {
+	r := NewRunner(&fakeProvider{}, client, nil, nil, nil)
+	return r.Handler(), []informers.SharedInformerFactory{r.scmFactory, r.svcFactory}
+}
+
+// clusterWideServicesHandler is NewRunner's wiring with an unfiltered Services source.
+func clusterWideServicesHandler(client kubernetes.Interface) (*Handler, []informers.SharedInformerFactory) {
+	factory := informers.NewSharedInformerFactory(client, informerResync)
+	core := factory.Core().V1()
+	secrets, configMaps, services := core.Secrets(), core.ConfigMaps(), core.Services()
+	h := NewHandler(&fakeProvider{}, client, nil, nil)
+	h.env = listerResources{secrets: secrets.Lister(), configMaps: configMaps.Lister(), services: services.Lister()}
+	h.recorder = record.NewFakeRecorder(100)
+	return h, []informers.SharedInformerFactory{factory}
+}
+
+// envResolvedForProvision starts h's informers and returns the environment Provision would hand
+// the provider for a Pod in the sandbox Service's namespace.
+func envResolvedForProvision(
+	t *testing.T, ctx context.Context, h *Handler, factories ...informers.SharedInformerFactory,
 ) map[string]string {
 	t.Helper()
-
-	podFactory := informers.NewSharedInformerFactoryWithOptions(
-		client, informerResync,
-		informers.WithTweakListOptions(func(o *metav1.ListOptions) {
-			o.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", nodeName).String()
-		}),
-	)
-	scmFactory := informers.NewSharedInformerFactoryWithOptions(client, informerResync)
-	svcFactory := svcFactoryFor(client)
-
-	prov := &capturingProvider{pods: make(chan *corev1.Pod, 1)}
-	eb := record.NewBroadcaster()
-	defer eb.Shutdown()
-	pc, err := vknode.NewPodController(vknode.PodControllerConfig{
-		PodClient:         client.CoreV1(),
-		EventRecorder:     eb.NewRecorder(scheme.Scheme, corev1.EventSource{Component: nodeName}),
-		Provider:          prov,
-		PodInformer:       podFactory.Core().V1().Pods(),
-		SecretInformer:    scmFactory.Core().V1().Secrets(),
-		ConfigMapInformer: scmFactory.Core().V1().ConfigMaps(),
-		ServiceInformer:   svcFactory.Core().V1().Services(),
-	})
-	if err != nil {
-		t.Fatalf("build the pod controller: %v", err)
+	for _, f := range factories {
+		f.Start(ctx.Done())
+		f.WaitForCacheSync(ctx.Done())
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	// After NewPodController, which is what registers the informers with their factories: a
-	// factory started before that has nothing to start, and every lister then reads an empty
-	// store — which would make this test pass for the wrong reason.
-	go podFactory.Start(ctx.Done())
-	go scmFactory.Start(ctx.Done())
-	go svcFactory.Start(ctx.Done())
-	go pc.Run(ctx, 1) //nolint:errcheck
-
-	select {
-	case <-pc.Ready():
-	case <-pc.Done():
-		t.Fatalf("pod controller stopped before it was ready: %v", pc.Err())
-	case <-time.After(30 * time.Second):
-		t.Fatal("pod controller never became ready")
-	}
-
-	// Pre-bound to the virtual node, as a Pod is by the time it reaches the pod controller.
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: nodeName + "-pod", Namespace: "default"},
-		Spec: corev1.PodSpec{
-			NodeName: nodeName,
-			Containers: []corev1.Container{{
-				Name:  "workload",
-				Image: "busybox",
-				Env:   []corev1.EnvVar{{Name: "MY_OWN", Value: "mine"}},
-			}},
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "default"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name:  "workload",
+			Image: "busybox",
+			Env:   []corev1.EnvVar{{Name: "MY_OWN", Value: "mine"}},
+		}}},
 	}
-	if _, err := client.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-		t.Fatalf("create the Pod: %v", err)
+	resolved, err := h.resolveEnv(ctx, pod)
+	if err != nil {
+		t.Fatalf("resolveEnv: %v", err)
 	}
-
-	select {
-	case got := <-prov.pods:
-		env := map[string]string{}
-		for _, e := range got.Spec.Containers[0].Env {
-			env[e.Name] = e.Value
-		}
-		return env
-	case <-time.After(30 * time.Second):
-		t.Fatal("the provider was never asked to create the Pod")
-		return nil
+	env, err := literalEnv(resolved)
+	if err != nil {
+		t.Fatalf("literalEnv: %v", err)
 	}
+	return env
 }
-
-// capturingProvider is the provider's half of the pod lifecycle, reduced to recording the one Pod
-// this test is about. NotFound on the getters is what makes the controller treat it as new.
-type capturingProvider struct {
-	pods chan *corev1.Pod
-}
-
-func (p *capturingProvider) CreatePod(_ context.Context, pod *corev1.Pod) error {
-	select {
-	case p.pods <- pod:
-	default:
-	}
-	return nil
-}
-
-func (p *capturingProvider) UpdatePod(context.Context, *corev1.Pod) error { return nil }
-func (p *capturingProvider) DeletePod(context.Context, *corev1.Pod) error { return nil }
-
-func (p *capturingProvider) GetPod(_ context.Context, ns, name string) (*corev1.Pod, error) {
-	return nil, errdefs.NotFoundf("pod %s/%s", ns, name)
-}
-
-func (p *capturingProvider) GetPodStatus(_ context.Context, ns, name string) (*corev1.PodStatus, error) {
-	return nil, errdefs.NotFoundf("pod %s/%s", ns, name)
-}
-
-func (p *capturingProvider) GetPods(context.Context) ([]*corev1.Pod, error) { return nil, nil }
 
 // envtestClient starts a control plane for the test, skipping when its binaries are absent so a
 // plain `go test ./...` still runs this package's fake-client tests. Same lookup as the other
@@ -313,5 +244,26 @@ func TestVirtualCapacity_FitsTheScaleTarget(t *testing.T) {
 	}
 	if pods := allocatable[corev1.ResourcePods]; pods.Value() < workloads {
 		t.Errorf("pods allocatable %d < %d", pods.Value(), workloads)
+	}
+}
+
+// The Provisioner's workers wait on EnvCaches, so it must not report synced before the
+// informers the handler resolves env from have.
+func TestRunner_EnvCachesWaitsForTheEnvInformers(t *testing.T) {
+	r := NewRunner(&fakeProvider{}, fake.NewSimpleClientset(), nil, nil, nil)
+	src := r.EnvCaches()
+
+	unstarted, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := src.WaitForSync(unstarted); err == nil {
+		t.Fatal("synced before the informers started")
+	}
+
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	r.scmFactory.Start(ctx.Done())
+	r.svcFactory.Start(ctx.Done())
+	if err := src.WaitForSync(ctx); err != nil {
+		t.Fatalf("WaitForSync after start: %v", err)
 	}
 }

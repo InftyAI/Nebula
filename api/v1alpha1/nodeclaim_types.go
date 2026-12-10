@@ -65,20 +65,13 @@ type PodReference struct {
 	UID string `json:"uid"`
 }
 
-// NodeClaimPhase is the coarse, user-facing lifecycle state.
+// NodeClaimPhase is the coarse, user-facing lifecycle state: Provisioning (no instance yet),
+// Allocated (an instance EXISTS and holds its GPU — the guard the teardown backstop trusts),
+// Terminating, Terminated (ended). Finer states like Preempted are absent because nothing can
+// detect them: an absent instance only says it is gone, not why.
 //
-// The claim is a passive teardown ledger, not a status mirror: workload runtime
-// status (CPU/logs/restarts/readiness) belongs to the Pod (see pkg/vnode/status.go).
-// It tracks only what its own job needs, keyed off the served Pod: Provisioning
-// (no instance yet), Allocated (an instance EXISTS and holds its GPU — the guard the
-// teardown backstop trusts), Terminated (gone). Finer states like Preempted are absent
-// because nothing can detect them: InstanceState has no Preempted value, and an absent
-// instance only says it is gone, not why. Add a phase only when something actually sets it.
-//
-// The ledger's question is EXISTENCE, not readiness — a booting instance is just as
-// billable as a serving one, so both are Allocated and readiness is left to the Pod.
-// (Hence no Initializing phase: a readiness distinction on an object that does not
-// track readiness.)
+// The phase's question is EXISTENCE, not readiness — a booting instance is just as billable as
+// a serving one, so both are Allocated. Readiness is the Ready condition's.
 type NodeClaimPhase string
 
 const (
@@ -115,12 +108,22 @@ const (
 	// deleting Pod is on its way out regardless of provisioning progress. The claim
 	// self-deletes (firing the backstop) once the Pod object is fully gone.
 	NodeClaimTerminating NodeClaimPhase = "Terminating"
-	// NodeClaimTerminated: the instance is gone. Set when the served Pod reaches a
-	// terminal phase (Failed/Succeeded), which VK reports when the provider's instance
-	// disappears. The claim stays as the ledger of the vanished instance until its Pod
-	// is deleted, and does NOT self-delete here — there is nothing left to reclaim.
+	// NodeClaimTerminated: the instance ended. Set with Ready False, whose reason says how: by the
+	// virtual node's poll loop, or by the NodeClaim controller from a finished Pod for the endings
+	// no poll reports. The record is frozen after. The claim stays
+	// as the ledger of the ended instance until its Pod is deleted, and does NOT self-delete here.
 	NodeClaimTerminated NodeClaimPhase = "Terminated"
 )
+
+// NodeClaimConditionReady is the NodeClaim's one condition, set by the virtual node's poll loop
+// from what the provider reports; the served Pod's status is derived from it. The one exception
+// is an ending no poll reports (see NodeClaimTerminated). True once the instance is up and reachable. Its reason is otherwise the instance's state
+// (Provisioning, Initializing, NotReady) or, once Phase is Terminated, how it ended: one of the
+// PodReason values ProvisionFailed, Failed, Terminated or ReadinessTimeout.
+const NodeClaimConditionReady = "Ready"
+
+// NotReadyReason is the Ready reason of an instance that runs but is not ready.
+const NotReadyReason = "NotReady"
 
 // NodeClaimStatus is the durable record reconciled against the provider by the
 // poll loop.
@@ -139,7 +142,16 @@ type NodeClaimStatus struct {
 	// +optional
 	NodeName string `json:"nodeName,omitempty"`
 
-	// Endpoint is the reachable address (e.g. SSH host:port) once ready.
+	// Conditions are what the provider reports about the instance: Ready (see
+	// NodeClaimConditionReady). None until the first poll after the bind.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// Endpoint is the instance's reachable address: the one the provider returned at create
+	// (Modal's connect URL, which no later call returns), or the one it reports once booted
+	// (AWS's public DNS name). The source of the Pod's endpoint annotation, which only copies it.
 	// +optional
 	Endpoint string `json:"endpoint,omitempty"`
 
@@ -251,6 +263,7 @@ type NodeClaimStatus struct {
 // +kubebuilder:printcolumn:name="EST_COST",type=string,JSONPath=`.status.estimatedCostUSD`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Instance",type=string,JSONPath=`.status.instanceID`
+// +kubebuilder:printcolumn:name="State",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // NodeClaim represents one external GPU instance and its lifecycle.

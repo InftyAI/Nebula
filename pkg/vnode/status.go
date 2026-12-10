@@ -17,11 +17,10 @@ limitations under the License.
 package vnode
 
 import (
-	"fmt"
 	"net"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
@@ -37,7 +36,6 @@ const (
 	reasonInitializing     = nebulav1alpha1.PodReasonInitializing
 	reasonRunning          = nebulav1alpha1.PodReasonRunning
 	reasonProvisionFailed  = nebulav1alpha1.PodReasonProvisionFailed
-	reasonConfigError      = nebulav1alpha1.PodReasonConfigError
 	reasonFailed           = nebulav1alpha1.PodReasonFailed
 	reasonTerminated       = nebulav1alpha1.PodReasonTerminated
 	reasonReadinessTimeout = nebulav1alpha1.PodReasonReadinessTimeout
@@ -90,63 +88,71 @@ func applyState(pod *corev1.Pod, state provider.InstanceState, endpoint string, 
 		setContainerStatuses(pod, corev1.ContainerState{
 			Waiting: &corev1.ContainerStateWaiting{Reason: reasonInitializing, Message: "external instance is initializing"},
 		}, false)
-	case provider.InstanceFailed:
-		setPhase(pod, corev1.PodFailed, reasonFailed, "external instance entered a failed state", now)
-		setReady(pod, corev1.ConditionFalse, now)
-		setContainerStatuses(pod, corev1.ContainerState{
-			Terminated: &corev1.ContainerStateTerminated{
-				Reason:     reasonFailed,
-				Message:    "external instance entered a failed state",
-				FinishedAt: now,
-			},
-		}, false)
-	case provider.InstanceTerminated:
-		// Gone from the provider's List — torn down by us, deleted out-of-band, or
-		// reclaimed. Disappearance alone cannot say WHY, so report the neutral
-		// "Terminated" rather than "Preempted", which would assert a reclaim we
-		// did not observe.
-		setPhase(pod, corev1.PodFailed, reasonTerminated, "external instance is gone", now)
-		setReady(pod, corev1.ConditionFalse, now)
-		setContainerStatuses(pod, corev1.ContainerState{
-			Terminated: &corev1.ContainerStateTerminated{
-				Reason:     reasonTerminated,
-				Message:    "external instance is gone",
-				FinishedAt: now,
-			},
-		}, false)
+	case provider.InstanceFailed, provider.InstanceTerminated:
+		reason, msg := endOf(state)
+		applyEnded(pod, reason, msg, now)
 	}
 }
 
-// applyReadinessTimeout fails a Pod whose instance never became ready in time.
-//
-// Not a case in applyState because no provider state stands behind it: the instance was
-// last observed Pending and, as far as the provider is concerned, fine. This is OUR
-// verdict, so it must not read as a provider-reported failure — see
-// PodReasonReadinessTimeout.
-func applyReadinessTimeout(pod *corev1.Pod, waited time.Duration, now metav1.Time) {
-	msg := fmt.Sprintf("external instance was not ready for %s", waited.Round(time.Second))
-	setPhase(pod, corev1.PodFailed, reasonReadinessTimeout, msg, now)
-	setReady(pod, corev1.ConditionFalse, now)
-	setContainerStatuses(pod, corev1.ContainerState{
-		Terminated: &corev1.ContainerStateTerminated{
-			Reason:     reasonReadinessTimeout,
-			Message:    msg,
-			FinishedAt: now,
-		},
-	}, false)
+// endOf is the Reason and Message an instance that ended in state reports, when the provider
+// gave no cause.
+func endOf(state provider.InstanceState) (string, string) {
+	if state == provider.InstanceFailed {
+		return reasonFailed, "external instance entered a failed state"
+	}
+	// Gone from the provider's List: torn down by us, deleted out-of-band, or reclaimed.
+	// Disappearance alone cannot say WHY, so the neutral "Terminated", not "Preempted", which
+	// would assert a reclaim we did not observe.
+	return reasonTerminated, "external instance is gone"
 }
 
-// applyClassifiedFailure fails a pod whose instance failed for a reason the provider gave,
-// with the same reason as a Provision that failed outright: it is classified like one.
-func applyClassifiedFailure(pod *corev1.Pod, msg string, now metav1.Time) {
-	setPhase(pod, corev1.PodFailed, reasonProvisionFailed, msg, now)
+// readyReason is the Ready condition's reason and message for a live instance in state.
+func readyReason(state provider.InstanceState) (string, string) {
+	switch state {
+	case provider.InstanceRunning:
+		return reasonRunning, "external instance is running"
+	case provider.InstanceNotReady:
+		return nebulav1alpha1.NotReadyReason, "external instance is running but not ready"
+	case provider.InstanceProvisioning:
+		return reasonProvisioning, "allocating external instance"
+	}
+	return reasonInitializing, "external instance is initializing"
+}
+
+// stateOfReady is the instance state a Ready reason stands for, the inverse of readyReason.
+var stateOfReady = map[string]provider.InstanceState{
+	reasonRunning:                 provider.InstanceRunning,
+	nebulav1alpha1.NotReadyReason: provider.InstanceNotReady,
+	reasonProvisioning:            provider.InstanceProvisioning,
+	reasonInitializing:            provider.InstancePending,
+}
+
+// applyClaim derives the Pod's status from what its claim records about the instance: the Pod
+// copies the claim's Ready condition (see NodeClaimConditionReady), so it never reports what the
+// claim lacks. A Terminated claim whose Ready still names a live state was ended from the Pod
+// (CreatePod, DeletePod), which already reports it, so it is left alone.
+func applyClaim(pod *corev1.Pod, st *nebulav1alpha1.NodeClaimStatus, now metav1.Time) {
+	if r := meta.FindStatusCondition(st.Conditions, nebulav1alpha1.NodeClaimConditionReady); r != nil {
+		state, live := stateOfReady[r.Reason]
+		ended := st.Phase == nebulav1alpha1.NodeClaimTerminated
+		switch {
+		case ended && !live:
+			applyEnded(pod, r.Reason, r.Message, now)
+		case !ended && live:
+			applyState(pod, state, st.Endpoint, now)
+		}
+	}
+	setEndpoint(pod, st.Endpoint)
+}
+
+// applyEnded fails the Pod with how its instance ended: one of the reasons NodeClaimStatus.Reason
+// holds. ReadinessTimeout is OUR verdict on an instance the provider still reports fine, so it
+// must not read as a provider-reported failure (see PodReasonReadinessTimeout).
+func applyEnded(pod *corev1.Pod, reason, msg string, now metav1.Time) {
+	setPhase(pod, corev1.PodFailed, reason, msg, now)
 	setReady(pod, corev1.ConditionFalse, now)
 	setContainerStatuses(pod, corev1.ContainerState{
-		Terminated: &corev1.ContainerStateTerminated{
-			Reason:     reasonProvisionFailed,
-			Message:    msg,
-			FinishedAt: now,
-		},
+		Terminated: &corev1.ContainerStateTerminated{Reason: reason, Message: msg, FinishedAt: now},
 	}, false)
 }
 

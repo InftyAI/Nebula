@@ -32,14 +32,17 @@ import (
 	vkapi "github.com/virtual-kubelet/virtual-kubelet/node/api"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/record"
 	statsv1alpha1 "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
 	"github.com/InftyAI/Nebula/pkg/metrics"
+	"github.com/InftyAI/Nebula/pkg/podenv"
 	"github.com/InftyAI/Nebula/pkg/provider"
 	"github.com/InftyAI/Nebula/pkg/util"
 )
@@ -84,14 +87,14 @@ type Blocklister interface {
 // sweeps a region's zones, Modal blocks on an image build.
 const defaultProvisionTimeout = 30 * time.Second
 
-// Handler bridges one provider into the virtual kubelet: CreatePod provisions an
-// external instance, DeletePod terminates it. This is the "VK owns provisioning"
-// model — no separate controller issues Provision/Terminate.
+// Handler bridges one provider into the virtual kubelet. Provision creates the instance while
+// the Pod is still gated (the Provisioner calls it); once the Pod binds, GetPod adopts it and
+// DeletePod terminates it.
 //
-// Leak-safety: CreatePod records the instance id before returning success, so a paid
-// instance is always reachable for teardown, and Provision is idempotent on
-// ClaimName, so a retry after a crash adopts the existing instance instead of
-// creating a second.
+// Leak-safety: Provision records the instance id on the NodeClaim before reporting success,
+// so a paid instance is always reachable for teardown, and Provision is idempotent on
+// ClaimName, so a retry after a crash adopts the existing instance instead of creating a
+// second.
 type Handler struct {
 	prov provider.Provider
 
@@ -110,7 +113,16 @@ type Handler struct {
 	// the Pod. Unlike blocklist, nil is NOT a no-op: provisioning refuses without it,
 	// because the alternative is enforcing a containment policy nobody has read (see
 	// poolFor and claimFor).
-	cluster ClusterReader
+	cluster Cluster
+
+	// env resolves a Pod's environment before Provision, from this node's informer caches,
+	// which have synced by then (see Runner.EnvCaches). Nil only in tests, which pass literal env.
+	env      podenv.Resources
+	recorder record.EventRecorder
+
+	// startedAt is when this node started serving, after leader election. Only a claim made
+	// since then arms the ready duration (see placement.provisioningAt).
+	startedAt time.Time
 
 	mu sync.Mutex
 
@@ -149,16 +161,9 @@ type trackedPod struct {
 	claimName string
 	instance  string
 	storeSeq  uint64 // see Handler.storeSeq
-	// patchedMeta is what VK has already patched onto the Pod in the API server. notify
-	// fires every poll tick for the pod's whole life, and the pod it hands us is our own
-	// stamped copy — which always carries these values, so it cannot say whether they ever
-	// reached etcd. This is that answer, narrowing the patch to the ticks where one
-	// actually changed (see persistMetadata).
-	//
-	// A cache, not a record: losing it on a restart costs one redundant patch, never a
-	// lost value, since the annotations live in etcd. Holds no credential — see
-	// persistCredential.
-	patchedMeta podMeta
+	// patchedEndpoint is the endpoint last patched to the API server, so a steady Pod is not
+	// re-patched every tick. Lost on a restart, which costs one redundant patch.
+	patchedEndpoint string
 
 	// initializingAt is when the instance was first observed Initializing, and arms the
 	// readiness deadline (see readyExpired). Deliberately NOT placement.provisioningAt: it
@@ -173,79 +178,34 @@ type trackedPod struct {
 
 	// placement is what this pod was provisioned against. Two readers: the poll loop files
 	// the ready duration under the same dimensions as the provision counters, and DeletePod
-	// takes the region the instance is reachable in. Nil unless THIS process provisioned it.
+	// takes the region the instance is reachable in. Nil only for CreatePod's failed Pod.
 	placement *placement
 }
 
 // placement is the decision one provision was issued against: the two facts the Pod itself
-// cannot supply, read from the NodeClaim at create (see claimFor). Kept per attempt rather
-// than re-read where it is used, because the poll loop holds h.mu while it observes, and
-// because the claim can be deleted while its instance is still tracked. The NodeClaim
-// stays the durable record; this is the historical one.
+// cannot supply, read from the NodeClaim at adoption. Kept rather than re-read where it is
+// used, because the poll loop holds h.mu while it observes, and because the claim can be
+// deleted while its instance is still tracked.
 //
-// Nil means "unknown" and is what every path that never provisioned stores. Its readers
-// degrade rather than guess: no ready sample is filed, and teardown falls back to reading
-// the claim. Losing it on a restart is fine for the same reason.
+// Nil means "unknown". Its readers degrade rather than guess: no ready sample is filed, and
+// teardown falls back to reading the claim.
 type placement struct {
 	region string
 	tier   nebulav1alpha1.CapacityType
 
-	// provisioningAt is when THIS process began provisioning. It arms the one
+	// provisioningAt is when the claim the Pod landed on was created. It arms the one
 	// metrics.InstanceReadyDuration observation the poll loop makes on the first
 	// Running, and is consumed by it, so zero means "do not observe" for either reason:
 	//
-	//   - never armed: a pod re-adopted after a restart lost its real start time with
-	//     the process, and measuring from re-adoption would report minutes as
-	//     milliseconds — a missing sample beats a wrong one;
+	//   - never armed: the claim predates this process (see Handler.startedAt), so its
+	//     instance may have been Running for days, and its age would read as boot time;
 	//   - already spent: the poll loop sees Running every tick for the pod's whole life,
 	//     so a still-armed token would fire per tick with a growing duration, measuring
 	//     longevity instead of readiness.
 	//
-	// Known bias: a provision still in flight across a restart never contributes, so the
-	// histogram under-samples the slowest boots. Fixing it means persisting the start
-	// time, a write on the provisioning path we have not taken.
+	// Known bias: a Pod still booting across a restart never contributes, so the histogram
+	// under-samples the slowest boots.
 	provisioningAt time.Time
-}
-
-// podMeta is the Pod metadata the virtual kubelet owns: the annotations it is the sole
-// writer of, both flowing outward to readers (operators, the NodeClaim controller) rather
-// than in. Named fields rather than a map keyed by annotation because the set is fixed and
-// small, and the compiler should be the one that knows it.
-//
-// Every field is optional and "" means "VK does not know this yet" — never "clear it". The
-// two are learned independently: a provider that mints an address at create knows both at
-// once, while one whose address only exists after boot learns the id at create and the
-// endpoint from a later poll.
-type podMeta struct {
-	endpoint   string
-	instanceID string
-}
-
-// annotations renders the set fields as a merge-patch body. Unset ones are omitted, so a
-// patch can only ever add or update — the annotations are never cleared from here.
-func (m podMeta) annotations() map[string]string {
-	out := make(map[string]string, 2)
-	if m.endpoint != "" {
-		out[nebulav1alpha1.EndpointAnnotation] = m.endpoint
-	}
-	if m.instanceID != "" {
-		out[nebulav1alpha1.InstanceIDAnnotation] = m.instanceID
-	}
-	return out
-}
-
-// empty reports whether m carries nothing worth writing.
-func (m podMeta) empty() bool { return m.endpoint == "" && m.instanceID == "" }
-
-// minus drops the fields done already holds, leaving only what a patch still has to say.
-func (m podMeta) minus(done podMeta) podMeta {
-	if m.endpoint == done.endpoint {
-		m.endpoint = ""
-	}
-	if m.instanceID == done.instanceID {
-		m.instanceID = ""
-	}
-	return m
 }
 
 // NewHandler builds a Handler for one provider backend. The poll cadence comes from
@@ -253,7 +213,7 @@ func (m podMeta) minus(done podMeta) podMeta {
 // recording) and client (the endpoint patch) may both be nil; cluster may not, for anything
 // that provisions — see poolFor and claimFor.
 func NewHandler(
-	prov provider.Provider, client kubernetes.Interface, blocklist Blocklister, cluster ClusterReader,
+	prov provider.Provider, client kubernetes.Interface, blocklist Blocklister, cluster Cluster,
 ) *Handler {
 	poll := prov.Capabilities().PollInterval
 	if poll <= 0 {
@@ -282,157 +242,21 @@ var (
 
 func key(namespace, name string) string { return namespace + "/" + name }
 
-// CreatePod provisions an external instance for the Pod through the provider.
+// CreatePod is reached only when GetPod found nothing to adopt: the Pod is bound, but its
+// NodeClaim records no instance, or the provider no longer has it. Provisioning happens before
+// bind (see Provision), and a bound Pod cannot go back, so it fails.
 //
-// The Pod carries the workload SHAPE (image, resources, env) and nothing else. Every
-// provisioning input that constrains rather than describes it — the egress policy, the
-// capacity tier, the region — comes from cluster state the workload's owner cannot write:
-// the NodePool for policy, the NodeClaim for placement's decision (see poolFor, claimFor).
+// Stored, so GetPod answers and virtual-kubelet does not call CreatePod again; the entry
+// leaves with the Pod (see DeletePod).
 func (h *Handler) CreatePod(ctx context.Context, pod *corev1.Pod) error {
-	claim := util.ClaimName(pod.Namespace, pod.Name)
-	req := provider.ProvisionRequest{ClaimName: claim}
-
-	log := logf.FromContext(ctx).WithName("vnode-handler").WithValues(
-		"provider", h.prov.Name(), "pod", key(pod.Namespace, pod.Name), "claim", claim)
-
-	// The pool: the containment policy applied here, and the TTL of any block this
-	// provision's failure records. Resolved before anything is requested and with the same
-	// non-terminal treatment as the env below, so a pool we cannot read costs a retry rather
-	// than an unrestricted instance.
-	pool, err := h.poolFor(ctx, pod)
-	if err != nil {
-		log.Error(err, "cannot establish the pool's policy; nothing provisioned, retrying")
-		h.markStatus(pod, corev1.PodPending, reasonConfigError, err.Error())
-		h.emit(pod)
-		return err
-	}
-	req.Egress = pool.Spec.Egress
-
-	// The claim: WHERE and on WHAT TERMS placement decided to provision. Empty values here
-	// are legitimate ("the provider's default"), but a missing claim is not — a Pod on a
-	// virtual node without one never went through placement.
-	nc, err := h.claimFor(ctx, pod, claim)
-	if err != nil {
-		log.Error(err, "cannot establish the placement decision; nothing provisioned, retrying")
-		h.markStatus(pod, corev1.PodPending, reasonConfigError, err.Error())
-		h.emit(pod)
-		return err
-	}
-	req.CapacityType = nc.Spec.CapacityType
-	req.Region = nc.Spec.Region
-
-	// virtual-kubelet resolves every env reference before CreatePod, like a kubelet, and fails on
-	// a missing required one. Any reference still here would be silently dropped, so it is a
-	// non-terminal ConfigError (like the kubelet's CreateContainerConfigError) and the pod is NOT
-	// stored: tracking it would suppress the retry (see the provision-failure branch below).
-	env, err := literalEnv(pod)
-	if err != nil {
-		log.Error(err, "the Pod's environment isn't resolved; nothing provisioned, retrying")
-		h.markStatus(pod, corev1.PodPending, reasonConfigError, err.Error())
-		h.emit(pod)
-		return err
-	}
-	req.Env = provider.Env{Config: env}
-
-	// Same resolve-before-requesting rule, and the same non-terminal treatment, for the
-	// image pull credential: an imagePullSecret names a Secret in the Pod's namespace that
-	// an adapter cannot read either (see resolveRegistryAuth).
-	auth, err := resolveRegistryAuth(ctx, h.client, pod)
-	if err != nil {
-		log.Error(err, "cannot resolve the Pod's image pull credential; nothing provisioned, retrying")
-		h.markStatus(pod, corev1.PodPending, reasonConfigError, err.Error())
-		h.emit(pod)
-		return err
-	}
-	req.RegistryAuth = auth
-
-	// Bound the provision call so a wedged backend cannot pin this worker forever. A
-	// provider may raise the deadline via Capabilities.ProvisionTimeout (AWS does, for
-	// cross-zone failover).
-	//
-	// Scoped to that ONE call: the writes after it stay on the caller's ctx. A Provision
-	// returning just under the deadline would leave them no budget, so they would fail
-	// on success — and the credential write cannot be retried, so a timeout there loses
-	// the token for good.
-	timeout := h.prov.Capabilities().ProvisionTimeout
-	if timeout <= 0 {
-		timeout = defaultProvisionTimeout
-	}
-	provisionCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	// The env COUNT, never its content: a value here may have come from a Secret.
-	log.Info("provisioning external instance",
-		"capacityType", req.CapacityType, "region", req.Region,
-		"envVars", len(req.Env.Config)+len(req.Env.Secrets), "timeout", timeout.String())
-
-	// Two clocks for two different waits: provisioningAt measures the end-to-end wait a
-	// user feels (until the instance reports Running; handed to store below), callStart
-	// only the Provision call. Not interchangeable — the emit between them is a
-	// synchronous notify that can issue an API write, which would otherwise be charged
-	// to the provider's latency.
-	// Carried into store so the poll loop's ready observation is filed under the same region
-	// and tier as the counters below, whatever the NodeClaim says by then.
-	place := &placement{region: req.Region, tier: req.CapacityType, provisioningAt: time.Now()}
-	labels := h.metricLabels(pod, place.region, place.tier)
-
-	// Report Provisioning BEFORE the call: it can run for minutes (AWS sweeps a region's
-	// zones on a capacity error), and until it returns this is the only explanation the
-	// Pod carries. Emit but do NOT store — see the tracked invariant.
-	h.markStatus(pod, corev1.PodPending, reasonProvisioning, "allocating external instance")
+	err := fmt.Errorf("no instance to adopt for Pod %s/%s: it was lost before the Pod started",
+		pod.Namespace, pod.Name)
+	logf.FromContext(ctx).WithName("vnode-handler").Error(err, "Pod marked Failed",
+		"provider", h.prov.Name(), "pod", key(pod.Namespace, pod.Name))
+	h.markStatus(pod, corev1.PodFailed, reasonProvisionFailed, err.Error())
+	h.store(pod, util.ClaimName(pod.Namespace, pod.Name), "", nil)
 	h.emit(pod)
-
-	callStart := time.Now()
-	res, err := h.prov.Provision(provisionCtx, pod, req)
-	// One call site for both outcomes, so the attempt and failure counters cannot drift.
-	// An unreachable provider still counts as a failed attempt even though nothing gets
-	// blocklisted for it.
-	metrics.ObserveProvision(labels, time.Since(callStart), err)
-	if err != nil {
-		log.Error(err, "provision failed; Pod marked Failed")
-		h.recordBlock(ctx, pod, req.Region, blocklistTTLOf(pool), err)
-		// Surface the failure on the Pod so placement can fail over, and return the error for
-		// VK's own accounting — not for a retry, which the store below suppresses.
-		h.markStatus(pod, corev1.PodFailed, reasonProvisionFailed, err.Error())
-		// Stored to SUPPRESS the create: tracked means GetPod returns non-nil, so VK takes the
-		// update branch instead of provisioning again.
-		//
-		// Safe only because Pod with empty instanceID will be terminated on the next poll tick.
-		h.store(pod, claim, "", nil)
-		h.emit(pod)
-		return err
-	}
-
-	// Only a RESERVED instance advances: capacity is committed and it is booting. An
-	// unreserved id (a Modal sandbox re-attached by its idempotency branch while still queued
-	// for a GPU) stays at the Provisioning stamped above, which is exactly true — the id is
-	// real and must be reclaimed, but nothing is allocated yet.
-	//
-	// store runs either way: an id means the instance exists. markStatus first, because
-	// store deep-copies and would otherwise track a copy without the new status.
-	log.Info("external instance provisioned", "instanceID", res.InstanceID, "reserved", res.Reserved)
-	if res.Reserved {
-		h.markStatus(pod, corev1.PodPending, reasonInitializing, "external instance is initializing")
-	}
-	// Stamp the create-time address BEFORE store, since store deep-copies and the tracked
-	// copy is what the poll loop re-emits. The emit below publishes it, and every later
-	// tick re-offers it until a write lands. No lock: the Pod is not shared until store.
-	setEndpoint(pod, res.ConnectURL)
-	// The id travels the same way and for the same reason: stamped before store so the
-	// tracked copy carries it, published by the emit below, re-offered every tick until a
-	// write lands. Its reader is the NodeClaim controller (see InstanceIDAnnotation).
-	setInstanceID(pod, res.InstanceID)
-	h.store(pod, claim, res.InstanceID, place)
-
-	// The TOKEN cannot ride the Pod (readable with `get pod`, unencrypted in etcd), so it
-	// gets its own write — the only place it exists, since the provider mints it once and
-	// cannot re-read it. After store and before emit, so a tracked pod is never visible
-	// without its credential. It does not gate the status: a Pod that provisioned is
-	// reported provisioned even if the Secret write failed.
-	h.persistCredential(ctx, pod, res.ConnectURL, res.ConnectToken)
-
-	h.emit(pod)
-	return nil
+	return err
 }
 
 // literalEnv returns the first container's env as virtual-kubelet passes it to CreatePod. Only
@@ -490,7 +314,6 @@ func (h *Handler) UpdatePod(_ context.Context, pod *corev1.Pod) error {
 	defer h.mu.Unlock()
 	if tp, ok := h.tracked[key(pod.Namespace, pod.Name)]; ok {
 		// Preserve status and the endpoint if this API-server copy predates our writes.
-		// persistMetadata recovers the instance ID from tp.instance instead.
 		status := tp.pod.Status
 		endpoint := tp.pod.Annotations[nebulav1alpha1.EndpointAnnotation]
 		tp.pod = pod.DeepCopy()
@@ -518,8 +341,8 @@ func (h *Handler) DeletePod(ctx context.Context, pod *corev1.Pod) error {
 	log := logf.FromContext(ctx).WithName("vnode-handler").WithValues(
 		"provider", h.prov.Name(), "pod", key(pod.Namespace, pod.Name), "instanceID", instance)
 
-	// Only a pod THIS process provisioned has a tracked region; one re-adopted after a
-	// restart has none, so fall back to the NodeClaim, the durable record. Without a region
+	// Every adopted pod has a tracked region; CreatePod's failed one has none, so fall back to
+	// the NodeClaim, the durable record. Without a region
 	// the provider can only search for the instance (see provider.Terminate).
 	if region == "" {
 		claimName := util.ClaimName(pod.Namespace, pod.Name)
@@ -552,23 +375,18 @@ func (h *Handler) DeletePod(ctx context.Context, pod *corev1.Pod) error {
 	return nil
 }
 
-// GetPod returns the tracked pod, or a NotFound error the pod controller understands.
+// GetPod returns the tracked pod, adopting it on a cold map.
 //
-// Tracking is in-memory, so a restart (redeploy, crash, leader handoff) starts with an
-// empty map while the instances are still running. VK's createOrUpdatePod treats a nil
-// result as "create", which would re-drive provisioning. So on a cold map we RE-ADOPT:
-// ask the provider whether an instance with this claim is live, and rebuild the entry
-// from it. VK then takes the adopt branch and the next poll tick advances the pod.
+// virtual-kubelet calls GetPod before CreatePod and calls UpdatePod instead when it returns a
+// Pod, so this is where a bound Pod meets the instance Provision created for it, on its first
+// bind and after a restart alike. The instance is the one its NodeClaim records, never one
+// found by name: claim names can collide across namespaces (see util.ClaimName), ids cannot.
 //
-// The three outcomes stay DISTINCT, because "no such instance" and "could not ask" have
-// opposite consequences. Reporting the latter as NotFound is what let one failed List
-// destroy a healthy workload: VK discards this error and branches on nil-ness alone, so
-// a nil pod re-issues CreatePod against a running instance — and with the provider still
-// unreachable that Provision fails too, marking the Pod Failed for a reap while the real
-// instance keeps billing behind a zero id. So an unreachable provider returns a non-nil
-// pod WITH an error: the pod suppresses the create, and the non-NotFound error makes the
-// delete path requeue instead of terminating. Both wait for the next sync, the only
-// correct move while ownership is unknown.
+// "Nothing to adopt" and "could not tell" stay DISTINCT. virtual-kubelet discards this error
+// and branches on nil-ness alone, so a nil Pod on a failed read would call CreatePod and fail a
+// healthy Pod. A read that fails returns a non-nil stub WITH the error instead: the stub
+// suppresses the create, the error makes the delete path requeue, and both wait for the next
+// sync.
 func (h *Handler) GetPod(ctx context.Context, namespace, name string) (*corev1.Pod, error) {
 	h.mu.Lock()
 	tp, ok := h.tracked[key(namespace, name)]
@@ -577,53 +395,53 @@ func (h *Handler) GetPod(ctx context.Context, namespace, name string) (*corev1.P
 		return tp.pod.DeepCopy(), nil
 	}
 
-	log := logf.FromContext(ctx).WithName("vnode-handler").WithValues(
-		"provider", h.prov.Name(), "pod", key(namespace, name))
-
-	// Cold map: re-adopt from the live provider if the instance still exists.
 	claim := util.ClaimName(namespace, name)
-	inst, found, err := h.instanceByClaim(ctx, claim)
-	if err != nil {
-		// Loud, and never swallowed: this is the only signal a Pod is being held back, and
-		// every alternative guesses — costing either a duplicate paid instance or a
-		// reaped live one.
-		log.Error(err, "cannot determine whether an instance exists for this Pod; "+
-			"holding off create and delete until the provider answers", "claim", claim)
+	log := logf.FromContext(ctx).WithName("vnode-handler").WithValues(
+		"provider", h.prov.Name(), "pod", key(namespace, name), "claim", claim)
+	unknown := func(err error) (*corev1.Pod, error) {
+		log.Error(err, "cannot tell whether this Pod has an instance; holding off create and delete")
 		stub := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
-		return stub, fmt.Errorf("provider %q unreachable, ownership of pod %s/%s unknown: %w",
-			h.prov.Name(), namespace, name, err)
+		return stub, fmt.Errorf("instance of pod %s/%s unknown: %w", namespace, name, err)
 	}
-	if !found {
-		return nil, errdefs.NotFoundf("pod %s/%s not found on virtual node", namespace, name)
+	notFound := errdefs.NotFoundf("pod %s/%s not found on virtual node", namespace, name)
+
+	if h.cluster == nil {
+		return unknown(errors.New("no cluster reader configured"))
+	}
+	nc, err := h.cluster.Claim(ctx, claim)
+	if apierrors.IsNotFound(err) {
+		return nil, notFound
+	}
+	if err != nil {
+		return unknown(err)
+	}
+	if nc.Spec.PodRef.Namespace != namespace || nc.Spec.PodRef.Name != name {
+		return nil, notFound
+	}
+	if nc.Status.InstanceID == "" {
+		// Provision writes the id before the gate comes off, so this is a cache that has not
+		// caught up with that write yet.
+		return unknown(fmt.Errorf("NodeClaim %q records no instance yet", claim))
+	}
+	inst, err := h.prov.Get(ctx, nc.Status.InstanceID, nc.Spec.Region)
+	if err != nil {
+		return unknown(err)
+	}
+	if inst == nil || inst.ClaimName != claim {
+		return nil, notFound
+	}
+
+	place := &placement{region: nc.Spec.Region, tier: nc.Spec.CapacityType}
+	if nc.CreationTimestamp.After(h.startedAt) {
+		place.provisioningAt = nc.CreationTimestamp.Time
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
+	// From the claim once a poll has recorded the instance; until then from this live Get.
 	applyState(pod, inst.State, inst.Endpoint, h.nowFn())
-	// No placement: this process never provisioned it, so the real start time is gone and
-	// the ready-duration is not observable (see placement.provisioningAt).
-	h.store(pod, claim, inst.ID, nil)
-	log.Info("re-adopted live instance after cold tracking map (VK restart)",
-		"claim", claim, "instanceID", inst.ID, "state", inst.State)
+	applyClaim(pod, &nc.Status, h.nowFn())
+	h.store(pod, claim, inst.ID, place)
+	log.Info("adopted instance", "instanceID", inst.ID, "state", inst.State)
 	return pod.DeepCopy(), nil
-}
-
-// instanceByClaim returns the live instance whose ClaimName matches, whether one was
-// found, and any List error. It backs GetPod's post-restart re-adoption.
-//
-// The error is kept separate from found=false because they are different answers:
-// found=false ASSERTS the instance does not exist, an error means we do not know.
-// Conflating them turns "unknown" into "absent" — the strongest claim from the least
-// information — and GetPod acts very differently on each.
-func (h *Handler) instanceByClaim(ctx context.Context, claim string) (provider.Instance, bool, error) {
-	instances, err := h.prov.List(ctx)
-	if err != nil {
-		return provider.Instance{}, false, err
-	}
-	for _, inst := range instances {
-		if inst.ClaimName == claim {
-			return inst, true, nil
-		}
-	}
-	return provider.Instance{}, false, nil
 }
 
 // GetPodStatus returns the tracked pod's status.
@@ -651,15 +469,12 @@ func (h *Handler) GetPods(_ context.Context) ([]*corev1.Pod, error) {
 // NotifyPods registers the async status callback and starts the poll loop. VK calls it
 // once at startup; the loop runs until ctx is cancelled.
 //
-// We WRAP VK's callback: its status path writes only the /status subresource (see
-// statusPods) and drops metadata changes on the same object, but the endpoint has to live on
-// metadata (PodIP cannot hold a DNS name — see applyState) and so does the instance id. So
-// the wrapper writes that metadata first, then hands the same Pod to VK. Every status push
-// therefore also reconciles how the workload is reached and which instance backs it.
+// The callback is wrapped to patch the endpoint annotation first (see persistEndpoint):
+// VK's status write drops metadata.
 func (h *Handler) NotifyPods(ctx context.Context, cb func(*corev1.Pod)) {
 	h.mu.Lock()
 	h.notify = func(pod *corev1.Pod) {
-		h.persistMetadata(ctx, pod)
+		h.persistEndpoint(ctx, pod)
 		cb(pod)
 	}
 	h.mu.Unlock()
@@ -696,6 +511,7 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 	h.mu.Lock()
 	listSeq := h.storeSeq
 	h.mu.Unlock()
+	listedAt := h.nowFn().Time
 	instances, err := h.prov.List(ctx)
 	// The tick doubles as the credential probe: it runs on a cadence through the provider's
 	// auth path, so a token that dies mid-life shows up here every tick.
@@ -711,62 +527,59 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 
 	h.mu.Lock()
 	trackedCount := len(h.tracked)
-	emit := make([]*corev1.Pod, 0, trackedCount)
 	// failed are placements to block once the lock is released: the TTL comes from the
-	// pod's NodePool, and that read does not belong under h.mu.
+	// pod's NodePool, and that read does not belong under h.mu. observed go to their claims
+	// then, for the same reason.
 	var failed []failedPlacement
+	observed := make([]observation, 0, trackedCount)
 	updated, finished, gone := 0, 0, 0
 	for _, tp := range h.tracked {
 		inst, present := byClaim[tp.claimName]
-		before := statusSignature(tp.pod)
+		o := observation{claim: tp.claimName, instance: tp.instance}
 		switch {
 		// No reverse for a terminal or deleting pod.
 		case util.Finished(tp.pod.Status.Phase) || !tp.pod.DeletionTimestamp.IsZero():
 			finished++
+			continue
 		case !present && tp.storeSeq > listSeq:
 			// Stored while List was in flight; the next tick decides.
+			continue
 		case !present:
 			gone++
-			applyState(tp.pod, provider.InstanceTerminated, "", h.nowFn())
+			o.state = provider.InstanceTerminated
+			o.reason, o.message = endOf(o.state)
 		case inst.State == provider.InstanceFailed && inst.Err != nil:
 			// A failure the provider gave a reason for: the Provision error path, arriving
-			// late, so classified and blocked alike. Failing the Pod is once only, as Finished
-			// freezes it above.
+			// late, so classified and blocked alike.
 			updated++
 			err := fmt.Errorf("external instance failed: %w", inst.Err)
 			log.Info("external instance failed; failing the pod",
 				"pod", key(tp.pod.Namespace, tp.pod.Name), "instanceID", tp.instance, "error", err.Error())
-			applyClassifiedFailure(tp.pod, err.Error(), h.nowFn())
+			o.instance, o.state = inst.ID, inst.State
+			o.reason, o.message = reasonProvisionFailed, err.Error()
 			failed = append(failed, failedPlacement{
 				pod: tp.pod.DeepCopy(), claim: tp.claimName, region: inst.Region, err: err,
 			})
 		default:
 			updated++
-			state := inst.State
-			if waited, over := h.readyExpired(tp, state); over {
+			// inst.ID, not tp.instance: List is matched by claim name, which a stray shares.
+			o.instance, o.state, o.endpoint = inst.ID, inst.State, inst.Endpoint
+			if waited, over := h.readyExpired(tp, inst.State); over {
 				// Failing the Pod is the whole action: teardown follows from the
 				// terminal phase, via the reap (see readyExpired).
 				log.Info("readiness deadline exceeded; failing the pod",
 					"pod", key(tp.pod.Namespace, tp.pod.Name), "instanceID", tp.instance,
 					"waited", waited.Round(time.Second).String(), "deadline", h.readyDeadline.String())
-				applyReadinessTimeout(tp.pod, waited, h.nowFn())
-				break
+				o.reason = reasonReadinessTimeout
+				o.message = fmt.Sprintf("external instance was not ready for %s", waited.Round(time.Second))
+			} else if inst.State == provider.InstanceFailed || inst.State == provider.InstanceTerminated {
+				o.reason, o.message = endOf(inst.State)
 			}
-			applyState(tp.pod, state, inst.Endpoint, h.nowFn())
-			// The observed address, for a provider that cannot know it before boot.
-			// Empty for one that published at create, which must not clear it.
-			setEndpoint(tp.pod, inst.Endpoint)
-			h.observeReady(tp, state)
+			h.observeReady(tp, inst.State)
 		}
-		// Log before -> after every tick: a differing pair is the lifecycle moving
-		// (Provisioning -> Initializing -> Running, or -> Terminated), an equal pair
-		// confirms the pod is still being observed rather than stuck.
-		log.V(1).Info("observed pod status",
-			"pod", key(tp.pod.Namespace, tp.pod.Name), "before", before,
-			"after", statusSignature(tp.pod))
-		emit = append(emit, tp.pod.DeepCopy())
+		o.pod = tp.pod.DeepCopy()
+		observed = append(observed, o)
 	}
-	notify := h.notify
 	h.mu.Unlock()
 
 	for _, b := range failed {
@@ -781,6 +594,12 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 		}
 		h.recordBlock(ctx, b.pod, b.region, blocklistTTLOf(pool), b.err)
 	}
+	// Before the emits, so a status reaches the Pod on the tick that observed it. Only a change
+	// writes, which an instance makes a handful of times in its life.
+	for _, o := range observed {
+		h.recordObservation(ctx, o)
+	}
+	h.observeUnallocated(ctx, byClaim, listedAt)
 
 	// V(1) so a healthy steady state stays quiet. updated, finished and gone split the tracked
 	// pods between them. All of them gone means the claim names don't line up with what List
@@ -802,11 +621,148 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 	// It is NOT free at fleet scale, though: each emit is one rate-limited Enqueue on VK's
 	// status queue, so N tracked pods offer N items per tick and the queue has to be sized
 	// above that (see podQueueRate).
+	h.mu.Lock()
+	emit := make([]*corev1.Pod, 0, len(h.tracked))
+	for _, tp := range h.tracked {
+		emit = append(emit, tp.pod.DeepCopy())
+	}
+	notify := h.notify
+	h.mu.Unlock()
 	if notify != nil {
 		for _, p := range emit {
 			notify(p)
 		}
 	}
+}
+
+// unallocatedListLag is how long after Provision records an instance a List may still omit it.
+// Past it, an omitted instance is gone.
+const unallocatedListLag = 30 * time.Second
+
+// observeUnallocated settles the claims Provision left without capacity. Their Pods are still
+// gated, so untracked, and this is the only loop that looks at them: one List for every
+// claim, rather than a Provision call per claim. A state past Provisioning has capacity (see
+// provider.InstanceProvisioning), so the claim is Allocated and the Provisioner ungates the
+// Pod. A refusal records its block and ends the claim, as does an instance that is gone; the
+// Provisioner then deletes it, and placement tries again.
+func (h *Handler) observeUnallocated(ctx context.Context, byClaim map[string]provider.Instance, listedAt time.Time) {
+	log := logf.FromContext(ctx).WithName("vnode-poll").WithValues("provider", h.prov.Name())
+	claims, err := h.cluster.UnallocatedClaims(ctx, h.prov.Name())
+	if err != nil {
+		log.Error(err, "could not list unallocated NodeClaims; they wait for the next tick")
+		return
+	}
+	for i := range claims {
+		nc := &claims[i]
+		base := nc.DeepCopy()
+		inst, present := byClaim[nc.Name]
+		o := observation{claim: nc.Name, instance: nc.Status.InstanceID}
+		var changed bool
+		switch {
+		case !present || inst.ID != nc.Status.InstanceID:
+			if !recordedBefore(nc, listedAt.Add(-unallocatedListLag)) {
+				continue
+			}
+			o.reason, o.message = endOf(provider.InstanceTerminated)
+			changed = applyObservation(nc, o)
+		case inst.State == provider.InstanceFailed && inst.Err != nil:
+			err := fmt.Errorf("external instance failed: %w", inst.Err)
+			if !h.blockRefusal(ctx, nc, inst.Region, err) {
+				continue // unblocked, the next attempt would go back to where this one failed
+			}
+			o.reason, o.message = reasonProvisionFailed, err.Error()
+			changed = applyObservation(nc, o)
+		case inst.State == provider.InstanceFailed || inst.State == provider.InstanceTerminated:
+			o.reason, o.message = endOf(inst.State)
+			changed = applyObservation(nc, o)
+		case inst.State == provider.InstanceProvisioning:
+			continue
+		default:
+			o.state, o.endpoint = inst.State, inst.Endpoint
+			changed = recordInstance(nc, inst.ID, true)
+			if applyObservation(nc, o) {
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		if err := h.cluster.PatchClaimStatus(ctx, nc, base); err != nil {
+			log.V(1).Info("could not settle an unallocated NodeClaim", "claim", nc.Name, "error", err.Error())
+			continue
+		}
+		log.Info("settled an unallocated NodeClaim", "claim", nc.Name, "instanceID", nc.Status.InstanceID,
+			"phase", nc.Status.Phase)
+	}
+}
+
+// recordedBefore reports whether nc's instance was recorded before t, from the condition
+// awaitCapacity set, or the claim's creation when it has none.
+func recordedBefore(nc *nebulav1alpha1.NodeClaim, t time.Time) bool {
+	at := nc.CreationTimestamp.Time
+	if c := meta.FindStatusCondition(nc.Status.Conditions, nebulav1alpha1.NodeClaimConditionReady); c != nil {
+		at = c.LastTransitionTime.Time
+	}
+	return at.Before(t)
+}
+
+// blockRefusal records the block for a refusal reported on an unallocated claim, as a failed
+// Provision would. The Pod is read for its accelerator and workload; false means it could not
+// be, and the claim is left for the next tick.
+func (h *Handler) blockRefusal(ctx context.Context, nc *nebulav1alpha1.NodeClaim, region string, err error) bool {
+	ref := nc.Spec.PodRef
+	pod, perr := h.cluster.Pod(ctx, ref.Namespace, ref.Name)
+	if perr != nil || string(pod.UID) != ref.UID {
+		return false
+	}
+	pool, perr := h.poolFor(ctx, pod)
+	if perr != nil {
+		pool = nil // the default TTL; a block with the wrong length beats no block
+	}
+	h.recordBlock(ctx, pod, region, blocklistTTLOf(pool), provider.WithTier(nc.Spec.CapacityType, err))
+	return true
+}
+
+// observation is what the poll loop saw of a tracked Pod's instance this tick, with the instance
+// that reported it. pod is a copy, for claimFor's UID check.
+type observation struct {
+	pod             *corev1.Pod
+	claim, instance string
+	state           provider.InstanceState
+	endpoint        string
+	// reason and message are set once the instance has ended (see NodeClaimStatus.Reason).
+	reason, message string
+}
+
+// recordObservation writes what the poll loop saw onto the claim, and only then derives the
+// tracked Pod's status from the claim: the Pod copies it (see NodeClaimStatus.InstanceState), so
+// it never reports what the claim lacks. A failed write leaves the Pod as it was, and the next
+// tick, observing the same difference, redoes it.
+func (h *Handler) recordObservation(ctx context.Context, o observation) {
+	nc, err := h.claimFor(ctx, o.pod, o.claim)
+	if err == nil {
+		base := nc.DeepCopy()
+		if applyObservation(nc, o) {
+			err = h.cluster.PatchClaimStatus(ctx, nc, base)
+		}
+	}
+	log := logf.FromContext(ctx).WithName("vnode-poll").WithValues(
+		"provider", h.prov.Name(), "pod", key(o.pod.Namespace, o.pod.Name))
+	if err != nil {
+		log.V(1).Info("could not record the instance on its NodeClaim", "claim", o.claim, "error", err.Error())
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	tp, ok := h.tracked[key(o.pod.Namespace, o.pod.Name)]
+	if !ok || tp.instance != nc.Status.InstanceID {
+		return
+	}
+	// before -> after: a differing pair is the lifecycle moving (Provisioning -> Initializing ->
+	// Running, or -> Terminated), an equal pair confirms the pod is still observed, not stuck.
+	before := statusSignature(tp.pod)
+	applyClaim(tp.pod, &nc.Status, h.nowFn())
+	log.V(1).Info("observed pod status", "before", before, "after", statusSignature(tp.pod))
 }
 
 // readyExpired maintains the not-usable clock and reports whether it has run past the
@@ -872,41 +828,12 @@ func (h *Handler) observeReady(tp *trackedPod, state provider.InstanceState) {
 	p.provisioningAt = time.Time{} // spent; never observe this pod again
 }
 
-// setEndpoint stamps a reachable address onto the Pod's annotation — the one assignment
-// site, wherever the address came from. persistMetadata then patches it to the API
-// server (PodIP cannot hold a DNS name — see applyState).
-//
-// Callers, and what each knows:
-//
-//   - CreatePod — an address MINTED at create (Modal's connect URL, which exists before
-//     the sandbox does and is never reported again);
-//   - reconcileOnce — one OBSERVED at boot (AWS assigns a public DNS name only once EC2
-//     has one, so it can only arrive on the read path);
-//   - UpdatePod — nothing new; it re-applies what VK's replacement Pod may have dropped.
-//
-// An empty address is ignored, not cleared, which is what lets those coexist: a provider
-// that published at create and reports no observed endpoint never erases a working
-// address. Never a credential — see persistCredential.
-//
-// Callers stamping a tracked pod's own Pod must hold h.mu.
+// setEndpoint stamps the address on the Pod's annotation; persistEndpoint writes it to the
+// API server (PodIP cannot hold a DNS name). An empty address is ignored, never cleared, so
+// a create-time address (Modal) survives polls that report none. Callers stamping a tracked
+// pod's own Pod must hold h.mu.
 func setEndpoint(pod *corev1.Pod, endpoint string) {
 	setAnnotation(pod, nebulav1alpha1.EndpointAnnotation, endpoint)
-}
-
-// setInstanceID stamps the provider's instance id on the Pod. One stamping site —
-// CreatePod, the moment Provision returns it — and, unlike the endpoint, no read-path
-// site that re-applies it every tick.
-//
-// So this is not the only way the id reaches etcd, and must not become it: a re-adopted
-// pod (see GetPod) learns its id from the provider's List without any Pod to stamp, which
-// is why persistMetadata falls back to trackedPod.instance. Anything that drops the
-// annotation from a tracked copy depends on that fallback to recover.
-//
-// It rides the Pod so the NodeClaim controller can record it from an object it already
-// has, instead of asking the provider for a full instance list on every reconcile (see
-// InstanceIDAnnotation). Same never-cleared rule as the endpoint.
-func setInstanceID(pod *corev1.Pod, id string) {
-	setAnnotation(pod, nebulav1alpha1.InstanceIDAnnotation, id)
 }
 
 // setAnnotation writes one annotation on the Pod, ignoring an empty value rather than
@@ -983,76 +910,28 @@ func (h *Handler) emit(pod *corev1.Pod) {
 	}
 }
 
-// persistMetadata writes the annotations VK owns — the address and the instance id — from
-// the emitted Pod to the API server. It is the write half for whichever path stamped them
-// (see setEndpoint, setInstanceID), and runs inside the notify wrapper, just before VK's
-// status callback, which would drop these metadata changes.
-//
-// Both in ONE patch: they are usually stamped together by CreatePod, and a second write per
-// Pod would be a second round trip on the provisioning path for a value that fits beside
-// the first.
-//
-// Because the poll loop re-emits every pod each tick, this is also the retry for any failed
-// patch. It carries no credential — a token is written once on the create path.
-//
-// It runs per pod per tick, so anything unconditional is multiplied by the whole fleet;
-// hence the dedup below.
-//
-// Best-effort: a nil client (tests) is a no-op, and a failure is retried next tick.
-func (h *Handler) persistMetadata(ctx context.Context, pod *corev1.Pod) {
-	if h.client == nil {
+// persistEndpoint patches the emitted Pod's endpoint annotation to the API server, skipping
+// a value already written. Every tick re-emits the Pod, so a failed patch retries on the
+// next one. A nil client (tests) is a no-op.
+func (h *Handler) persistEndpoint(ctx context.Context, pod *corev1.Pod) {
+	endpoint := pod.Annotations[nebulav1alpha1.EndpointAnnotation]
+	if h.client == nil || endpoint == "" {
+		return
+	}
+	h.mu.Lock()
+	tp, tracked := h.tracked[key(pod.Namespace, pod.Name)]
+	done := tracked && tp.patchedEndpoint == endpoint
+	h.mu.Unlock()
+	if done {
 		return
 	}
 
-	want := podMeta{
-		endpoint:   pod.Annotations[nebulav1alpha1.EndpointAnnotation],
-		instanceID: pod.Annotations[nebulav1alpha1.InstanceIDAnnotation],
-	}
-
-	h.mu.Lock()
-	// An untracked pod has nothing to compare against, so everything it carries is
-	// patched: these annotations are the only place those values reach a reader.
-	if tp, tracked := h.tracked[key(pod.Namespace, pod.Name)]; tracked {
-		// The ANNOTATION wins: it is the value already offered to readers, so etcd stays the
-		// source of truth. trackedPod.instance is the fallback for the paths that hold an id
-		// without one ever being stamped on the Pod — a re-adopted pod (see GetPod), and one
-		// whose copy UpdatePod replaced from the API server before the patch landed. They are
-		// the same value wherever both exist.
-		//
-		// Load-bearing, not belt-and-braces: nothing re-derives this annotation later (see
-		// setInstanceID), so an id missing here is missing for the instance's whole life, and
-		// with it status.InstanceID — leaving teardown to search the provider by claim name
-		// and logship to skip the Pod entirely.
-		if want.instanceID == "" {
-			want.instanceID = tp.instance
-		}
-		want = want.minus(tp.patchedMeta)
-	}
-	h.mu.Unlock()
-
-	if !want.empty() {
-		h.patchMeta(ctx, pod, want)
-	}
-}
-
-// patchMeta merge-patches VK's metadata onto the Pod, which needs its own write since VK's
-// status callback drops metadata. Scoped to the annotations want actually carries, so it
-// does not collide with the status write that follows.
-//
-// The ONLY write of these annotations, and persistMetadata its only caller, so every
-// address — minted at create or observed at boot — and every instance id reaches etcd
-// through here. Unset fields are omitted rather than sent empty, so nothing here ever
-// clears a value: the annotations are where those facts live for the Pod's life.
-//
-// patchedMeta advances only on success, so a failed patch retries next tick. NotFound is
-// ignored — the Pod is gone.
-func (h *Handler) patchMeta(ctx context.Context, pod *corev1.Pod, want podMeta) {
 	patch, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{"annotations": want.annotations()},
+		"metadata": map[string]any{"annotations": map[string]string{
+			nebulav1alpha1.EndpointAnnotation: endpoint,
+		}},
 	})
 	if err != nil {
-		// A fixed-shape map cannot realistically fail to marshal; guard anyway so a future
-		// change surfaces rather than panics.
 		logf.FromContext(ctx).WithName("vnode-handler").Error(err,
 			"marshal pod annotation patch", "pod", key(pod.Namespace, pod.Name))
 		return
@@ -1061,23 +940,15 @@ func (h *Handler) patchMeta(ctx context.Context, pod *corev1.Pod, want podMeta) 
 		ctx, pod.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
 		if !apierrors.IsNotFound(err) {
 			logf.FromContext(ctx).WithName("vnode-handler").Error(err,
-				"persist pod annotations; the poll loop retries next tick",
-				"pod", key(pod.Namespace, pod.Name), "endpoint", want.endpoint,
-				"instanceID", want.instanceID)
+				"persist pod endpoint; the poll loop retries next tick",
+				"pod", key(pod.Namespace, pod.Name), "endpoint", endpoint)
 		}
-		return // leave patchedMeta unchanged so the next tick retries
+		return
 	}
 
-	// Record success so subsequent ticks skip the patch until a value changes. Only the
-	// fields this patch carried: an unset one says nothing about what is already there.
 	h.mu.Lock()
 	if tp, ok := h.tracked[key(pod.Namespace, pod.Name)]; ok {
-		if want.endpoint != "" {
-			tp.patchedMeta.endpoint = want.endpoint
-		}
-		if want.instanceID != "" {
-			tp.patchedMeta.instanceID = want.instanceID
-		}
+		tp.patchedEndpoint = endpoint
 	}
 	h.mu.Unlock()
 }
@@ -1158,8 +1029,8 @@ func (h *Handler) markStatus(pod *corev1.Pod, phase corev1.PodPhase, reason, msg
 }
 
 // recordBlock classifies a Provision failure into a BlockScope and records it for baseTTL
-// plus jitter, so placement fails over instead of retrying the same candidate. A no-op with
-// no blocklist wired, or when the error yields an empty scope.
+// plus jitter, so placement fails over instead of retrying the same candidate. It reports
+// whether the error named a scope; with no blocklist wired nothing is recorded either way.
 //
 // The provider owns the scope: the handler resolves the requested accelerator off the Pod
 // (the error does not carry it) and passes it in, but never assembles the scope itself, so
@@ -1172,11 +1043,7 @@ func (h *Handler) markStatus(pod *corev1.Pod, phase corev1.PodPhase, reason, msg
 // accelerators. DenyAll (auth/quota) ignores the accelerator: it fails for all.
 func (h *Handler) recordBlock(
 	ctx context.Context, pod *corev1.Pod, region string, baseTTL time.Duration, err error,
-) {
-	if h.blocklist == nil {
-		return
-	}
-
+) bool {
 	accel, count, _ := util.AcceleratorRequest(pod)
 	accelerator := util.AcceleratorPool(accel, count)
 	scope := h.prov.ClassifyProvisionError(err, accelerator, region)
@@ -1184,7 +1051,7 @@ func (h *Handler) recordBlock(
 	if scope == (provider.BlockScope{}) {
 		// An error we do not know how to blocklist. Do not install a wildcard block that
 		// would exclude the whole provider.
-		return
+		return false
 	}
 	if scope.Deny == provider.DenyWorkload {
 		scope.Workload = util.WorkloadKey(pod)
@@ -1201,7 +1068,10 @@ func (h *Handler) recordBlock(
 	logf.FromContext(ctx).WithName("vnode-blocklist").Info(
 		"recording blocklist entry for failed placement",
 		"provider", h.prov.Name(), "scope", scope, "ttl", ttl.String(), "error", err.Error())
-	h.blocklist.Record(h.prov.Name(), scope, ttl)
+	if h.blocklist != nil {
+		h.blocklist.Record(h.prov.Name(), scope, ttl)
+	}
+	return true
 }
 
 // failedPlacement is a placement the poll loop found failed, whose block it records after

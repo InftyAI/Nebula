@@ -156,7 +156,7 @@ func buildPod(local *corev1.Pod, s podSpec) *corev1.Pod {
 
 	c := &spec.Containers[0]
 	c.VolumeMounts = nil
-	// virtual-kubelet has already resolved every reference, so nothing here points back at the
+	// Provision has already resolved every reference, so nothing here points back at the
 	// home cluster.
 	c.Env = envVars(s.env)
 

@@ -101,9 +101,7 @@ func TestKubeletServer_AdvertisesInternalIPOnly(t *testing.T) {
 func TestKubeletServer_ServesLogsOverTLS(t *testing.T) {
 	lp := newLoggingProvider(&fakeProvider{provisionID: "inst-1"}, "hello over tls\n")
 	h := NewHandler(lp, nil, nil, openCluster())
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	s, base := startTestKubeletServer(t, map[string]*Handler{"nebula-fake": h})
 
@@ -138,9 +136,7 @@ func TestKubeletServer_ServesLogsOverTLS(t *testing.T) {
 func TestKubeletServer_ServesExecOverTLS(t *testing.T) {
 	ep := newExecProvider(&fakeProvider{provisionID: "inst-1"}, newExecProcess("hi from exec\n", "", 0))
 	h := NewHandler(ep, nil, nil, openCluster())
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	_, base := startTestKubeletServer(t, map[string]*Handler{"nebula-fake": h})
 
@@ -166,9 +162,7 @@ func TestKubeletServer_ServesExecOverTLS(t *testing.T) {
 func TestKubeletServer_ExecReportsExitCode(t *testing.T) {
 	ep := newExecProvider(&fakeProvider{provisionID: "inst-1"}, newExecProcess("", "boom\n", 3))
 	h := NewHandler(ep, nil, nil, openCluster())
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	_, base := startTestKubeletServer(t, map[string]*Handler{"nebula-fake": h})
 
@@ -213,12 +207,8 @@ func TestKubeletServer_ResolvesAcrossProviders(t *testing.T) {
 	modalish := newLoggingProvider(&fakeProvider{provisionID: "sb-1"}, "from modal\n")
 	awsish := newLoggingProvider(&fakeProvider{provisionID: "i-1"}, "from aws\n")
 	hModal, hAWS := NewHandler(modalish, nil, nil, openCluster()), NewHandler(awsish, nil, nil, openCluster())
-	if err := hModal.CreatePod(context.Background(), testPod("default", "on-modal")); err != nil {
-		t.Fatalf("CreatePod(modal): %v", err)
-	}
-	if err := hAWS.CreatePod(context.Background(), testPod("default", "on-aws")); err != nil {
-		t.Fatalf("CreatePod(aws): %v", err)
-	}
+	provisionAndAdopt(t, hModal, testPod("default", "on-modal"))
+	provisionAndAdopt(t, hAWS, testPod("default", "on-aws"))
 
 	_, base := startTestKubeletServer(t, map[string]*Handler{"nebula-modal": hModal, "nebula-aws": hAWS})
 
@@ -239,9 +229,7 @@ func TestKubeletServer_ProviderErrorIsNotSwallowed(t *testing.T) {
 	broken := newLoggingProvider(&fakeProvider{provisionID: "inst-1"}, "")
 	broken.logsErr = fmt.Errorf("provider API unreachable")
 	h := NewHandler(broken, nil, nil, openCluster())
-	if err := h.CreatePod(context.Background(), testPod("default", "p1")); err != nil {
-		t.Fatalf("CreatePod: %v", err)
-	}
+	provisionAndAdopt(t, h, testPod("default", "p1"))
 
 	_, base := startTestKubeletServer(t, map[string]*Handler{"nebula-fake": h})
 

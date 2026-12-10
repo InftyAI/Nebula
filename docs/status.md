@@ -7,19 +7,20 @@ layers, and each one deliberately knows less than the one below it:
 provider API (EC2 states, Modal exit codes, ...)
         |  each adapter's toState
         v
-provider.InstanceState        Pending | Running | Terminated | Failed
-        |  pkg/vnode/status.go applyState
+InstanceState                 Provisioning | Pending | Running | NotReady | Failed | Terminated
+        |  Provision (instanceID, Allocated), then the poll loop (applyObservation)
         v
-Pod.status                    phase + reason + Ready condition
-        |  internal/controller desiredPhase
+NodeClaim.status              Ready condition, endpoint, phase
+        |  pkg/vnode/status.go applyClaim
         v
-NodeClaim.status.phase        Provisioning | Allocated | Terminating | Terminated
+Pod.status                    phase + reason + Ready condition, endpoint annotation
 ```
 
-The narrowing is the point. `InstanceState` is a closed four-value set so the
-control plane never branches on a provider name, and the NodeClaim reads only the
-Pod — never the provider — so there is exactly one place where provider vocabulary
-enters the system.
+The narrowing is the point. `InstanceState` is a closed set so the control plane never
+branches on a provider name. The NodeClaim records it as conditions, and the Pod is derived
+from the claim, never the other way round: the poll loop writes the claim first, and a
+failed write leaves the Pod as it was until the next tick. The claim takes from the Pod only
+what the Pod is the source of: that it was seen, and that it is being deleted.
 
 - [Pod and NodeClaim status](#pod-and-nodeclaim-status)
 - [Provider mappings](#provider-mappings)
@@ -35,66 +36,61 @@ enters the system.
 
 ## Pod and NodeClaim status
 
-Pod status and NodeClaim status come from different sources. The Pod is the
-runtime surface users watch. The NodeClaim is the coarse ledger that protects
-teardown.
+The NodeClaim is the instance's record: its state, address and how it ended, written by the
+virtual node's poll loop. The Pod is the runtime surface users watch, derived from it.
 
-| Pod phase | reason | writer | instance exists? | claim phase |
-|---|---|---|---|---|
-| `Pending` | `Provisioning` | `CreatePod`, before `Provision` | no | `Provisioning` (grace applies) |
-| `Pending` | `Provisioning` | held, after an UNRESERVED `Provision` | yes, unreserved | `Provisioning` (grace applies) |
-| `Pending` | `Initializing` | `CreatePod`, after a RESERVED `Provision` | yes | `Allocated` |
-| `Pending` | `Initializing` | `applyState` ← `InstancePending` | yes | `Allocated` |
-| `Running` | `Running` | `applyState` ← `InstanceRunning` | yes | `Allocated` |
-| `Failed` | `ProvisionFailed` | `CreatePod` | no | `Terminated` (via `isTerminal`) |
-| `Failed` | `Failed` | `applyState` ← `InstanceFailed` | yes | `Terminated` |
-| `Failed` | `ReadinessTimeout` | `applyReadinessTimeout`, poll loop | yes, still running | `Terminated` |
-| `Failed` | `Terminated` | `applyState` ← `InstanceTerminated` | gone | `Terminated` |
-| `Succeeded` | `Terminated` | `DeletePod` | gone | `Terminated` |
+| instance | claim `Ready` | claim phase | Pod phase / reason |
+|---|---|---|---|
+| gated (the Provisioner's message on `PodScheduled`) | — | `Provisioning` | `Pending` / `SchedulingGated` |
+| `Provisioning` (no capacity yet) | `False` / `Provisioning` | `Provisioning` | `Pending` / `Provisioning` |
+| `Pending` (booting) | `False` / `Initializing` | `Allocated` | `Pending` / `Initializing` |
+| `Running` | `True` / `Running` | `Allocated` | `Running` / `Running`, Ready |
+| `NotReady` | `False` / `NotReady` | `Allocated` | `Running` / `Running`, not Ready |
+| listed `Failed` with a cause | `False` / `ProvisionFailed` | `Terminated` | `Failed` / `ProvisionFailed` |
+| listed `Failed` | `False` / `Failed` | `Terminated` | `Failed` / `Failed` |
+| never ready within the deadline | `False` / `ReadinessTimeout` | `Terminated` | `Failed` / `ReadinessTimeout` |
+| missing from `List` | `False` / `Terminated` | `Terminated` | `Failed` / `Terminated` |
 
-`Running` also sets `Ready=True`. A Pod carrying a `DeletionTimestamp` maps to
-`Terminating` from any non-terminal phase. When the served Pod is ABSENT: after
-`Allocated`/`Terminating`, the claim deletes itself and the terminate finalizer runs;
-before `Allocated`, it waits `placementGracePeriod` first.
+Phase `Terminated` says the instance ended, and `Ready`'s reason and message say how. The
+condition's `lastTransitionTime` records when the instance became ready, and when it stopped.
 
-The endpoint annotation is written on whichever path first knows the address, which
-differs by provider and is independent of phase. A provider that mints a connect URL
-at create time (Modal) publishes it from `CreatePod`, alongside the Secret holding
-the matching bearer token — so the endpoint is on the Pod before it is `Running`. A
-provider whose address only exists once the instance boots (AWS's public DNS name)
-reports it through `List()`, so the poll loop publishes it. Nothing ever clears the
-annotation: once written it stays for the Pod's life, which is what lets the two
-paths coexist and what makes the address survive a manager restart.
+Two endings have no instance report behind them, so the virtual node writes the Pod and the
+NodeClaim controller records `Terminated` from it, with `Ready=False` and reason `Terminated`
+(the Pod keeps the specific one):
+`CreatePod` failing a bound Pod with nothing to adopt (`ProvisionFailed`), and `DeletePod`
+(`Succeeded` / `Terminated`).
 
-Note the two writers. `CreatePod` writes the rows around the `Provision` call;
-every other non-terminal row comes from `applyState`, driven by the poll loop, and
-is therefore only reachable for an instance the provider returned from `List()`.
+An ending is written once and freezes the record: a later report cannot revive an instance
+its Pod already ended on.
 
-`Provisioning` is written *before* `Provision` is called. That call can run for
-minutes (AWS sweeps a region's zones on a capacity error, bounded at 2), and until
-it returns this is the only explanation the Pod carries.
+`Running` also sets `Ready=True`. `Allocated` is written from the provider's answer,
+never read off the Pod: by `Provision` before the gate comes off, and by the poll loop.
+While the Pod is gated its status carries no phase of ours; the `PodScheduled`
+condition's message says what the Provisioner is waiting on. A Pod carrying a
+`DeletionTimestamp` maps to `Terminating` from any non-terminal phase. When the served
+Pod is ABSENT: once the claim has any phase, it deletes itself and the terminate
+finalizer runs; before that, it waits `placementGracePeriod` first.
 
-Emitting it early is safe; *tracking* it early is not. The poll loop maps a tracked
-Pod absent from `List()` to `Terminated`, which is unrecoverable (Pod phases are
-terminal-sticky and the claim reclaims on that phase), so a tick landing mid-
-provision would tear down the instance the call is about to return. `CreatePod`
-therefore emits without storing, and stores only once `Provision` returns.
+The instance's address lives on its NodeClaim (`status.endpoint`); the Pod's endpoint
+annotation is a copy, so a reader that must trust it reads the claim, which only Nebula
+writes. It is recorded on whichever path first knows the address, which differs by
+provider and is independent of phase. A provider that mints a connect URL at create time
+(Modal) has it from `Provision`, which records it with the instance id, after the Secret
+holding the matching bearer token was written; the virtual node copies it onto the Pod
+when it adopts the instance, so the endpoint is on the Pod before it is `Running`, and a
+restart before the bind loses nothing. A provider whose address only exists once the
+instance boots (AWS's public DNS name) reports it through `List()`: the poll loop writes it
+to the claim, and onto the Pod only once that write succeeds. An address that moves
+replaces the old one; an empty report never clears it.
 
 `Provision` returns `(id, reserved, error)`. `reserved` means the provider committed
 capacity, not merely accepted the request: AWS always does (`CreateFleet` with
 `FleetTypeInstant` is synchronous), RunPod always does for the same reason (`POST
 /pods` allocates a host before it answers, and a shortage comes back as an error), a
-fresh Modal sandbox never does (the GPU may still be queued). Only a reserved instance advances to `Initializing`; an unreserved
-id holds at `Provisioning`, which is still exactly true — the id is real and must be
-reclaimed, but nothing is allocated. Either way the Pod is now tracked: `reserved`
-constrains what the status may claim, not what is owed, and says nothing about
-readiness — that is `applyState`'s job one tick later.
-
-That hold is short-lived by design. One poll tick later the same queued sandbox
-reads `Initializing`, because a provider that queues cannot tell queued from booting
-(see below). For that window the claim is `Provisioning` rather than `Allocated`, so an
-orphan waits the grace period instead of being reclaimed at once — teardown still
-resolves the instance from `List()`, so nothing leaks.
+Modal sandbox does once its GPU is placed. Only a reserved instance makes the claim
+`Allocated` and lets the Pod bind. An unreserved one records its id, and the poll loop
+settles the claim from `List`: a state past `Provisioning` makes it `Allocated`, a refusal or
+a missing instance ends it, and the Provisioner then deletes it so placement tries again.
 
 Important details:
 
@@ -102,11 +98,9 @@ Important details:
   ready. It is the teardown guard: a later Pod disappearance is trusted as real
   teardown, not cache lag, and is reclaimed with no grace period.
 - A booting instance is `Allocated` too — just as real and just as billable as a
-  serving one. There is no `Initializing` claim phase; readiness lives on the Pod
-  alone. Note `Pending` carries two reasons: the phase alone cannot separate
-  "nothing exists yet" from "exists and booting", so the claim keys off
-  `status.reason`, which is why the reasons are declared once as `PodReason*` in
-  `api/v1alpha1`.
+  serving one. There is no `Initializing` claim phase; readiness is the `Ready`
+  condition's. The Pod reasons are declared once as `PodReason*` in `api/v1alpha1`, since
+  the claim's `Ready` reason carries the same values.
 - Only `Provisioning` fails to earn the guard. If the Pod is absent then, the
   controller waits `placementGracePeriod` (15 seconds) before deleting an orphaned
   claim. An unreserved instance reads `Provisioning` even though it exists, so it
@@ -115,8 +109,8 @@ Important details:
 - `NodeClaimStatus.InstanceID` is recorded on a best-effort basis. The finalizer
   prefers it when present, but can still recover by matching provider instances
   by claim name through `List()`.
-- NodeClaim does not mirror logs, restarts, container state, or fine-grained
-  runtime health. Those belong on the Pod.
+- NodeClaim does not mirror logs, restarts or container state: one state per instance,
+  as the provider reports it, is all it records.
 
 ---
 
@@ -267,7 +261,7 @@ One RunPod Pod per NodeClaim, read through REST v2's `status`, which (unlike v1'
   would exceed RunPod's 191-character cap is refused at `Provision` rather than
   truncated — two truncated claims would collide onto one Pod.
 - The endpoint is **derived, not read back**: `https://<podID>-<port>.proxy.runpod.net`
-  is known at create time, so it is published from `CreatePod` like Modal's, but with
+  is known at create time, so it is published at adoption like Modal's, but with
   no token — that proxy is unauthenticated. Every TCP port is exposed as `/http`, so a
   raw-TCP service is not reachable through it; UDP and SCTP ports are not exposed.
 - **Neither `kubectl logs` nor `kubectl exec` works yet.** v2 streams logs over SSE
@@ -345,8 +339,9 @@ The clock starts at `Initializing`, not at `Provision` — that call has its own
 can legitimately run for minutes. Any other state resets it, so a demoted instance gets a
 fresh budget.
 
-Failing the Pod is the whole action; teardown and replacement are the ordinary terminal-Pod
-path (reap → `DeletePod` → `Terminate`, then the owner places a replacement).
+The poll loop records `ReadinessTimeout` on the claim, with `Terminated`, and the Pod fails from
+it. That is the whole action; teardown and replacement are the ordinary terminal-Pod path (reap
+→ `DeletePod` → `Terminate`, then the owner places a replacement).
 
 - **The reason is not `Failed`.** The provider never reported a failure, so it points at the
   workload's probe rather than the instance.

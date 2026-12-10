@@ -102,8 +102,15 @@ kubectl apply Pod/Deployment
                            +-----------------------+
                            | placement controller  |
                            | NodePool -> candidate |
-                           | NodeClaim first       |
-                           | nodeSelector + ungate |
+                           | creates the NodeClaim |
+                           +-----------------------+
+                                      |
+                                      v
+                           +-----------------------+
+                           | Provisioner           |
+                           | Provision while gated |
+                           | refused -> next cand. |
+                           | Allocated -> ungate   |
                            +-----------------------+
                                       |
                                       v
@@ -116,7 +123,7 @@ kubectl apply Pod/Deployment
                                       v
                            +-----------------------+
                            | provider VK handler   |
-                           | CreatePod -> Provision|
+                           | GetPod -> adopt       |
                            | DeletePod -> Terminate|
                            | List poll -> PodStatus|
                            +-----------------------+
@@ -203,20 +210,21 @@ Follow one GPU Pod from creation to teardown:
    already structured so price or weight ranking can replace the inner ordering
    without changing the rest of the controller; widening the enum is the switch.
 
-4. **Create the ledger first.** Before the Pod can bind, the controller creates a
-   deterministic NodeClaim named from the Pod namespace/name. The claim records
-   the Pod UID, provider, capacity type, provider-local region, accelerator pool
-   (`type:count`), and pool name. If a same-named claim exists for an older Pod
-   UID, the new Pod stays gated until the NodeClaim backstop reaps the stale
-   claim.
+4. **Create the claim.** The controller creates a deterministic NodeClaim named
+   from the Pod namespace/name. The claim records the Pod UID, provider, capacity
+   type, provider-local region, accelerator pool (`type:count`), and pool name. It
+   is the attempt: one live claim per Pod, and the Pod stays gated. If a same-named
+   claim exists for an older Pod UID, the new Pod waits until the NodeClaim backstop
+   reaps the stale claim.
 
-5. **Ungate atomically.** In one Pod update, the placement controller:
-
-   - writes `spec.nodeSelector[nebula.inftyai.com/provider] = <provider>`;
-   - writes `nebula.inftyai.com/capacity-type` when the chosen tier is explicit;
-   - writes `nebula.inftyai.com/region` when the chosen region is explicit;
-   - writes `nebula.inftyai.com/blocklist-ttl` when the pool sets one;
-   - removes only Nebula's scheduling gate.
+5. **Provision while gated.** The provider's Provisioner (one per provider, in the
+   manager) picks up the claim and calls `Handler.Provision` on that provider's
+   virtual node. It reads the egress policy from the NodePool and the tier and
+   region from the claim, resolves the Pod's env from the virtual node's Secret and
+   ConfigMap caches, and calls `provider.Provision`. On success it records the
+   instance ID and `Allocated` on the claim, then writes
+   `spec.nodeSelector[nebula.inftyai.com/provider] = <provider>` and removes only
+   Nebula's scheduling gate, in one Pod update.
 
    If no candidate can serve the Pod, the Pod is left gated, and the message of
    its `PodScheduled` condition (reason `SchedulingGated`) says why: no NodePool,
@@ -229,23 +237,26 @@ Follow one GPU Pod from creation to teardown:
 6. **Bind through Kubernetes.** Once the gate is gone, the native scheduler sees
    the provider nodeSelector and binds the Pod to `nebula-<provider>`.
 
-7. **Provision in the virtual kubelet.** The provider's VK handler observes the
-   bound Pod and calls `CreatePod`. It derives the claim name from the Pod, reads
-   `CapacityType` and `Region` from annotations, builds
-   `ProvisionRequest{ClaimName, CapacityType, Region}`, and calls
-   `provider.Provision`. The placement controller never provisions directly.
+7. **Adopt in the virtual kubelet.** virtual-kubelet calls `GetPod` before
+   `CreatePod`; `GetPod` adopts the instance the claim records, checked with
+   `provider.Get`. `CreatePod` is reached only when there is nothing to adopt, and
+   fails the Pod, which is bound and cannot go back.
 
 8. **Observe by polling.** Each virtual node periodically calls `provider.List()`
    and matches instances back to tracked Pods by claim name. The default cadence
    is 15 seconds; providers can override it through `Capabilities.PollInterval`.
-   Observed instance state is projected onto Pod status and endpoint metadata.
+   Observed instance state and address are recorded on the NodeClaim, and the Pod's
+   status and endpoint annotation are derived from what the claim records.
 
-9. **Fail over on provision errors.** When `Provision` fails, the VK handler asks
-   the provider to classify the error into a `BlockScope`, using the accelerator
-   and region from the failed request. The shared blocklist records that scope for
-   the Pod's blocklist TTL plus jitter. The Pod is marked Failed; the placement
-   controller deletes terminal controller-owned Pods so their owner recreates a
-   fresh gated Pod that skips the blocked candidate. An instance later listed as
+9. **Fail over on provision errors.** When `Provision` fails, the handler asks the
+   provider to classify the error into a `BlockScope`, using the accelerator and
+   region from the failed request. A scope is recorded in the shared blocklist for
+   the Pod's blocklist TTL plus jitter, and the claim is deleted: its finalizer tears
+   down anything the create made, and placement picks the next candidate for the
+   same, still-gated Pod. An error that names no scope keeps the claim and retries it
+   every 30s: failing the Pod would only have its owner recreate it onto the same
+   candidate. An instance
+   later listed as
    `InstanceFailed` with an `Err` takes the same path from the poll loop: `ErrNoCapacity`
    blocks the candidate, `ErrSpec` (the Pod's own spec refused) blocks it for that Pod's
    workload alone, for 10 minutes.
@@ -258,37 +269,42 @@ Follow one GPU Pod from creation to teardown:
 
 ### Status Flow
 
-Pod status and NodeClaim status come from different sources. The Pod is the
-runtime surface users watch. The NodeClaim is the coarse ledger that protects
-teardown.
+The NodeClaim records the instance; the Pod, the runtime surface users watch, is derived
+from it. See [status.md](status.md) for the full mapping.
 
 ```
-Pod.status, written by pkg/vnode
-  CreatePod success        -> Pending / Provisioning
-  CreatePod error          -> Failed / ProvisionFailed
-  List sees Pending        -> Pending / Initializing
-  List sees Running        -> Running / Ready=True / endpoint annotation
-  List sees Failed         -> Failed / Failed
-  List misses instance     -> Failed / Terminated
-  DeletePod success        -> Succeeded / Terminated
+NodeClaim.status, written by the virtual kubelet (facts about the instance)
+  Provision returns an id            -> instanceID (and a create-time endpoint)
+  Provision returns Reserved         -> Allocated
+  List sees an unreserved one placed -> Allocated (refused or missing -> Terminated)
+  List sees the recorded id          -> Ready condition, endpoint
+  List sees it end, or misses it     -> Terminated, with Ready's reason saying how
+  readiness deadline passes          -> Terminated, Ready reason ReadinessTimeout
 
-NodeClaim.status, written by NodeClaim controller
-  present Pod, no instance yet       -> Provisioning
-  present Pod, initializing instance -> Initializing
-  present Running Pod                -> Allocated
+Pod.status, written by pkg/vnode
+  from the claim                     -> phase, reason, Ready, endpoint annotation
+  CreatePod (nothing to adopt)       -> Failed / ProvisionFailed
+  DeletePod success                  -> Succeeded / Terminated
+
+NodeClaim.status, written by NodeClaim controller (what the Pod is the source of)
+  present Pod                        -> Provisioning
   present deleting Pod               -> Terminating
-  present terminal Pod               -> Terminated
-  absent after Allocated/Terminating -> delete self -> terminate finalizer
-  absent before Allocated            -> wait placementGracePeriod, then delete
+  present terminal Pod               -> Terminated (CreatePod and DeletePod endings)
+  absent after any phase             -> delete self -> terminate finalizer
+  absent before any phase            -> wait placementGracePeriod, then delete
 ```
 
 Important details:
 
-- `Allocated` is the teardown guard. Once a claim has seen a Running Pod, a later Pod
-  disappearance is trusted as real teardown, not cache lag.
-- `Provisioning` and `Initializing` do not earn the guard. If the Pod is absent
-  before `Allocated`, the controller waits `placementGracePeriod` (15 seconds) before
-  deleting an orphaned claim.
+- Phases only move forward (`Provisioning < Allocated < Terminating < Terminated`), so
+  the two writers cannot undo each other. The virtual kubelet's writes carry a
+  `resourceVersion` precondition and are redone next tick on conflict.
+- The claim's facts come from the provider, never from the Pod, whose annotations
+  its owner can write.
+- `Allocated` is the teardown guard: the instance exists, so a later Pod disappearance
+  is real teardown, not cache lag.
+- If the Pod is absent before the claim has any phase, the controller waits
+  `placementGracePeriod` (15 seconds) before deleting an orphaned claim.
 - `NodeClaimStatus.InstanceID` is recorded on a best-effort basis. The finalizer
   prefers it when present, but can still recover by matching provider instances
   by claim name through `List()`.
@@ -357,10 +373,10 @@ Nebula uses one static virtual Node per registered provider. The node name is
 
 | VK method | Nebula action |
 | --- | --- |
-| `CreatePod(pod)` | Build `ProvisionRequest{ClaimName, CapacityType, Region}`, call `provider.Provision`, track returned instance ID, mark Pod Pending/Provisioning. |
+| `CreatePod(pod)` | Reached only when `GetPod` found nothing to adopt: mark the Pod Failed/ProvisionFailed. |
 | `UpdatePod(pod)` | Treat workload shape as immutable; refresh tracked metadata/spec while preserving computed status. |
 | `DeletePod(pod)` | Call `provider.Terminate(instanceID)`, mark Pod Succeeded/Terminated, drop local tracking. |
-| `GetPod` | Return tracked Pod, or re-adopt a live provider instance by claim name after a VK restart. |
+| `GetPod` | Return the tracked Pod, or adopt the instance the NodeClaim records, on first bind and after a restart. |
 | `GetPodStatus` / `GetPods` | Return tracked status or tracked Pods. |
 | `NotifyPods(cb)` | Start the provider `List()` poll loop and push status/endpoint changes through VK's callback. |
 
@@ -380,8 +396,8 @@ the container, so Nebula places external workloads but does not proxy their cons
 #### Interaction with Capacity Types
 
 Capacity type is a per-instance decision, not a node property. The placement
-controller writes `nebula.inftyai.com/capacity-type` onto the Pod, and
-`CreatePod` passes it through `ProvisionRequest`. This lets multiple Pods on the
+controller records it on the NodeClaim, and `Provision` passes it through
+`ProvisionRequest`. This lets multiple Pods on the
 same provider virtual node use different purchase models.
 
 #### Interaction with Regions
@@ -406,10 +422,9 @@ Reconcile behavior:
 
 - add the terminate finalizer before doing anything else;
 - fetch the served Pod by namespace/name and UID;
-- set coarse phase from the served Pod: `Provisioning`, `Allocated`, `Terminating`, or
-  `Terminated`;
-- best-effort record `status.instanceID` by matching the provider instance by
-  claim name;
+- set the phases the served Pod is the source of: `Provisioning` once seen, then
+  `Terminating` or `Terminated`, never moving a claim back (`Allocated` and
+  `status.instanceID` are the virtual kubelet's, from the provider);
 - when a previously observed Pod disappears, delete the claim so the finalizer
   runs teardown;
 - when a never-bound claim's Pod is absent, wait 15 seconds to protect against
@@ -624,14 +639,14 @@ Components designed to degrade without leaks:
   manager restarts with credentials available.
 - **Provider List temporarily failing.** VK skips that poll tick and retries on
   the next cadence. The NodeClaim finalizer does not release on transient list
-  errors, so teardown retries instead of abandoning the instance. A `List` failure
-  during post-restart re-adoption is likewise treated as *unknown*, not *absent*:
+  errors, so teardown retries instead of abandoning the instance. A failed read
+  during adoption is likewise treated as *unknown*, not *absent*:
   `Handler.GetPod` returns a non-nil Pod together with a non-NotFound error, which
   suppresses both a duplicate `CreatePod` and a premature `DeletePod` until the
   provider answers. Conflating the two would let one failed list mark a healthy Pod
   `Failed` for reaping while the paid instance kept running behind a zero instance id.
-- **Provider unreachable during `Provision`.** Every provision failure fails the Pod, so
-  placement can fail over rather than sit behind an attempt nothing re-enters. What the
+- **Provider unreachable during `Provision`.** A failure that names a scope deletes the
+  claim and fails over; one that names none retries the same claim. What the
   failure's *kind* still decides is the blocklist, and `provider.ClassifyError` is the
   single answer: a transport error or 503 files nothing, because it is not evidence about
   the candidate — the provider may well have accepted the request. An exhausted provision
@@ -650,11 +665,11 @@ manager reconciling controllers and owning virtual-node leases.
 Implemented:
 
 - Pod admission gate and provider taint toleration.
-- Pod placement through NodePool, NodeClaim, provider nodeSelector, and ungate.
+- Pod placement through NodePool and NodeClaim, provisioning while gated, then ungate.
 - Capacity-tier, provider, and provider-region candidate walk.
 - Shared TTL failover blocklist keyed by provider, accelerator pool, capacity
   type, and region.
-- Virtual Kubelet provider nodes with CreatePod/DeletePod/List polling.
+- Virtual Kubelet provider nodes that adopt, poll (`List`) and terminate.
 - NodeClaim terminate finalizer and 15-second cache-lag guard.
 - Modal, AWS, and e2e fake providers.
 

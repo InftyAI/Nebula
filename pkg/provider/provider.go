@@ -65,7 +65,9 @@ type Provider interface {
 	// Callers use it for honest status: an unreserved instance is not yet initializing, so
 	// its Pod stays at the provisioning reason. It says nothing about readiness, which is
 	// observed later through List/Get. reserved=false still carries the full teardown
-	// obligation; a provider that cannot tell the two apart returns true.
+	// obligation; a provider that cannot tell the two apart returns true. Provision is not
+	// asked again: List settles an unreserved instance, so it must report a refusal there,
+	// as InstanceFailed with Err, and capacity as any state past InstanceProvisioning.
 	//
 	// Idempotency: if an instance already exists for req.ClaimName (encoded in the
 	// provider's naming scheme, since most lack tags), return that id rather than creating
