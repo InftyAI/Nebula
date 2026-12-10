@@ -32,6 +32,7 @@ import (
 	vkapi "github.com/virtual-kubelet/virtual-kubelet/node/api"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -510,6 +511,7 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 	h.mu.Lock()
 	listSeq := h.storeSeq
 	h.mu.Unlock()
+	listedAt := h.nowFn().Time
 	instances, err := h.prov.List(ctx)
 	// The tick doubles as the credential probe: it runs on a cadence through the provider's
 	// auth path, so a token that dies mid-life shows up here every tick.
@@ -597,6 +599,7 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 	for _, o := range observed {
 		h.recordObservation(ctx, o)
 	}
+	h.observeUnallocated(ctx, byClaim, listedAt)
 
 	// V(1) so a healthy steady state stays quiet. updated, finished and gone split the tracked
 	// pods between them. All of them gone means the claim names don't line up with what List
@@ -630,6 +633,94 @@ func (h *Handler) reconcileOnce(ctx context.Context) {
 			notify(p)
 		}
 	}
+}
+
+// unallocatedListLag is how long after Provision records an instance a List may still omit it.
+// Past it, an omitted instance is gone.
+const unallocatedListLag = 30 * time.Second
+
+// observeUnallocated settles the claims Provision left without capacity. Their Pods are still
+// gated, so untracked, and this is the only loop that looks at them: one List for every
+// claim, rather than a Provision call per claim. A state past Provisioning has capacity (see
+// provider.InstanceProvisioning), so the claim is Allocated and the Provisioner ungates the
+// Pod. A refusal records its block and ends the claim, as does an instance that is gone; the
+// Provisioner then deletes it, and placement tries again.
+func (h *Handler) observeUnallocated(ctx context.Context, byClaim map[string]provider.Instance, listedAt time.Time) {
+	log := logf.FromContext(ctx).WithName("vnode-poll").WithValues("provider", h.prov.Name())
+	claims, err := h.cluster.UnallocatedClaims(ctx, h.prov.Name())
+	if err != nil {
+		log.Error(err, "could not list unallocated NodeClaims; they wait for the next tick")
+		return
+	}
+	for i := range claims {
+		nc := &claims[i]
+		base := nc.DeepCopy()
+		inst, present := byClaim[nc.Name]
+		o := observation{claim: nc.Name, instance: nc.Status.InstanceID}
+		var changed bool
+		switch {
+		case !present || inst.ID != nc.Status.InstanceID:
+			if !recordedBefore(nc, listedAt.Add(-unallocatedListLag)) {
+				continue
+			}
+			o.reason, o.message = endOf(provider.InstanceTerminated)
+			changed = applyObservation(nc, o)
+		case inst.State == provider.InstanceFailed && inst.Err != nil:
+			err := fmt.Errorf("external instance failed: %w", inst.Err)
+			if !h.blockRefusal(ctx, nc, inst.Region, err) {
+				continue // unblocked, the next attempt would go back to where this one failed
+			}
+			o.reason, o.message = reasonProvisionFailed, err.Error()
+			changed = applyObservation(nc, o)
+		case inst.State == provider.InstanceFailed || inst.State == provider.InstanceTerminated:
+			o.reason, o.message = endOf(inst.State)
+			changed = applyObservation(nc, o)
+		case inst.State == provider.InstanceProvisioning:
+			continue
+		default:
+			o.state, o.endpoint = inst.State, inst.Endpoint
+			changed = recordInstance(nc, inst.ID, true)
+			if applyObservation(nc, o) {
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		if err := h.cluster.PatchClaimStatus(ctx, nc, base); err != nil {
+			log.V(1).Info("could not settle an unallocated NodeClaim", "claim", nc.Name, "error", err.Error())
+			continue
+		}
+		log.Info("settled an unallocated NodeClaim", "claim", nc.Name, "instanceID", nc.Status.InstanceID,
+			"phase", nc.Status.Phase)
+	}
+}
+
+// recordedBefore reports whether nc's instance was recorded before t, from the condition
+// awaitCapacity set, or the claim's creation when it has none.
+func recordedBefore(nc *nebulav1alpha1.NodeClaim, t time.Time) bool {
+	at := nc.CreationTimestamp.Time
+	if c := meta.FindStatusCondition(nc.Status.Conditions, nebulav1alpha1.NodeClaimConditionReady); c != nil {
+		at = c.LastTransitionTime.Time
+	}
+	return at.Before(t)
+}
+
+// blockRefusal records the block for a refusal reported on an unallocated claim, as a failed
+// Provision would. The Pod is read for its accelerator and workload; false means it could not
+// be, and the claim is left for the next tick.
+func (h *Handler) blockRefusal(ctx context.Context, nc *nebulav1alpha1.NodeClaim, region string, err error) bool {
+	ref := nc.Spec.PodRef
+	pod, perr := h.cluster.Pod(ctx, ref.Namespace, ref.Name)
+	if perr != nil || string(pod.UID) != ref.UID {
+		return false
+	}
+	pool, perr := h.poolFor(ctx, pod)
+	if perr != nil {
+		pool = nil // the default TTL; a block with the wrong length beats no block
+	}
+	h.recordBlock(ctx, pod, region, blocklistTTLOf(pool), provider.WithTier(nc.Spec.CapacityType, err))
+	return true
 }
 
 // observation is what the poll loop saw of a tracked Pod's instance this tick, with the instance

@@ -241,6 +241,33 @@ type fakeCluster struct {
 	patchHook func()
 	// patchCtxErr is the ctx error the last successful patch ran under.
 	patchCtxErr error
+
+	// pods is what Pod serves, keyed namespace/name.
+	pods map[string]*corev1.Pod
+}
+
+// UnallocatedClaims serves the stored claims, filtered as the cache-backed one filters them.
+func (f *fakeCluster) UnallocatedClaims(_ context.Context, prov string) ([]nebulav1alpha1.NodeClaim, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	f.patchMu.Lock()
+	defer f.patchMu.Unlock()
+	var out []nebulav1alpha1.NodeClaim
+	for _, nc := range f.stored {
+		if nc.Spec.Provider == prov && nc.Status.InstanceID != "" && nc.DeletionTimestamp.IsZero() &&
+			(nc.Status.Phase == "" || nc.Status.Phase == nebulav1alpha1.NodeClaimProvisioning) {
+			out = append(out, *nc.DeepCopy())
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeCluster) Pod(_ context.Context, namespace, name string) (*corev1.Pod, error) {
+	if pod, ok := f.pods[key(namespace, name)]; ok {
+		return pod.DeepCopy(), nil
+	}
+	return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, name)
 }
 
 func (f *fakeCluster) PatchClaimStatus(ctx context.Context, nc, _ *nebulav1alpha1.NodeClaim) error {

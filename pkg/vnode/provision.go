@@ -45,7 +45,8 @@ var (
 	// after a create that answered with an error adopts the instance with no credential.
 	ErrProvisionFailed = errors.New("provision failed")
 	// ErrNotAllocated: the instance exists and its id is recorded, but the provider has not
-	// committed capacity to it yet. Asking again later is safe: Provision is idempotent.
+	// committed capacity to it yet. The poll loop settles the claim from here (see
+	// observeUnallocated); Provision is not asked again.
 	ErrNotAllocated = errors.New("instance created, capacity not committed yet")
 	// ErrInstanceLost: a re-ask found a different instance than the claim records, so this
 	// attempt cannot finish. The claim should be deleted for a fresh one; nothing is blocked.
@@ -130,6 +131,9 @@ func (h *Handler) Provision(ctx context.Context, pod *corev1.Pod, nc *nebulav1al
 	base := nc.DeepCopy()
 	changed := recordInstance(nc, res.InstanceID, res.Reserved)
 	if recordEndpoint(nc, res.InstanceID, res.ConnectURL) {
+		changed = true
+	}
+	if !res.Reserved && awaitCapacity(nc) {
 		changed = true
 	}
 	if changed {

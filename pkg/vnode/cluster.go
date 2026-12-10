@@ -52,6 +52,11 @@ type Cluster interface {
 	// the claim changed since base was read: several writers move a claim's phase, and a patch
 	// built on a stale cache read must not move it back.
 	PatchClaimStatus(ctx context.Context, nc, base *nebulav1alpha1.NodeClaim) error
+	// UnallocatedClaims lists the provider's claims that record an instance not yet Allocated
+	// and are not being deleted: the ones the poll loop settles (see observeUnallocated).
+	UnallocatedClaims(ctx context.Context, prov string) ([]nebulav1alpha1.NodeClaim, error)
+	// Pod reads a Pod, for the block a refused unallocated claim records.
+	Pod(ctx context.Context, namespace, name string) (*corev1.Pod, error)
 }
 
 // cachedCluster adapts the manager's client.
@@ -80,8 +85,42 @@ func (c *cachedCluster) Claim(ctx context.Context, name string) (*nebulav1alpha1
 	return &claim, nil
 }
 
+func (c *cachedCluster) UnallocatedClaims(ctx context.Context, prov string) ([]nebulav1alpha1.NodeClaim, error) {
+	var list nebulav1alpha1.NodeClaimList
+	if err := c.client.List(ctx, &list, client.MatchingLabels{nebulav1alpha1.ProviderLabel: prov}); err != nil {
+		return nil, err
+	}
+	out := list.Items[:0]
+	for _, nc := range list.Items {
+		if nc.Status.InstanceID != "" && nc.DeletionTimestamp.IsZero() &&
+			(nc.Status.Phase == "" || nc.Status.Phase == nebulav1alpha1.NodeClaimProvisioning) {
+			out = append(out, nc)
+		}
+	}
+	return out, nil
+}
+
+func (c *cachedCluster) Pod(ctx context.Context, namespace, name string) (*corev1.Pod, error) {
+	var pod corev1.Pod
+	if err := c.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &pod); err != nil {
+		return nil, err
+	}
+	return &pod, nil
+}
+
 func (c *cachedCluster) PatchClaimStatus(ctx context.Context, nc, base *nebulav1alpha1.NodeClaim) error {
 	return c.client.Status().Patch(ctx, nc, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// awaitCapacity marks an instance that holds no capacity yet as Provisioning on the claim. The
+// condition's lastTransitionTime then says when the instance was recorded, which is how
+// observeUnallocated tells a List that has not caught up from an instance that is gone.
+func awaitCapacity(nc *nebulav1alpha1.NodeClaim) bool {
+	reason, msg := readyReason(provider.InstanceProvisioning)
+	return meta.SetStatusCondition(&nc.Status.Conditions, metav1.Condition{
+		Type: nebulav1alpha1.NodeClaimConditionReady, Status: metav1.ConditionFalse,
+		Reason: reason, Message: msg,
+	})
 }
 
 // recordInstance applies what the provider says about a claim's instance — its id, and

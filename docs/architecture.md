@@ -276,6 +276,7 @@ from it. See [status.md](status.md) for the full mapping.
 NodeClaim.status, written by the virtual kubelet (facts about the instance)
   Provision returns an id            -> instanceID (and a create-time endpoint)
   Provision returns Reserved         -> Allocated
+  List sees an unreserved one placed -> Allocated (refused or missing -> Terminated)
   List sees the recorded id          -> Ready condition, endpoint
   List sees it end, or misses it     -> Terminated, with Ready's reason saying how
   readiness deadline passes          -> Terminated, Ready reason ReadinessTimeout

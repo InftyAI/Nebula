@@ -116,13 +116,15 @@ func TestProvisioner_ClaimIsInFlightOnlyDuringProvision(t *testing.T) {
 	}
 }
 
-func TestProvisioner_NotAllocatedStaysGatedAndRequeues(t *testing.T) {
+// No capacity yet leaves the Pod gated with no requeue: the poll loop settles the claim, and
+// its write is what reconciles the claim next.
+func TestProvisioner_NotAllocatedStaysGatedForThePollLoop(t *testing.T) {
 	prov := &fakeClaimProvisioner{err: fmt.Errorf("wrapped: %w", vnode.ErrNotAllocated)}
 	r, c := newProvisioner(t, []client.Object{gatedPod("p1", "default", "uid-1", "pool-a", ""), provisionClaim()}, prov)
 
 	res, err := reconcileProvisioner(r)
-	if err != nil || res.RequeueAfter != notAllocatedRequeue {
-		t.Fatalf("reconcile = %+v, %v; want RequeueAfter %v", res, err, notAllocatedRequeue)
+	if err != nil || res != (reconcile.Result{}) {
+		t.Fatalf("reconcile = %+v, %v; want no requeue", res, err)
 	}
 	got := getPod(t, c, "default", "p1")
 	if !hasGateNamed(got) {
@@ -130,6 +132,61 @@ func TestProvisioner_NotAllocatedStaysGatedAndRequeues(t *testing.T) {
 	}
 	if msg := scheduledCondition(t, got).Message; !strings.Contains(msg, "waiting for modal to allocate") {
 		t.Fatalf("gated reason = %q", msg)
+	}
+}
+
+// A claim already recording an instance is the poll loop's to settle: asking Provision again
+// would be a provider call per claim per pass.
+func TestProvisioner_RecordedInstanceIsNotAskedAgain(t *testing.T) {
+	nc := provisionClaim()
+	nc.Status.InstanceID = "sb-1"
+	prov := &fakeClaimProvisioner{}
+	r, c := newProvisioner(t, []client.Object{gatedPod("p1", "default", "uid-1", "pool-a", ""), nc}, prov)
+
+	if res, err := reconcileProvisioner(r); err != nil || res != (reconcile.Result{}) {
+		t.Fatalf("reconcile = %+v, %v", res, err)
+	}
+	if len(prov.provision) != 0 {
+		t.Fatalf("provisioned %v, want the recorded instance left to the poll loop", prov.provision)
+	}
+	if got := getPod(t, c, "default", "p1"); !hasGateNamed(got) {
+		t.Fatal("expected the Pod still gated")
+	}
+}
+
+// The poll loop ends a claim whose instance was refused or lost before allocation; the
+// Provisioner deletes it so placement tries again, and counts which it was.
+func TestProvisioner_EndedBeforeAllocationTriesAgain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reason, outcome string
+	}{
+		"refused": {reason: nebulav1alpha1.PodReasonProvisionFailed, outcome: metrics.AttemptRefused},
+		"lost":    {reason: nebulav1alpha1.PodReasonTerminated, outcome: metrics.AttemptLost},
+	} {
+		t.Run(name, func(t *testing.T) {
+			nc := provisionClaim()
+			nc.Spec.CapacityType, nc.Spec.Region = nebulav1alpha1.CapacityOnDemand, "us-east"
+			nc.Status.InstanceID, nc.Status.Phase = "sb-1", nebulav1alpha1.NodeClaimTerminated
+			nc.Status.Conditions = []metav1.Condition{{Type: nebulav1alpha1.NodeClaimConditionReady,
+				Status: metav1.ConditionFalse, Reason: tc.reason, Message: "no node", LastTransitionTime: metav1.Now()}}
+			prov := &fakeClaimProvisioner{}
+			r, c := newProvisioner(t, []client.Object{gatedPod("p1", "default", "uid-1", "pool-a", "H100"), nc}, prov)
+			l := attemptLabels("modal", nebulav1alpha1.CapacityOnDemand, "us-east", "H100", tc.outcome)
+			before := counterVal(t, metrics.ProvisionAttempts, l)
+
+			if _, err := reconcileProvisioner(r); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			if len(prov.provision) != 0 || getClaim(t, c, "default-p1").DeletionTimestamp.IsZero() {
+				t.Fatalf("provisioned %v; want the claim deleted for the next attempt", prov.provision)
+			}
+			if got := counterVal(t, metrics.ProvisionAttempts, l) - before; got != 1 {
+				t.Fatalf("%s attempts += %v, want 1", tc.outcome, got)
+			}
+			if msg := scheduledCondition(t, getPod(t, c, "default", "p1")).Message; !strings.Contains(msg, "no node") {
+				t.Fatalf("gated reason = %q, want the cause", msg)
+			}
+		})
 	}
 }
 

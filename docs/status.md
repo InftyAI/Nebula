@@ -88,7 +88,9 @@ capacity, not merely accepted the request: AWS always does (`CreateFleet` with
 `FleetTypeInstant` is synchronous), RunPod always does for the same reason (`POST
 /pods` allocates a host before it answers, and a shortage comes back as an error), a
 Modal sandbox does once its GPU is placed. Only a reserved instance makes the claim
-`Allocated` and lets the Pod bind; an unreserved one records its id and asks again.
+`Allocated` and lets the Pod bind. An unreserved one records its id, and the poll loop
+settles the claim from `List`: a state past `Provisioning` makes it `Allocated`, a refusal or
+a missing instance ends it, and the Provisioner then deletes it so placement tries again.
 
 Important details:
 

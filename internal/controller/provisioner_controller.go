@@ -25,6 +25,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -45,9 +46,6 @@ import (
 // through; it is the width virtual-kubelet's pod workers had when CreatePod provisioned (see
 // vnode.podSyncWorkers), per provider as before, so a slow provider cannot starve another.
 const provisionWorkers = 64
-
-// notAllocatedRequeue is how soon a claim whose instance has no capacity yet asks again.
-const notAllocatedRequeue = 15 * time.Second
 
 // provisionFailedRequeue paces a failure that blocked nothing, which the next call may well
 // repeat (a bad credential): fixed, where error backoff would start at milliseconds.
@@ -96,9 +94,16 @@ func (r *ProvisionerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	switch nc.Status.Phase {
 	case nebulav1alpha1.NodeClaimAllocated:
 		return ctrl.Result{}, r.ungate(ctx, pod, &nc)
+	case nebulav1alpha1.NodeClaimTerminated:
+		// The poll loop ended it before capacity came: refused, or gone.
+		return ctrl.Result{}, r.retryElsewhere(ctx, pod, &nc)
 	case "", nebulav1alpha1.NodeClaimProvisioning:
 	default:
 		return ctrl.Result{}, nil
+	}
+	if nc.Status.InstanceID != "" {
+		// Created without capacity: the poll loop settles it (see vnode.Handler.observeUnallocated).
+		return ctrl.Result{}, r.awaitAllocation(ctx, pod, &nc)
 	}
 
 	admitted, err := r.InFlight.admit(nc.Name, func() (bool, error) { return r.released(ctx, &nc) })
@@ -115,8 +120,7 @@ func (r *ProvisionerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			"capacityType", nc.Spec.CapacityType, "region", nc.Spec.Region)
 		return ctrl.Result{}, r.ungate(ctx, pod, &nc)
 	case errors.Is(err, vnode.ErrNotAllocated):
-		msg := fmt.Sprintf("waiting for %s to allocate capacity to instance %s", r.Provider, nc.Status.InstanceID)
-		return ctrl.Result{RequeueAfter: notAllocatedRequeue}, setGatedReason(ctx, r.Client, pod, msg)
+		return ctrl.Result{}, r.awaitAllocation(ctx, pod, &nc)
 	case errors.Is(err, vnode.ErrRefused):
 		metrics.RecordAttempt(landingLabels(pod, &nc), metrics.AttemptRefused)
 		msg := fmt.Sprintf("%s refused: %v; trying the next candidate", r.Provider, err)
@@ -204,6 +208,31 @@ func (r *ProvisionerReconciler) released(ctx context.Context, nc *nebulav1alpha1
 		return false, err
 	}
 	return now.UID != nc.UID || !now.DeletionTimestamp.IsZero(), nil
+}
+
+// awaitAllocation says on the gated Pod what it is waiting for.
+func (r *ProvisionerReconciler) awaitAllocation(ctx context.Context, pod *corev1.Pod, nc *nebulav1alpha1.NodeClaim) error {
+	msg := fmt.Sprintf("waiting for %s to allocate capacity to instance %s", r.Provider, nc.Status.InstanceID)
+	return setGatedReason(ctx, r.Client, pod, msg)
+}
+
+// retryElsewhere deletes a claim whose instance ended before it was allocated, so placement
+// makes the next attempt. A refusal (ProvisionFailed) already recorded its block.
+func (r *ProvisionerReconciler) retryElsewhere(ctx context.Context, pod *corev1.Pod, nc *nebulav1alpha1.NodeClaim) error {
+	outcome, why := metrics.AttemptLost, "lost"
+	ready := meta.FindStatusCondition(nc.Status.Conditions, nebulav1alpha1.NodeClaimConditionReady)
+	if ready != nil && ready.Reason == nebulav1alpha1.PodReasonProvisionFailed {
+		outcome, why = metrics.AttemptRefused, "refused"
+	}
+	metrics.RecordAttempt(landingLabels(pod, nc), outcome)
+	msg := fmt.Sprintf("%s %s instance %s before allocating it; trying again", r.Provider, why, nc.Status.InstanceID)
+	if ready != nil && ready.Message != "" {
+		msg += ": " + ready.Message
+	}
+	if err := setGatedReason(ctx, r.Client, pod, msg); err != nil {
+		return err
+	}
+	return r.deleteClaim(ctx, nc)
 }
 
 // deleteClaim deletes this incarnation of the claim, so placement can make the next attempt.
