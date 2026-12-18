@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -313,5 +314,60 @@ func TestVirtualCapacity_FitsTheScaleTarget(t *testing.T) {
 	}
 	if pods := allocatable[corev1.ResourcePods]; pods.Value() < workloads {
 		t.Errorf("pods allocatable %d < %d", pods.Value(), workloads)
+	}
+}
+
+// A Pod pinning kubernetes.io/arch or kubernetes.io/os is scheduled against the node's labels,
+// which a real kubelet sets and nothing derives from NodeInfo: they must be there, and say what
+// NodeInfo says.
+func TestNodeSpecLabelsArchAndOS(t *testing.T) {
+	n := nodeSpec("nebula-kubernetes", "kubernetes", 0)
+	if got := n.Labels[corev1.LabelArchStable]; got != "amd64" || got != n.Status.NodeInfo.Architecture {
+		t.Errorf("%s label %q, NodeInfo.Architecture %q, want both amd64",
+			corev1.LabelArchStable, got, n.Status.NodeInfo.Architecture)
+	}
+	if got := n.Labels[corev1.LabelOSStable]; got != "linux" || got != n.Status.NodeInfo.OperatingSystem {
+		t.Errorf("%s label %q, NodeInfo.OperatingSystem %q, want both linux",
+			corev1.LabelOSStable, got, n.Status.NodeInfo.OperatingSystem)
+	}
+}
+
+// virtual-kubelet patches only an existing node's status, so a node registered before the arch
+// and OS labels existed gets them from ensureNodeLabels, which keeps every other label.
+func TestEnsureNodeLabelsUpdatesAnExistingNode(t *testing.T) {
+	ctx := context.Background()
+	want := nodeSpec("nebula-kubernetes", "kubernetes", 0)
+	old := want.DeepCopy()
+	delete(old.Labels, corev1.LabelArchStable)
+	delete(old.Labels, corev1.LabelOSStable)
+	old.Labels["team.example/keep"] = "yes"
+	client := fake.NewClientset(old)
+
+	if err := ensureNodeLabels(ctx, client.CoreV1().Nodes(), want); err != nil {
+		t.Fatalf("ensureNodeLabels: %v", err)
+	}
+	got, err := client.CoreV1().Nodes().Get(ctx, want.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get the node: %v", err)
+	}
+	for k, v := range want.Labels {
+		if got.Labels[k] != v {
+			t.Errorf("label %s = %q, want %q", k, got.Labels[k], v)
+		}
+	}
+	if got.Labels["team.example/keep"] != "yes" {
+		t.Errorf("labels %v, want another controller's label kept", got.Labels)
+	}
+}
+
+// A node that doesn't exist yet is virtual-kubelet's to create, with nodeSpec's labels.
+func TestEnsureNodeLabelsLeavesAMissingNodeToVirtualKubelet(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewClientset()
+	if err := ensureNodeLabels(ctx, client.CoreV1().Nodes(), nodeSpec("nebula-modal", "modal", 0)); err != nil {
+		t.Fatalf("ensureNodeLabels: %v", err)
+	}
+	if nodes, _ := client.CoreV1().Nodes().List(ctx, metav1.ListOptions{}); len(nodes.Items) != 0 {
+		t.Errorf("created %d nodes, want none", len(nodes.Items))
 	}
 }
