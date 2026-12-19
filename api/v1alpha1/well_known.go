@@ -101,15 +101,6 @@ const (
 	// This one flows outward — VK writes, operators read.
 	EndpointAnnotation = "nebula.inftyai.com/endpoint"
 
-	// InstanceIDAnnotation carries the provider's id for the external instance backing
-	// this Pod. Written by the virtual kubelet as soon as Provision returns an id — which
-	// is the only place it is ever learned, since VK otherwise holds it in memory — and
-	// never cleared.
-	//
-	// Its reader is logship. The NodeClaim's status.InstanceID is recorded by the virtual
-	// kubelet directly, not from this, which the workload's owner can write.
-	InstanceIDAnnotation = "nebula.inftyai.com/instance-id"
-
 	// TerminateInstanceFinalizer is held by every NodeClaim to guarantee teardown. VK
 	// owns the happy path (DeletePod → provider.Terminate), but its teardown is
 	// edge-triggered and its tracking in-memory, so a Pod force-deleted during a VK

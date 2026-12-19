@@ -19,6 +19,7 @@ package watch
 import (
 	"fmt"
 
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -29,15 +30,25 @@ import (
 //
 // The fallback is not a convenience only: this cluster is reached through an SSM tunnel, and being
 // able to run the watch locally against it is how the Pod selector gets checked before a deploy.
-func NewClient() (*kubernetes.Clientset, error) {
+//
+// The dynamic client reads NodeClaims, which have no generated clientset.
+func NewClient() (*kubernetes.Clientset, *dynamic.DynamicClient, error) {
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
 		loader := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
 			clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{})
 		cfg, err = loader.ClientConfig()
 		if err != nil {
-			return nil, fmt.Errorf("no in-cluster config and no usable kubeconfig: %w", err)
+			return nil, nil, fmt.Errorf("no in-cluster config and no usable kubeconfig: %w", err)
 		}
 	}
-	return kubernetes.NewForConfig(cfg)
+	kube, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	dyn, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return kube, dyn, nil
 }

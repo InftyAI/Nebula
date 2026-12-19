@@ -386,25 +386,6 @@ func TestReconcile_MigratesDeprecatedBoundClaim(t *testing.T) {
 	}
 }
 
-// The Pod's instance-id annotation is the workload owner's to write, so the claim never takes
-// its id from there: the virtual kubelet records it (see vnode.Cluster).
-func TestReconcile_IgnoresThePodsInstanceIDAnnotation(t *testing.T) {
-	pod := newPod("p1", "default", "uid-1", corev1.PodRunning)
-	pod.Annotations = map[string]string{nebulav1alpha1.InstanceIDAnnotation: "someone-elses"}
-	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
-	r, c := newClaimReconciler(t, []client.Object{pod, claim})
-
-	reconcileClaim(t, r, "c1")
-
-	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
-		t.Fatalf("expected phase Allocated, got %q", got.Status.Phase)
-	}
-	if got.Status.InstanceID != "" {
-		t.Fatalf("status.InstanceID = %q, want it left to the virtual kubelet", got.Status.InstanceID)
-	}
-}
-
 func TestReconcile_TerminalPodMarksTerminated(t *testing.T) {
 	// A served Pod that has reached a terminal phase (VK reports the external
 	// instance gone) must move the claim to Terminated rather than wedge it at

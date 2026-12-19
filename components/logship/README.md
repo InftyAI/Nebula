@@ -33,15 +33,16 @@ the drain finalizer do not. So one process discovers and ships every instance in
 restart replays each one from the beginning.
 
 It takes no arguments, and there are none to take: it lists Pods labelled
-`nebula.inftyai.com/enabled=true`, reads which provider each was placed on off its `spec.nodeSelector`
-(`nebula.inftyai.com/provider`), and reads the instance ID off the `nebula.inftyai.com/instance-id`
-annotation the virtual kubelet writes back once `Provision` returns one. A Pod without it is skipped,
-not an error.
+`nebula.inftyai.com/enabled=true`, and reads each one's provider and instance ID off the NodeClaim
+serving it (`spec.provider`, and `status.instanceID`, which the virtual kubelet records once
+`Provision` returns one), after checking the claim's `spec.podRef.uid` is the Pod's. Nothing is read
+off the Pod, whose owner could otherwise name another tenant's instance. A Pod whose claim has no
+instance yet is skipped, not an error.
 
 ```console
 $ export MODAL_TOKEN_ID=ak-... MODAL_TOKEN_SECRET=as-...
 $ make run
-logship: watching Pods enabled nebula.inftyai.com/enabled instanceID nebula.inftyai.com/instance-id providers [modal]
+logship: watching Pods and their NodeClaims enabled nebula.inftyai.com/enabled providers [modal]
 ```
 
 There is deliberately no way to name an instance — not to ship one, and not to read one either. A
@@ -123,13 +124,12 @@ Four things about a deployed one, in the order they bite:
 - **A shipped instance and a findable one are not the same thing.** The consumer filters on `app` and
   its three tenant IDs, so an instance's Pod missing one of them ships records that are delivered,
   retained, billed and invisible, with nothing reporting a failure. Nothing here can fix that; the
-  labels are the Pod's. The fields the watch reads — note the two domains, Nebula's markers on
-  `nebula.inftyai.com` and the tenant IDs on the consumer's own:
+  labels are the Pod's. The fields the watch reads — the instance off the claim, and the labels,
+  Nebula's markers on `nebula.inftyai.com` and the tenant IDs on the consumer's own domain:
 
   ```console
-  kubectl -n <namespace> get pod exp-1-sandbox-0 -o json | jq -r '
-    .metadata.annotations["nebula.inftyai.com/instance-id"],
-    .spec.nodeSelector["nebula.inftyai.com/provider"], (.metadata.labels)'
+  kubectl get nodeclaim <namespace>-exp-1-sandbox-0 -o jsonpath='{.spec.provider} {.status.instanceID}'
+  kubectl -n <namespace> get pod exp-1-sandbox-0 -o json | jq '.metadata.labels'
   ```
 
 In CloudWatch the record arrives one level down, under `log_processed`, with the agent's own identity
