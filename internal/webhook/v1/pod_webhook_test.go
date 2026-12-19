@@ -121,6 +121,16 @@ func tolerated(pod *corev1.Pod) bool {
 	return hasProviderToleration(pod)
 }
 
+func providerTolerations(pod *corev1.Pod) []corev1.Toleration {
+	var out []corev1.Toleration
+	for _, t := range pod.Spec.Tolerations {
+		if t.Key == nebulav1alpha1.ProviderLabel {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func TestDefault_InjectsProviderToleration(t *testing.T) {
 	d := &PodCustomDefaulter{}
 	pod := podWith(map[string]string{nebulav1alpha1.EnabledLabel: "true"}, "")
@@ -128,10 +138,11 @@ func TestDefault_InjectsProviderToleration(t *testing.T) {
 	if err := d.Default(context.Background(), pod); err != nil {
 		t.Fatalf("Default: %v", err)
 	}
-	if len(pod.Spec.Tolerations) != 1 {
-		t.Fatalf("expected exactly 1 toleration, got %d", len(pod.Spec.Tolerations))
+	tols := providerTolerations(pod)
+	if len(tols) != 1 {
+		t.Fatalf("expected exactly 1 provider toleration, got %d", len(tols))
 	}
-	tol := pod.Spec.Tolerations[0]
+	tol := tols[0]
 	if tol.Key != nebulav1alpha1.ProviderLabel ||
 		tol.Operator != corev1.TolerationOpExists ||
 		tol.Effect != corev1.TaintEffectNoSchedule {
@@ -151,8 +162,41 @@ func TestDefault_DoesNotDuplicateProviderToleration(t *testing.T) {
 	if err := d.Default(context.Background(), pod); err != nil {
 		t.Fatalf("Default: %v", err)
 	}
-	if len(pod.Spec.Tolerations) != 1 {
-		t.Fatalf("expected the existing provider toleration to be kept without duplication, got %d", len(pod.Spec.Tolerations))
+	if n := len(providerTolerations(pod)); n != 1 {
+		t.Fatalf("expected the existing provider toleration to be kept without duplication, got %d", n)
+	}
+}
+
+// A lapsed virtual node lease must not evict the placeholder, which would tear down its
+// instance: the 300s defaults lose their bound, and a missing one is added unbounded.
+func TestDefault_ToleratesNodeConditionsForGood(t *testing.T) {
+	d := &PodCustomDefaulter{}
+	pod := podWith(map[string]string{nebulav1alpha1.EnabledLabel: "true"}, "")
+	seconds := int64(300)
+	pod.Spec.Tolerations = []corev1.Toleration{
+		// As DefaultTolerationSeconds adds it.
+		{Key: corev1.TaintNodeNotReady, Operator: corev1.TolerationOpExists,
+			Effect: corev1.TaintEffectNoExecute, TolerationSeconds: &seconds},
+		// Matches no taint, which has no value: left as written.
+		{Key: corev1.TaintNodeUnreachable, Operator: corev1.TolerationOpEqual, Value: "x",
+			Effect: corev1.TaintEffectNoExecute, TolerationSeconds: &seconds},
+	}
+	if err := d.Default(context.Background(), pod); err != nil {
+		t.Fatalf("Default: %v", err)
+	}
+	unbounded := map[string]int{}
+	for _, tol := range pod.Spec.Tolerations {
+		if tol.Value == "x" && tol.TolerationSeconds == nil {
+			t.Errorf("rewrote a toleration that matches no taint: %+v", tol)
+		}
+		if tol.Value == "" && tol.TolerationSeconds == nil && tol.Effect == corev1.TaintEffectNoExecute {
+			unbounded[tol.Key]++
+		}
+	}
+	for _, key := range []string{corev1.TaintNodeNotReady, corev1.TaintNodeUnreachable} {
+		if unbounded[key] != 1 {
+			t.Errorf("%s: %d unbounded tolerations, want 1 (tolerations %+v)", key, unbounded[key], pod.Spec.Tolerations)
+		}
 	}
 }
 

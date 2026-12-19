@@ -166,6 +166,12 @@ func TestBuildPod(t *testing.T) {
 	// As virtual-kubelet hands it over: every reference already resolved to a literal.
 	local.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "STALE", Value: "from-the-placeholder"}}
 	local.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "aws-role"}, {Name: "tok"}}
+	// The webhook's, for the virtual node only.
+	for _, key := range []string{corev1.TaintNodeNotReady, corev1.TaintNodeUnreachable} {
+		local.Spec.Tolerations = append(local.Spec.Tolerations, corev1.Toleration{
+			Key: key, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute,
+		})
+	}
 	got := buildPod(local, podSpec{
 		claim:     "org-1-work-1",
 		selection: karpenter{}.selection([]string{"p5"}, nebulav1alpha1.CapacitySpot),
@@ -192,6 +198,11 @@ func TestBuildPod(t *testing.T) {
 	}
 	if got.Annotations[doNotDisruptAnnotation] != "true" {
 		t.Errorf("annotations = %v", got.Annotations)
+	}
+	for _, tol := range got.Spec.Tolerations {
+		if tol.Key == corev1.TaintNodeNotReady || tol.Key == corev1.TaintNodeUnreachable {
+			t.Errorf("node-condition toleration %+v kept: the real pod would never leave a dead node", tol)
+		}
 	}
 	// The real pod's env is the request's, inline and sorted, not the placeholder's own.
 	c := got.Spec.Containers[0]

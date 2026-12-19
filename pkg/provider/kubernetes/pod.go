@@ -146,8 +146,11 @@ func buildPod(local *corev1.Pod, s podSpec) *corev1.Pod {
 		}
 		maps.Copy(spec.NodeSelector, s.nodeSelector)
 	}
+	// The webhook's unbounded node-condition tolerations are for the virtual node: a real pod
+	// keeping them would never leave a dead node. The target cluster re-adds its defaults.
 	spec.Tolerations = slices.DeleteFunc(spec.Tolerations, func(t corev1.Toleration) bool {
-		return t.Key == nebulav1alpha1.ProviderLabel
+		return t.Key == nebulav1alpha1.ProviderLabel ||
+			t.Key == corev1.TaintNodeNotReady || t.Key == corev1.TaintNodeUnreachable
 	})
 	spec.Tolerations = append(spec.Tolerations, acceleratorTolerations(&spec.Containers[0])...)
 	spec.Tolerations = append(spec.Tolerations, s.selection.tolerations...)

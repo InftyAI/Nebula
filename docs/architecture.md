@@ -310,7 +310,17 @@ The webhook mutates external `core/v1` Pods on CREATE only. When a Pod carries
 
 - scheduling gate `nebula.inftyai.com/provider-selection`;
 - toleration for key `nebula.inftyai.com/provider` with operator `Exists` and
-  effect `NoSchedule`.
+  effect `NoSchedule`;
+- unbounded `NoExecute` tolerations for `node.kubernetes.io/not-ready` and
+  `node.kubernetes.io/unreachable`, replacing the 300s defaults: a virtual node's
+  lease lapses when virtual-kubelet restarts, and evicting the placeholder would
+  tear down its instance. The real pod does not get them.
+
+It also moves `spec.nodeSelector`, except the keys that select a virtual node, into
+the `nebula.inftyai.com/node-selector` annotation: the placeholder binds to a
+virtual node, which carries no real node's labels, and the kubernetes provider
+schedules the real pod by it. The annotation is Nebula's; a Pod that sets it is
+refused.
 
 The toleration must be present before native scheduling starts, while the
 provider value is not known yet. That is why it is a key-only toleration from the

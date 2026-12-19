@@ -102,6 +102,7 @@ func (d *PodCustomDefaulter) Default(_ context.Context, pod *corev1.Pod) error {
 			Effect:   corev1.TaintEffectNoSchedule,
 		})
 	}
+	tolerateNodeConditions(pod)
 
 	if hasNebulaGate(pod) {
 		return nil // already gated; nothing more to do
@@ -113,6 +114,31 @@ func (d *PodCustomDefaulter) Default(_ context.Context, pod *corev1.Pod) error {
 	podlog.Info("injected provider-selection scheduling gate and virtual-node toleration",
 		"namespace", pod.Namespace, "name", pod.Name)
 	return nil
+}
+
+// tolerateNodeConditions makes pod tolerate, for good, the NoExecute taints the node lifecycle
+// controller puts on a node whose lease lapses. A virtual node's lapses when virtual-kubelet
+// restarts, not when a machine dies, and evicting the placeholder would tear down its instance.
+// The defaults (DefaultTolerationSeconds, 300s) are rewritten rather than outdone: eviction
+// waits for the shortest tolerationSeconds of the matching tolerations. buildPod drops these.
+func tolerateNodeConditions(pod *corev1.Pod) {
+	for _, key := range []string{corev1.TaintNodeNotReady, corev1.TaintNodeUnreachable} {
+		found := false
+		for i := range pod.Spec.Tolerations {
+			t := &pod.Spec.Tolerations[i]
+			// The taint carries no value, so Equal matches it only with an empty one.
+			matches := t.Operator == corev1.TolerationOpExists || t.Value == ""
+			if t.Key == key && matches && (t.Effect == "" || t.Effect == corev1.TaintEffectNoExecute) {
+				t.TolerationSeconds = nil
+				found = true
+			}
+		}
+		if !found {
+			pod.Spec.Tolerations = append(pod.Spec.Tolerations, corev1.Toleration{
+				Key: key, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute,
+			})
+		}
+	}
 }
 
 // +kubebuilder:webhook:path=/validate--v1-pod,mutating=false,failurePolicy=fail,sideEffects=None,groups="",resources=pods,verbs=create;update,versions=v1,name=vpod-v1.nebula.inftyai.com,admissionReviewVersions=v1
