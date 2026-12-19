@@ -986,6 +986,10 @@ func (h *Handler) emit(pod *corev1.Pod) {
 // persistInstanceID records the tracked instance's id on the Pod's NodeClaim, where teardown
 // reads it if VK, which otherwise holds it only in memory, has died. Every notify offers it,
 // so a failed write retries next tick; the cached claim says when it has landed.
+//
+// A Pod re-adopted after a restart is tracked as GetPod's stub, which has no UID, until VK
+// calls UpdatePod with the API server's copy. VK always does, in the same sync: the stub has
+// no containers, so it never equals the real Pod. The id is written from then on.
 func (h *Handler) persistInstanceID(ctx context.Context, pod *corev1.Pod) {
 	if h.cluster == nil {
 		return

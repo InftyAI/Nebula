@@ -1087,6 +1087,34 @@ func TestPersistInstanceID_RecordsOnTheClaim(t *testing.T) {
 	}
 }
 
+// A restart loses nothing: a re-adopted instance's id reaches the claim once VK's UpdatePod
+// hands in the real Pod, which proves the claim is this Pod's. GetPod's stub alone cannot.
+func TestReadoptedPod_RecordsInstanceIDOnTheClaim(t *testing.T) {
+	ctx := context.Background()
+	cluster := openCluster()
+	fp := &fakeProvider{list: []provider.Instance{
+		{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning},
+	}}
+	h := NewHandler(fp, nil, nil, cluster)
+	h.NotifyPods(ctx, func(*corev1.Pod) {})
+
+	if _, err := h.GetPod(ctx, "default", "p1"); err != nil {
+		t.Fatalf("GetPod: %v", err)
+	}
+	h.reconcileOnce(ctx)
+	if len(cluster.recorded) != 0 {
+		t.Fatalf("recorded %v from a stub that cannot say whose claim it is", cluster.recorded)
+	}
+
+	if err := h.UpdatePod(ctx, testPod("default", "p1")); err != nil {
+		t.Fatalf("UpdatePod: %v", err)
+	}
+	h.reconcileOnce(ctx)
+	if !slices.Equal(cluster.recorded, []string{"inst-1"}) {
+		t.Fatalf("recorded %v, want the re-adopted inst-1", cluster.recorded)
+	}
+}
+
 // A claim recorded for another Pod of the same name is not this instance's to write.
 func TestPersistInstanceID_SkipsAnotherPodsClaim(t *testing.T) {
 	cluster := openCluster()
