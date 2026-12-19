@@ -214,6 +214,29 @@ func TestBuildPod(t *testing.T) {
 	}
 }
 
+// The real pod has the placeholder's hostname, not the kubelet's cut of the claim, which every
+// pod of one workload shares; one the user set is kept.
+func TestBuildPodHostname(t *testing.T) {
+	long := strings.Repeat("a", 62) + "-bcd" // its 63rd character is the "-"
+	for name, tc := range map[string]struct {
+		pod, hostname, want string
+	}{
+		"the placeholder's name":         {pod: "exp-sandbox-5d9f-x7k2q", want: "exp-sandbox-5d9f-x7k2q"},
+		"the user's own":                 {pod: "exp-sandbox-5d9f-x7k2q", hostname: "mine", want: "mine"},
+		"cut and trimmed as the kubelet": {pod: long, want: strings.Repeat("a", 62)},
+		"no DNS label: the kubelet's":    {pod: "exp.sandbox"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			local := placeholder()
+			local.Name, local.Spec.Hostname = tc.pod, tc.hostname
+			claim := "org-a64b33b0-a7e5-48a4-8992-b25e9cd561ee-" + tc.pod
+			if got := buildPod(local, podSpec{claim: claim}).Spec.Hostname; got != tc.want {
+				t.Errorf("hostname = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMapAccelerator(t *testing.T) {
 	p := newTestProvider(nil)
 	if got, ok := p.MapAccelerator("h100", 8); !ok || !slices.Equal(got, []string{"p5"}) {

@@ -154,6 +154,13 @@ func buildPod(local *corev1.Pod, s podSpec) *corev1.Pod {
 	spec.SchedulerName = ""
 	spec.Overhead = nil
 
+	// The kubelet names a pod's host after the pod, cut to 63 characters, and the claim leads
+	// with the namespace: every real pod of one workload would share the cut. So the real pod
+	// gets the placeholder's hostname instead, the one it would have in the home cluster.
+	if spec.Hostname == "" {
+		spec.Hostname = hostname(local.Name)
+	}
+
 	c := &spec.Containers[0]
 	c.VolumeMounts = nil
 	// virtual-kubelet has already resolved every reference, so nothing here points back at the
@@ -169,6 +176,19 @@ func buildPod(local *corev1.Pod, s podSpec) *corev1.Pod {
 		},
 		Spec: spec,
 	}
+}
+
+// hostname is the one the kubelet gives a pod called name: the name cut to a DNS label's 63
+// characters, then trimmed of a trailing '-' or '.'. Empty, leaving the kubelet's own, for a
+// name that is no DNS label even then (one with a '.'), which the API server would refuse.
+func hostname(name string) string {
+	if len(name) > validation.DNS1123LabelMaxLength {
+		name = strings.TrimRight(name[:validation.DNS1123LabelMaxLength], "-.")
+	}
+	if len(validation.IsDNS1123Label(name)) > 0 {
+		return ""
+	}
+	return name
 }
 
 // withNodeRequirements adds the node autoscaler's required node affinity to the user's own.
