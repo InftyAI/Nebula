@@ -261,6 +261,8 @@ func (r *Runner) Start(ctx context.Context) error {
 	}
 
 	eb.StartLogging(func(format string, args ...interface{}) { log.Info(fmt.Sprintf(format, args...)) })
+	// To the API too, so a Pod's provider events (ProviderCreateFailed and the rest) show on it.
+	eb.StartRecordingToSink(&corev1client.EventSinkImpl{Interface: r.client.CoreV1().Events("")})
 	defer eb.Shutdown()
 
 	go podFactory.Start(ctx.Done())

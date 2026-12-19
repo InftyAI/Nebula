@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -78,6 +79,10 @@ type PodPlacementReconciler struct {
 	// failed. May be nil (no candidate is ever considered blocked), keeping tests
 	// and blocklist-less wiring simple.
 	Blocklist Blocklister
+
+	// Recorder puts each placement decision on the Pod as an event, so `kubectl describe`
+	// says where it went or why it waits. May be nil (no events).
+	Recorder events.EventRecorder
 }
 
 // Blocklister is the side of pkg/failover.Blocklist the placement controller depends on:
@@ -93,6 +98,7 @@ type Blocklister interface {
 
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=nebula.inftyai.com,resources=nodepools,verbs=get;list;watch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=nebula.inftyai.com,resources=nodeclaims,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=pods/status,verbs=patch
 
@@ -135,6 +141,7 @@ func (r *PodPlacementReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// label is deliberately NOT filed on the metric — see metrics.RecordDeferral.
 		metrics.RecordDeferral("", metrics.DeferNoPool)
 		log.Info("no NodePool resolved for Pod; leaving it gated", "pod", pod.Name)
+		r.event(&pod, corev1.EventTypeWarning, ReasonNoNodePool, "%s", noPoolMessage(&pod))
 		return ctrl.Result{}, r.setGatedReason(ctx, &pod, noPoolMessage(&pod))
 	}
 
@@ -155,8 +162,10 @@ func (r *PodPlacementReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			retryAfter += requeueJitter(pod.UID)
 			log.Info("all servable candidates are blocked; requeuing for the soonest to free",
 				"pod", pod.Name, "pool", pool.Name, "retryAfter", retryAfter.String())
+			r.event(&pod, corev1.EventTypeNormal, ReasonPlacementBlocked, "%s", deferred.message)
 			return ctrl.Result{RequeueAfter: retryAfter}, r.setGatedReason(ctx, &pod, deferred.message)
 		}
+		r.event(&pod, corev1.EventTypeWarning, ReasonNotPlaceable, "%s", deferred.message)
 		return ctrl.Result{}, r.setGatedReason(ctx, &pod, deferred.message)
 	}
 
@@ -189,7 +198,31 @@ func (r *PodPlacementReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	metrics.ObservePlacement(placementLabels(&pod, placement), time.Since(pod.CreationTimestamp.Time))
 	log.Info("placed Pod", "pod", pod.Name, "provider", placement.provider,
 		"capacityType", placement.capacityType, "region", placement.region)
+	r.event(&pod, corev1.EventTypeNormal, ReasonPlaced, "placed on %s", placement)
 	return ctrl.Result{}, nil
+}
+
+// Reasons of the events the placement controller puts on a Pod.
+const (
+	ReasonPlaced           = "Placed"
+	ReasonPlacementBlocked = "PlacementBlocked"
+	ReasonNotPlaceable     = "NotPlaceable"
+	ReasonNoNodePool       = "NoNodePool"
+)
+
+func (r *PodPlacementReconciler) event(pod *corev1.Pod, eventType, reason, format string, args ...any) {
+	if r.Recorder != nil {
+		r.Recorder.Eventf(pod, nil, eventType, reason, "Place", format, args...)
+	}
+}
+
+// String is the placement as an event names it, e.g. "kubernetes (Spot, us-east-1)".
+func (p placement) String() string {
+	detail := string(p.capacityType)
+	if p.region != "" {
+		detail += ", " + p.region
+	}
+	return fmt.Sprintf("%s (%s)", p.provider, detail)
 }
 
 // placement is the resolved decision for one Pod.
