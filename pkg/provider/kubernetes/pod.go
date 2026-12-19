@@ -28,6 +28,7 @@ import (
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
 	"github.com/InftyAI/Nebula/pkg/provider"
+	"github.com/InftyAI/Nebula/pkg/util"
 )
 
 const (
@@ -96,6 +97,8 @@ type podSpec struct {
 	// batch.kubernetes.io/controller-uid) would let the placeholder's owner adopt it, and anything
 	// selecting on labels (a Service, a PDB, an operator) would count the sandbox twice.
 	labels []string
+	// nodeSelector is the one the webhook set aside (see util.SetAsideNodeSelector).
+	nodeSelector map[string]string
 }
 
 // buildPod renders the real pod from the placeholder: a copy of its spec, so the sandbox runs
@@ -136,7 +139,13 @@ func buildPod(local *corev1.Pod, s podSpec) *corev1.Pod {
 	// Nebula's scheduling: the placeholder is bound to the virtual node through these.
 	spec.NodeName = ""
 	spec.SchedulingGates = nil
-	delete(spec.NodeSelector, nebulav1alpha1.ProviderLabel)
+	maps.DeleteFunc(spec.NodeSelector, util.NamesVirtualNode)
+	if len(s.nodeSelector) > 0 {
+		if spec.NodeSelector == nil {
+			spec.NodeSelector = map[string]string{}
+		}
+		maps.Copy(spec.NodeSelector, s.nodeSelector)
+	}
 	spec.Tolerations = slices.DeleteFunc(spec.Tolerations, func(t corev1.Toleration) bool {
 		return t.Key == nebulav1alpha1.ProviderLabel
 	})

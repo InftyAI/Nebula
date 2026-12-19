@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -234,6 +235,33 @@ func TestBuildPodHostname(t *testing.T) {
 				t.Errorf("hostname = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// The set-aside selector joins what is left of the placeholder's own on the real pod and wins a
+// key both set; the keys that select a virtual node stay off, or the pod would never schedule.
+func TestBuildPodAnnotatedNodeSelector(t *testing.T) {
+	local := placeholder()
+	local.Spec.NodeSelector = map[string]string{
+		nebulav1alpha1.ProviderLabel: "kubernetes", "type": "virtual-kubelet",
+		"kubernetes.io/arch": "amd64", "example.com/workload-class": "shared",
+	}
+	got := buildPod(local, podSpec{
+		claim: "team-1-work-1", nodeSelector: map[string]string{"example.com/workload-class": "dedicated"},
+	}).Spec.NodeSelector
+	want := map[string]string{"kubernetes.io/arch": "amd64", "example.com/workload-class": "dedicated"}
+	if !maps.Equal(got, want) {
+		t.Errorf("nodeSelector = %v, want %v", got, want)
+	}
+	if local.Spec.NodeSelector["example.com/workload-class"] != "shared" {
+		t.Error("the placeholder's own nodeSelector was changed")
+	}
+
+	bare := placeholder()
+	bare.Spec.NodeSelector = nil
+	got = buildPod(bare, podSpec{claim: "team-1-work-1", nodeSelector: map[string]string{"k": "v"}}).Spec.NodeSelector
+	if !maps.Equal(got, map[string]string{"k": "v"}) {
+		t.Errorf("without one of its own: nodeSelector = %v", got)
 	}
 }
 

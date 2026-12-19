@@ -62,8 +62,9 @@ type PodCustomDefaulter struct{}
 var _ admission.Defaulter[*corev1.Pod] = &PodCustomDefaulter{}
 
 // Default implements admission.Defaulter. For an opted-in Pod at CREATE it
-// (a) adds the provider-selection scheduling gate and (b) adds a toleration for
-// the per-provider virtual-node taint, but only when it is safe and meaningful:
+// (a) adds the provider-selection scheduling gate, (b) adds a toleration for
+// the per-provider virtual-node taint, and (c) sets the nodeSelector aside for
+// the real pod (see util.SetAsideNodeSelector), but only when it is safe and meaningful:
 //   - the Pod carries the opt-in label (EnabledLabel=="true");
 //   - the Pod is not already scheduled (spec.nodeName empty) — the API server
 //     rejects adding a scheduling gate to an already-bound Pod, and a Pod that
@@ -77,6 +78,15 @@ func (d *PodCustomDefaulter) Default(_ context.Context, pod *corev1.Pod) error {
 	}
 	if pod.Spec.NodeName != "" {
 		return nil // already scheduled; a gate can no longer be added
+	}
+
+	// Recorded from spec.nodeSelector alone, so the real pod gets what the Pod asked for.
+	if _, ok := pod.Annotations[nebulav1alpha1.NodeSelectorAnnotation]; ok {
+		return fmt.Errorf("annotation %s is written by Nebula: set spec.nodeSelector instead",
+			nebulav1alpha1.NodeSelectorAnnotation)
+	}
+	if err := util.SetAsideNodeSelector(pod); err != nil {
+		return err
 	}
 
 	// Tolerate the virtual node's taint. Every provider's virtual node carries
@@ -129,12 +139,19 @@ func (v *PodCustomValidator) ValidateCreate(_ context.Context, pod *corev1.Pod) 
 func (v *PodCustomValidator) ValidateUpdate(_ context.Context, oldPod, newPod *corev1.Pod) (admission.Warnings, error) {
 	if optedIn(oldPod) && placedByNebula(oldPod) {
 		// Placement read them once, into the Pod's NodeClaim; a later edit would be silently ignored.
-		for _, key := range []string{nebulav1alpha1.ProvidersAnnotation, nebulav1alpha1.RegionsAnnotation} {
+		for _, key := range []string{
+			nebulav1alpha1.ProvidersAnnotation, nebulav1alpha1.RegionsAnnotation, nebulav1alpha1.NodeSelectorAnnotation,
+		} {
 			if oldPod.Annotations[key] != newPod.Annotations[key] {
 				return nil, fmt.Errorf("annotation %s can't change once Nebula has placed the Pod: "+
 					"recreate the Pod to place it again", key)
 			}
 		}
+	}
+	if optedIn(oldPod) && hasNebulaGate(oldPod) &&
+		oldPod.Annotations[nebulav1alpha1.NodeSelectorAnnotation] != newPod.Annotations[nebulav1alpha1.NodeSelectorAnnotation] {
+		return nil, fmt.Errorf("annotation %s is written by Nebula at creation: recreate the Pod "+
+			"with the spec.nodeSelector it needs", nebulav1alpha1.NodeSelectorAnnotation)
 	}
 	if optedIn(oldPod) {
 		// Teardown keys on this label: the reap that deletes a timed-out placed Pod, and so

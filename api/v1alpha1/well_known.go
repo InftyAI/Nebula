@@ -84,6 +84,12 @@ const (
 	// added. Case and spacing are free.
 	ProvidersAnnotation = "nebula.inftyai.com/providers"
 
+	// NodeSelectorAnnotation holds, as a JSON object, the Pod's spec.nodeSelector the webhook
+	// moved aside at creation: the placeholder binds to a virtual node, which carries no real
+	// node's labels, and the real pod is scheduled by them on a provider that runs one
+	// (kubernetes); others ignore it. Written by Nebula only: a Pod that sets it is refused.
+	NodeSelectorAnnotation = "nebula.inftyai.com/node-selector"
+
 	// EndpointAnnotation carries the reachable address of the external instance (a DNS
 	// name, an IP, or a URL, in the provider's own form). It is the only way to reach
 	// the workload, and PodIP cannot hold it — the API server validates PodIP as a

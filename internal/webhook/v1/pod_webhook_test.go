@@ -229,6 +229,43 @@ func TestValidateCreate_AcceleratorNeedsGPUCount(t *testing.T) {
 	}
 }
 
+// The placeholder binds to a virtual node, so the real-node part of its nodeSelector is set
+// aside for the real pod, and only Nebula writes where it goes.
+func TestDefault_SetsNodeSelectorAside(t *testing.T) {
+	d := &PodCustomDefaulter{}
+	pod := podWith(map[string]string{nebulav1alpha1.EnabledLabel: "true"}, "")
+	pod.Spec.NodeSelector = map[string]string{"example.com/workload-class": "dedicated", "type": "virtual-kubelet"}
+	if err := d.Default(context.Background(), pod); err != nil {
+		t.Fatalf("Default: %v", err)
+	}
+	if got := pod.Spec.NodeSelector; len(got) != 1 || got["type"] != "virtual-kubelet" {
+		t.Errorf("spec.nodeSelector = %v, want only the virtual-node key", got)
+	}
+	if got := pod.Annotations[nebulav1alpha1.NodeSelectorAnnotation]; got != `{"example.com/workload-class":"dedicated"}` {
+		t.Errorf("annotation = %q", got)
+	}
+
+	supplied := podWith(map[string]string{nebulav1alpha1.EnabledLabel: "true"}, "")
+	supplied.Annotations = map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`}
+	if err := d.Default(context.Background(), supplied); err == nil ||
+		!strings.Contains(err.Error(), nebulav1alpha1.NodeSelectorAnnotation) {
+		t.Fatalf("Default err = %v, want a supplied annotation refused", err)
+	}
+
+	bad := podWith(map[string]string{nebulav1alpha1.EnabledLabel: "true"}, "")
+	bad.Spec.NodeSelector = map[string]string{"bad key": "v"}
+	if err := d.Default(context.Background(), bad); err == nil {
+		t.Fatal("Default err = nil, want an invalid key refused")
+	}
+
+	// Never placed, so its selector is the host scheduler's as written.
+	preBound := podWith(map[string]string{nebulav1alpha1.EnabledLabel: "true"}, "node-1")
+	preBound.Spec.NodeSelector = map[string]string{"example.com/workload-class": "dedicated"}
+	if err := d.Default(context.Background(), preBound); err != nil || len(preBound.Annotations) != 0 {
+		t.Fatalf("Default err = %v, annotations %v: want a pre-bound Pod untouched", err, preBound.Annotations)
+	}
+}
+
 // A host-network Pod would not run as written on any provider, so it is refused; one outside
 // Nebula, or pre-bound, is not Nebula's to judge.
 func TestValidateCreate_RejectsHostNetwork(t *testing.T) {
@@ -288,6 +325,12 @@ func TestValidateUpdate_FreezesPlacementAnnotationsOncePlaced(t *testing.T) {
 		pod.Spec.NodeSelector = map[string]string{nebulav1alpha1.ProviderLabel: "kubernetes"}
 		return pod
 	}
+	// Bound at creation, so never placed nor judged (see validatePod).
+	preBound := func(annotations map[string]string) *corev1.Pod {
+		pod := podWith(optedIn, "node-1")
+		pod.Annotations = annotations
+		return pod
+	}
 	providers := func(v string) map[string]string { return map[string]string{nebulav1alpha1.ProvidersAnnotation: v} }
 	regions := func(v string) map[string]string { return map[string]string{nebulav1alpha1.RegionsAnnotation: v} }
 	cases := []struct {
@@ -304,6 +347,20 @@ func TestValidateUpdate_FreezesPlacementAnnotationsOncePlaced(t *testing.T) {
 		{"providers removed once placed", placed(providers("kubernetes")), placed(nil), "can't change"},
 		{"providers added once placed", placed(nil), placed(providers("modal")), "can't change"},
 		{"regions changed once placed", placed(regions("eu")), placed(regions("us")), "can't change"},
+		{"node selector changed once placed",
+			placed(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`}),
+			placed(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"2"}`}), "can't change"},
+		{"node selector changed while gated",
+			gated(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`}),
+			gated(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"2"}`}), "written by Nebula"},
+		{"node selector added while gated", gated(nil),
+			gated(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`}), "written by Nebula"},
+		{"node selector left alone while gated",
+			gated(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`}),
+			gated(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`, "other": "x"}), ""},
+		{"node selector edited on a pre-bound Pod, which isn't Nebula's",
+			preBound(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`}),
+			preBound(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: "x"}), ""},
 		{"other annotations change once placed", placed(providers("kubernetes")),
 			placed(map[string]string{nebulav1alpha1.ProvidersAnnotation: "kubernetes", "other": "x"}), ""},
 	}
