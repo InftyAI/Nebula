@@ -330,16 +330,20 @@ func TestNodeSpecLabelsArchAndOS(t *testing.T) {
 		t.Errorf("%s label %q, NodeInfo.OperatingSystem %q, want both linux",
 			corev1.LabelOSStable, got, n.Status.NodeInfo.OperatingSystem)
 	}
+	if got := n.Labels["type"]; got != "virtual-kubelet" {
+		t.Errorf("type label %q, want virtual-kubelet", got)
+	}
 }
 
-// virtual-kubelet patches only an existing node's status, so a node registered before the arch
-// and OS labels existed gets them from ensureNodeLabels, which keeps every other label.
+// virtual-kubelet patches only an existing node's status, so a node registered before one of
+// nodeSpec's labels existed gets it from ensureNodeLabels, which keeps every other label.
 func TestEnsureNodeLabelsUpdatesAnExistingNode(t *testing.T) {
 	ctx := context.Background()
 	want := nodeSpec("nebula-kubernetes", "kubernetes", 0)
 	old := want.DeepCopy()
 	delete(old.Labels, corev1.LabelArchStable)
 	delete(old.Labels, corev1.LabelOSStable)
+	delete(old.Labels, "type")
 	old.Labels["team.example/keep"] = "yes"
 	client := fake.NewClientset(old)
 
@@ -357,6 +361,22 @@ func TestEnsureNodeLabelsUpdatesAnExistingNode(t *testing.T) {
 	}
 	if got.Labels["team.example/keep"] != "yes" {
 		t.Errorf("labels %v, want another controller's label kept", got.Labels)
+	}
+}
+
+// A node already labelled as wanted is left untouched: no patch.
+func TestEnsureNodeLabelsLeavesACurrentNode(t *testing.T) {
+	ctx := context.Background()
+	want := nodeSpec("nebula-kubernetes", "kubernetes", 0)
+	client := fake.NewClientset(want.DeepCopy())
+
+	if err := ensureNodeLabels(ctx, client.CoreV1().Nodes(), want); err != nil {
+		t.Fatalf("ensureNodeLabels: %v", err)
+	}
+	for _, a := range client.Actions() {
+		if a.GetVerb() == "patch" {
+			t.Errorf("patched a node already labelled as wanted: %v", a)
+		}
 	}
 }
 

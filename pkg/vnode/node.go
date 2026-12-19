@@ -57,6 +57,13 @@ const (
 	nodeOS   = "linux"
 )
 
+// typeLabel=typeValue is virtual-kubelet's convention for its nodes, which charts exclude
+// DaemonSets by (node-exporter, the Secrets Store CSI driver).
+const (
+	typeLabel = "type"
+	typeValue = "virtual-kubelet"
+)
+
 // podSyncWorkers is how many workers the pod controller runs per queue. VK serializes
 // work per pod key, so distinct pods provision in parallel while one key never runs
 // twice — without this, a single slow provision blocks pods that would succeed
@@ -396,6 +403,7 @@ func nodeSpec(nodeName, providerName string, maxDiskGiBPerPod int) *corev1.Node 
 				// What a Pod pinning its architecture or OS is scheduled against; see nodeArch.
 				corev1.LabelArchStable: nodeArch,
 				corev1.LabelOSStable:   nodeOS,
+				typeLabel:              typeValue,
 			},
 		},
 		Spec: corev1.NodeSpec{
