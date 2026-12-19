@@ -660,7 +660,6 @@ func TestMarkPhase_StampsAttributionThatIsThenBooked(t *testing.T) {
 
 	pod := gpuPod("H100", 1, "1", "1Gi")
 	pod.Labels["example.com/org-id"] = "acme"
-	withInstanceID(pod, "sb-1")
 
 	nc := newClaim("c1", "p1", "default", "uid-1", "fake")
 	nc.Spec.Accelerator = "H100:1"
@@ -749,7 +748,6 @@ func TestMarkPhase_SeedsBaseline(t *testing.T) {
 	metrics.CostTotal.Reset()
 
 	pod := gpuPod("H100", 1, "1", "1Gi")
-	withInstanceID(pod, "sb-1")
 
 	nc := newClaim("c1", "p1", "default", "uid-1", "fake")
 	nc.Spec.Accelerator = "H100:1"

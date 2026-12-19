@@ -207,6 +207,20 @@ type fakeCluster struct {
 	err        error // when set, every read fails with it
 	calls      int   // pool reads
 	claimCalls int
+
+	recorded  []string // ids RecordInstanceID wrote, in order
+	recordErr error    // when set, RecordInstanceID fails with it
+}
+
+func (f *fakeCluster) RecordInstanceID(_ context.Context, _ *nebulav1alpha1.NodeClaim, id string) error {
+	if f.recordErr != nil {
+		return f.recordErr
+	}
+	f.recorded = append(f.recorded, id)
+	if f.claim != nil {
+		f.claim.Status.InstanceID = id
+	}
+	return nil
 }
 
 func (f *fakeCluster) Pool(_ context.Context, name string) (*nebulav1alpha1.NodePool, error) {
@@ -579,7 +593,7 @@ func TestCreatePod_EmptyScopeDoesNotBlock(t *testing.T) {
 func TestCreatePod_BlocklistTTLFallsBackToDefault(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		cluster ClusterReader
+		cluster Cluster
 	}{{
 		name:    "pool sets no failover policy",
 		cluster: openCluster(),
@@ -1051,6 +1065,39 @@ func TestPersistMetadata_OneFieldPatchLeavesTheOtherAlone(t *testing.T) {
 	}
 	if got := live.Annotations[nebulav1alpha1.EndpointAnnotation]; got != dns {
 		t.Fatalf("endpoint annotation = %q, want %q — a patch that omits a field must not clear it", got, dns)
+	}
+}
+
+// The tracked instance id reaches the Pod's claim, a failed write is retried on the next
+// notify, and once it has landed nothing is written again.
+func TestPersistInstanceID_RecordsOnTheClaim(t *testing.T) {
+	ctx := context.Background()
+	cluster := openCluster()
+	cluster.recordErr = errors.New("conflict")
+	h := NewHandler(&fakeProvider{}, nil, nil, cluster)
+	pod := testPod("default", "p1")
+	h.tracked[key("default", "p1")] = &trackedPod{pod: pod.DeepCopy(), claimName: "default-p1", instance: "inst-1"}
+
+	h.persistInstanceID(ctx, pod)
+	cluster.recordErr = nil
+	h.persistInstanceID(ctx, pod)
+	h.persistInstanceID(ctx, pod)
+	if !slices.Equal(cluster.recorded, []string{"inst-1"}) {
+		t.Fatalf("recorded %v, want inst-1 once, after the failed write", cluster.recorded)
+	}
+}
+
+// A claim recorded for another Pod of the same name is not this instance's to write.
+func TestPersistInstanceID_SkipsAnotherPodsClaim(t *testing.T) {
+	cluster := openCluster()
+	cluster.claim.Spec.PodRef.UID = "uid-of-an-earlier-pod"
+	h := NewHandler(&fakeProvider{}, nil, nil, cluster)
+	pod := testPod("default", "p1")
+	h.tracked[key("default", "p1")] = &trackedPod{pod: pod.DeepCopy(), claimName: "default-p1", instance: "inst-1"}
+
+	h.persistInstanceID(context.Background(), pod)
+	if len(cluster.recorded) != 0 {
+		t.Fatalf("recorded %v on another Pod's claim", cluster.recorded)
 	}
 }
 
@@ -1960,13 +2007,13 @@ func TestCreatePod_BlocklistRegionComesFromTheClaim(t *testing.T) {
 func TestCreatePod_FailsClosedWithoutClusterState(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		cluster func() ClusterReader
+		cluster func() Cluster
 		pod     func() *corev1.Pod
 	}{{
 		// A Pod that never went through placement: a scheduling gate can be removed by
 		// anyone who can patch the Pod, so reaching a virtual node proves nothing.
 		name:    "no pool label",
-		cluster: func() ClusterReader { return openCluster() },
+		cluster: func() Cluster { return openCluster() },
 		pod: func() *corev1.Pod {
 			pod := testPod("default", "p1")
 			delete(pod.Labels, nebulav1alpha1.PoolLabel)
@@ -1974,17 +2021,17 @@ func TestCreatePod_FailsClosedWithoutClusterState(t *testing.T) {
 		},
 	}, {
 		name:    "pool does not exist",
-		cluster: func() ClusterReader { return &fakeCluster{} },
+		cluster: func() Cluster { return &fakeCluster{} },
 		pod:     func() *corev1.Pod { return testPod("default", "p1") },
 	}, {
 		name:    "no reader wired",
-		cluster: func() ClusterReader { return nil },
+		cluster: func() Cluster { return nil },
 		pod:     func() *corev1.Pod { return testPod("default", "p1") },
 	}, {
 		// The claim is the ledger placement writes BEFORE it ungates, so its absence means
 		// this Pod's provisioning terms were never recorded — or never decided.
 		name: "claim does not exist",
-		cluster: func() ClusterReader {
+		cluster: func() Cluster {
 			c := openCluster()
 			c.claim = nil
 			return c
@@ -1994,7 +2041,7 @@ func TestCreatePod_FailsClosedWithoutClusterState(t *testing.T) {
 		// A same-named claim from a PRIOR Pod incarnation. Its region and tier were chosen
 		// for a different workload, so honouring it would provision on someone else's terms.
 		name: "claim names a different Pod",
-		cluster: func() ClusterReader {
+		cluster: func() Cluster {
 			c := openCluster()
 			c.claim.Spec.PodRef.UID = "pod-uid-stale"
 			return c

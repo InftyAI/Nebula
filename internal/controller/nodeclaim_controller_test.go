@@ -191,15 +191,6 @@ func newPod(name, ns, uid string, phase corev1.PodPhase) *corev1.Pod {
 	}
 }
 
-// withInstanceID stamps the annotation the virtual kubelet writes once Provision returns,
-// which is where the claim controller reads the id from (see recordInstanceID).
-func withInstanceID(pod *corev1.Pod, id string) {
-	if pod.Annotations == nil {
-		pod.Annotations = map[string]string{}
-	}
-	pod.Annotations[nebulav1alpha1.InstanceIDAnnotation] = id
-}
-
 // newClaim builds a steady-state claim: it already carries the terminate
 // finalizer, since the normal reconcile adds that before doing anything else.
 // Use newClaimNoFinalizer to exercise the finalizer-addition path itself.
@@ -279,9 +270,8 @@ func TestReconcile_MarksBoundWhenPodPresent(t *testing.T) {
 func TestReconcile_PendingPodDoesNotMarkBound(t *testing.T) {
 	// A served Pod that exists but is still provisioning (PodPending) must NOT
 	// flip the claim to Allocated — Allocated is the teardown guard, earned only once the
-	// instance is actually running. The instance id is still captured early.
+	// instance is actually running.
 	pod := newPod("p1", "default", "uid-1", corev1.PodPending)
-	withInstanceID(pod, "inst-1")
 	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
 	r, c := newClaimReconciler(t, []client.Object{pod, claim})
 
@@ -293,9 +283,6 @@ func TestReconcile_PendingPodDoesNotMarkBound(t *testing.T) {
 	}
 	if got.Status.Phase != nebulav1alpha1.NodeClaimProvisioning {
 		t.Fatalf("expected phase Provisioning, got %q", got.Status.Phase)
-	}
-	if got.Status.InstanceID != "inst-1" {
-		t.Fatalf("expected instance id captured early, got %q", got.Status.InstanceID)
 	}
 }
 
@@ -309,7 +296,6 @@ func TestReconcile_BootingPodEarnsBound(t *testing.T) {
 	// immediately rather than waiting out the grace window.
 	pod := newPod("p1", "default", "uid-1", corev1.PodPending)
 	pod.Status.Reason = podReasonInitializing
-	withInstanceID(pod, "inst-1")
 	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
 	r, c := newClaimReconciler(t, []client.Object{pod, claim})
 
@@ -318,9 +304,6 @@ func TestReconcile_BootingPodEarnsBound(t *testing.T) {
 	got := getClaim(t, c, "c1")
 	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
 		t.Fatalf("expected phase Allocated for a booting instance, got %q", got.Status.Phase)
-	}
-	if got.Status.InstanceID != "inst-1" {
-		t.Fatalf("expected instance id captured, got %q", got.Status.InstanceID)
 	}
 }
 
@@ -403,13 +386,11 @@ func TestReconcile_MigratesDeprecatedBoundClaim(t *testing.T) {
 	}
 }
 
-func TestReconcile_RecordsInstanceIDOnAllocated(t *testing.T) {
-	// When the served Pod is running, the claim is marked Allocated AND its
-	// status.InstanceID is copied off the Pod annotation VK stamped, so the teardown
-	// backstop can reclaim the instance even if VK forgets the id. No provider is
-	// registered here on purpose: the id must come from the Pod, not from a List.
+// The Pod's instance-id annotation is the workload owner's to write, so the claim never takes
+// its id from there: the virtual kubelet records it (see vnode.Cluster).
+func TestReconcile_IgnoresThePodsInstanceIDAnnotation(t *testing.T) {
 	pod := newPod("p1", "default", "uid-1", corev1.PodRunning)
-	withInstanceID(pod, "inst-1")
+	pod.Annotations = map[string]string{nebulav1alpha1.InstanceIDAnnotation: "someone-elses"}
 	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
 	r, c := newClaimReconciler(t, []client.Object{pod, claim})
 
@@ -419,8 +400,8 @@ func TestReconcile_RecordsInstanceIDOnAllocated(t *testing.T) {
 	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
 		t.Fatalf("expected phase Allocated, got %q", got.Status.Phase)
 	}
-	if got.Status.InstanceID != "inst-1" {
-		t.Fatalf("expected status.InstanceID recorded as inst-1, got %q", got.Status.InstanceID)
+	if got.Status.InstanceID != "" {
+		t.Fatalf("status.InstanceID = %q, want it left to the virtual kubelet", got.Status.InstanceID)
 	}
 }
 

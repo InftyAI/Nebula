@@ -110,7 +110,7 @@ type Handler struct {
 	// the Pod. Unlike blocklist, nil is NOT a no-op: provisioning refuses without it,
 	// because the alternative is enforcing a containment policy nobody has read (see
 	// poolFor and claimFor).
-	cluster ClusterReader
+	cluster Cluster
 
 	mu sync.Mutex
 
@@ -253,7 +253,7 @@ func (m podMeta) minus(done podMeta) podMeta {
 // recording) and client (the endpoint patch) may both be nil; cluster may not, for anything
 // that provisions — see poolFor and claimFor.
 func NewHandler(
-	prov provider.Provider, client kubernetes.Interface, blocklist Blocklister, cluster ClusterReader,
+	prov provider.Provider, client kubernetes.Interface, blocklist Blocklister, cluster Cluster,
 ) *Handler {
 	poll := prov.Capabilities().PollInterval
 	if poll <= 0 {
@@ -420,7 +420,7 @@ func (h *Handler) CreatePod(ctx context.Context, pod *corev1.Pod) error {
 	setEndpoint(pod, res.ConnectURL)
 	// The id travels the same way and for the same reason: stamped before store so the
 	// tracked copy carries it, published by the emit below, re-offered every tick until a
-	// write lands. Its reader is the NodeClaim controller (see InstanceIDAnnotation).
+	// write lands. Its reader is logship (see InstanceIDAnnotation).
 	setInstanceID(pod, res.InstanceID)
 	h.store(pod, claim, res.InstanceID, place)
 
@@ -660,6 +660,7 @@ func (h *Handler) NotifyPods(ctx context.Context, cb func(*corev1.Pod)) {
 	h.mu.Lock()
 	h.notify = func(pod *corev1.Pod) {
 		h.persistMetadata(ctx, pod)
+		h.persistInstanceID(ctx, pod)
 		cb(pod)
 	}
 	h.mu.Unlock()
@@ -902,9 +903,8 @@ func setEndpoint(pod *corev1.Pod, endpoint string) {
 // is why persistMetadata falls back to trackedPod.instance. Anything that drops the
 // annotation from a tracked copy depends on that fallback to recover.
 //
-// It rides the Pod so the NodeClaim controller can record it from an object it already
-// has, instead of asking the provider for a full instance list on every reconcile (see
-// InstanceIDAnnotation). Same never-cleared rule as the endpoint.
+// It rides the Pod for logship (see InstanceIDAnnotation). Same never-cleared rule as the
+// endpoint.
 func setInstanceID(pod *corev1.Pod, id string) {
 	setAnnotation(pod, nebulav1alpha1.InstanceIDAnnotation, id)
 }
@@ -983,6 +983,33 @@ func (h *Handler) emit(pod *corev1.Pod) {
 	}
 }
 
+// persistInstanceID records the tracked instance's id on the Pod's NodeClaim, where teardown
+// reads it if VK, which otherwise holds it only in memory, has died. Every notify offers it,
+// so a failed write retries next tick; the cached claim says when it has landed.
+func (h *Handler) persistInstanceID(ctx context.Context, pod *corev1.Pod) {
+	if h.cluster == nil {
+		return
+	}
+	h.mu.Lock()
+	var claimName, id string
+	if tp, ok := h.tracked[key(pod.Namespace, pod.Name)]; ok {
+		claimName, id = tp.claimName, tp.instance
+	}
+	h.mu.Unlock()
+	if id == "" {
+		return
+	}
+	claim, err := h.cluster.Claim(ctx, claimName)
+	if err != nil || claim.Status.InstanceID == id || claim.Spec.PodRef.UID != string(pod.UID) {
+		return
+	}
+	if err := h.cluster.RecordInstanceID(ctx, claim, id); err != nil && !apierrors.IsNotFound(err) {
+		logf.FromContext(ctx).WithName("vnode-handler").V(1).Info(
+			"record instance id on the NodeClaim; the poll loop retries next tick",
+			"claim", claimName, "instanceID", id, "error", err.Error())
+	}
+}
+
 // persistMetadata writes the annotations VK owns — the address and the instance id — from
 // the emitted Pod to the API server. It is the write half for whichever path stamped them
 // (see setEndpoint, setInstanceID), and runs inside the notify wrapper, just before VK's
@@ -1021,8 +1048,7 @@ func (h *Handler) persistMetadata(ctx context.Context, pod *corev1.Pod) {
 		//
 		// Load-bearing, not belt-and-braces: nothing re-derives this annotation later (see
 		// setInstanceID), so an id missing here is missing for the instance's whole life, and
-		// with it status.InstanceID — leaving teardown to search the provider by claim name
-		// and logship to skip the Pod entirely.
+		// logship skips the Pod entirely.
 		if want.instanceID == "" {
 			want.instanceID = tp.instance
 		}

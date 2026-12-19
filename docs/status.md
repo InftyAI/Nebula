@@ -112,9 +112,10 @@ Important details:
   claim. An unreserved instance reads `Provisioning` even though it exists, so it
   gets the grace window rather than immediate reclaim — safe either way, because
   teardown resolves the instance from `List()`, not from the reason.
-- `NodeClaimStatus.InstanceID` is recorded on a best-effort basis. The finalizer
-  prefers it when present, but can still recover by matching provider instances
-  by claim name through `List()`.
+- `NodeClaimStatus.InstanceID` is recorded by the virtual kubelet once
+  `Provision` returns it, never from the Pod, whose annotations its owner can
+  write. The finalizer prefers it when present, but can still recover by matching
+  provider instances by claim name through `List()`.
 - NodeClaim does not mirror logs, restarts, container state, or fine-grained
   runtime health. Those belong on the Pod.
 

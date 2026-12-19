@@ -289,9 +289,10 @@ Important details:
 - `Provisioning` and `Initializing` do not earn the guard. If the Pod is absent
   before `Allocated`, the controller waits `placementGracePeriod` (15 seconds) before
   deleting an orphaned claim.
-- `NodeClaimStatus.InstanceID` is recorded on a best-effort basis. The finalizer
-  prefers it when present, but can still recover by matching provider instances
-  by claim name through `List()`.
+- `NodeClaimStatus.InstanceID` is recorded by the virtual kubelet once
+  `Provision` returns it, never from the Pod, whose annotations its owner can
+  write. The finalizer prefers it when present, but can still recover by matching
+  provider instances by claim name through `List()`.
 - NodeClaim does not mirror logs, restarts, container state, or fine-grained
   runtime health. Those belong on the Pod.
 
@@ -418,8 +419,6 @@ Reconcile behavior:
 - fetch the served Pod by namespace/name and UID;
 - set coarse phase from the served Pod: `Provisioning`, `Allocated`, `Terminating`, or
   `Terminated`;
-- best-effort record `status.instanceID` by matching the provider instance by
-  claim name;
 - when a previously observed Pod disappears, delete the claim so the finalizer
   runs teardown;
 - when a never-bound claim's Pod is absent, wait 15 seconds to protect against

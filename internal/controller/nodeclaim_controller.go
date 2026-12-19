@@ -201,14 +201,14 @@ func (r *NodeClaimReconciler) reconcileDelete(ctx context.Context, nc *nebulav1a
 		return r.releaseFinalizer(ctx, nc)
 	}
 
-	// status.InstanceID can be empty: VK died before the id reached the Pod (the very
+	// status.InstanceID can be empty: VK died before the id reached the claim (the very
 	// case this backstop exists for), or a failed Provision created an instance without
 	// ever returning its id. The Pod-derived claim name is then the only way to reclaim
 	// it. If DeletePod already ran, nothing matches and id stays "" (a no-op Terminate).
 	//
-	// A recorded id is only trusted once the provider says it is this claim's instance: it
-	// is copied from a Pod annotation the workload's owner can write (see recordInstanceID),
-	// so taken as-is it would let anyone have Nebula terminate an instance of their choosing.
+	// A recorded id is only trusted once the provider says it is this claim's instance: a claim
+	// from an earlier release had it copied from a Pod annotation the workload's owner can
+	// write, so taken as-is it would let anyone have Nebula terminate an instance of their choosing.
 	claim := util.ClaimName(nc.Spec.PodRef.Namespace, nc.Spec.PodRef.Name)
 	id := nc.Status.InstanceID
 	if id != "" && !r.instanceOfClaim(ctx, prov, id, claim, nc.Spec.Region) {
@@ -341,20 +341,14 @@ func (r *NodeClaimReconciler) desiredPhase(nc *nebulav1alpha1.NodeClaim, pod *co
 }
 
 // markPhase reflects the served Pod into the claim's status: the coarse phase
-// desiredPhase maps it to, plus best-effort status.InstanceID and status.PriceUSDPerHour,
-// in one idempotent write. An empty desiredPhase means "leave the phase as-is" (the
-// Allocated-flap hold); the id is still refreshed. The provider id is the one datum that must
-// not be lost — the teardown backstop reclaims the instance by it even if VK (which
-// otherwise holds it only in memory) has died — so it is captured as soon as the Pod
-// carries it, regardless of phase. A no-op (nothing to change) writes nothing.
+// desiredPhase maps it to, plus best-effort status.PriceUSDPerHour, in one idempotent write.
+// An empty desiredPhase means "leave the phase as-is" (the Allocated-flap hold). The instance
+// id is the virtual kubelet's to record (see vnode.Cluster). A no-op writes nothing.
 func (r *NodeClaimReconciler) markPhase(ctx context.Context, nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) error {
 	// First, so wasAllocated sees the new name of a claim written before the rename.
 	changed := migrateDeprecatedStatus(nc)
 	if phase := r.desiredPhase(nc, pod); phase != "" && nc.Status.Phase != phase {
 		nc.Status.Phase = phase
-		changed = true
-	}
-	if recordInstanceID(nc, pod) {
 		changed = true
 	}
 	if nc.Status.TerminatingAt == nil && !pod.DeletionTimestamp.IsZero() {
@@ -383,29 +377,6 @@ func (r *NodeClaimReconciler) markPhase(ctx context.Context, nc *nebulav1alpha1.
 	// restart too (see seedClaimBaseline). Idempotent — a series that exists is left where it is.
 	seedClaimBaseline(nc)
 	return nil
-}
-
-// recordInstanceID copies the instance id off the served Pod into status.InstanceID when it
-// is not already set, returning whether it mutated the claim.
-//
-// The id comes from the Pod the caller already holds, not from the provider: VK stamps it
-// the moment Provision returns (see InstanceIDAnnotation). Asking the provider instead
-// meant listing every instance and matching on claim name on EVERY reconcile until the id
-// resolved — a remote API call per claim per reconcile, into APIs that rate limit.
-//
-// Best-effort: an absent annotation means the Pod has not been provisioned yet, or the
-// endpoint patch has not landed, so this is a no-op and the Pod watch brings us back when
-// it does. Even if the id never arrives, the teardown backstop re-derives it by claim name.
-func recordInstanceID(nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) bool {
-	if nc.Status.InstanceID != "" || pod == nil {
-		return false
-	}
-	id := pod.Annotations[nebulav1alpha1.InstanceIDAnnotation]
-	if id == "" {
-		return false
-	}
-	nc.Status.InstanceID = id
-	return true
 }
 
 // priceDecimals is how many fractional digits status.PriceUSDPerHour keeps. Four, not two:
