@@ -430,18 +430,36 @@ func TestReconcile_DeletePodMarksReclaimed(t *testing.T) {
 	}
 }
 
-func TestReconcile_DeletingPendingClaimStaysPending(t *testing.T) {
-	// A Pod deleted before its claim saw it allocated changes only the reason, even if
-	// it reports Running during its grace period: billing must not open at teardown.
-	claim := newClaim("c1", "p1", "default", "uid-1", "fake")
-	claim.Status.Phase = nebulav1alpha1.NodeClaimPending
-	r, c := newClaimReconciler(t, []client.Object{deletingPod(corev1.PodRunning), claim})
+func TestReconcile_DeletingPendingClaimFollowsTheEvidence(t *testing.T) {
+	// A Pod deleted before its claim saw it allocated still promotes the claim when it shows an
+	// instance, so the rest of teardown bills; without that evidence it stays Pending and unbilled.
+	for name, tc := range map[string]struct {
+		phase  corev1.PodPhase
+		reason string
+		want   nebulav1alpha1.NodeClaimPhase
+	}{
+		"running":     {corev1.PodRunning, "", nebulav1alpha1.NodeClaimRunning},
+		"booting":     {corev1.PodPending, podReasonInitializing, nebulav1alpha1.NodeClaimRunning},
+		"no instance": {corev1.PodPending, nebulav1alpha1.PodReasonProvisioning, nebulav1alpha1.NodeClaimPending},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := deletingPod(tc.phase)
+			pod.Status.Reason = tc.reason
+			claim := newClaim("c1", "p1", "default", "uid-1", "fake")
+			claim.Status.Phase = nebulav1alpha1.NodeClaimPending
+			claim.Status.PriceUSDPerHour = "1.0000"
+			r, c := newClaimReconciler(t, []client.Object{pod, claim})
 
-	reconcileClaim(t, r, "c1")
+			reconcileClaim(t, r, "c1")
 
-	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimPending || got.Status.Reason != nebulav1alpha1.NodeClaimReasonTerminating {
-		t.Fatalf("phase %q reason %q, want Pending, Terminating", got.Status.Phase, got.Status.Reason)
+			got := getClaim(t, c, "c1")
+			if got.Status.Phase != tc.want || got.Status.Reason != nebulav1alpha1.NodeClaimReasonTerminating {
+				t.Fatalf("phase %q reason %q, want %s, Terminating", got.Status.Phase, got.Status.Reason, tc.want)
+			}
+			if billing := got.Status.LastAccruedAt != nil; billing != (tc.want == nebulav1alpha1.NodeClaimRunning) {
+				t.Fatalf("accrual anchor %v for a %s claim", got.Status.LastAccruedAt, tc.want)
+			}
+		})
 	}
 }
 

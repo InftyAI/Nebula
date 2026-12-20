@@ -251,8 +251,10 @@ accrues, including while its Pod is being deleted. A `Reclaimed` or `Failed` cla
 its frozen final total. `Pending` is excluded, undercounting by about one poll interval per instance.
 
 The window opens, together with `status.allocatedAt`, the instant a claim becomes `Running`. A
-deleting Pod never moves a `Pending` claim to `Running`, so the teardown of an instance that was
-never seen allocated is not charged.
+`Pending` claim whose Pod already shows a running or booting instance becomes `Running` even if the
+Pod is being deleted, so the rest of its teardown is charged; one whose Pod shows no instance stays
+`Pending`, so the teardown of an instance that never existed is not. If the claim was never seen
+`Running` before the deletion (a manager outage), the time before that is not recovered.
 
 An instance that ends on its own — a preemption, a crashed sandbox — reaches `Failed`, and the loop
 will not touch it again. Teardown books the time since its last checkpoint anyway, capped at one

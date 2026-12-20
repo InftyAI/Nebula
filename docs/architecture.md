@@ -286,8 +286,10 @@ Important details:
 
 - The phases follow a PersistentVolume's: the claim follows its Pod as a PV follows its
   PVC. Programs read the phase; `status.reason` is kubectl's STATUS column.
-- Only `Running` bills, deleting or not. It never returns to `Pending`, and a deleting
-  Pod never promotes a `Pending` claim, so a teardown cannot open a first billing window.
+- Only `Running` bills, deleting or not, and it never returns to `Pending`. A `Pending`
+  claim whose Pod shows a running or booting instance becomes `Running` even mid-deletion;
+  one with no instance stays `Pending`, so teardown never charges an instance that never
+  existed.
 - `Reclaimed` and `Failed` are final.
 - A claim with no phase has never seen its Pod. If the Pod is absent then, the controller
   waits `placementGracePeriod` (15 seconds) before deleting an orphaned claim.

@@ -309,9 +309,10 @@ func deletionRequestedAt(pod *corev1.Pod) *metav1.Time {
 //     takes the Pod's reason. A restartPolicy:Never Pod lingers terminal, so keying off its
 //     existence alone would leave the claim billing.
 //   - Running never returns to Pending (see NodeClaimRunning). A Pending claim becomes Running
-//     once an instance exists, booting (the Initializing reason) or serving, unless its Pod is
-//     deleting: billing would then open at teardown for an instance never seen allocated.
-//   - A deleting Pod changes only the reason, as on a Pod.
+//     once its Pod shows an instance exists, booting (the Initializing reason) or serving, even
+//     while the Pod is deleting: that instance bills through teardown. A deleting Pod with no
+//     such evidence stays Pending, so teardown never charges an instance that never existed.
+//   - A deleting Pod sets the reason to Terminating, as on a Pod.
 func desiredStatus(nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) (nebulav1alpha1.NodeClaimPhase, string, string) {
 	if nc.Status.Finished() {
 		return nc.Status.CurrentPhase(), nc.Status.Reason, nc.Status.Message
@@ -319,13 +320,12 @@ func desiredStatus(nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) (nebulav1alpha
 	if util.Finished(pod.Status.Phase) {
 		return terminalStatus(pod)
 	}
-	deleting := !pod.DeletionTimestamp.IsZero()
 	phase, reason := nebulav1alpha1.NodeClaimPending, nebulav1alpha1.NodeClaimReasonProvisioning
 	if nc.Status.CurrentPhase() == nebulav1alpha1.NodeClaimRunning ||
-		!deleting && (pod.Status.Phase == corev1.PodRunning || pod.Status.Reason == podReasonInitializing) {
+		pod.Status.Phase == corev1.PodRunning || pod.Status.Reason == podReasonInitializing {
 		phase, reason = nebulav1alpha1.NodeClaimRunning, nebulav1alpha1.NodeClaimReasonAllocated
 	}
-	if deleting {
+	if !pod.DeletionTimestamp.IsZero() {
 		reason = nebulav1alpha1.NodeClaimReasonTerminating
 	}
 	return phase, reason, ""

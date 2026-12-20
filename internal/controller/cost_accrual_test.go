@@ -924,7 +924,8 @@ func TestStampAccrualStart(t *testing.T) {
 //
 // The path that once made this a leak: deleting a Pending claim's Pod moved it to a billable
 // phase, so the same patch opened its first accrual window and teardown was charged at the full
-// GPU rate for an instance that never existed. A deleting Pod now changes only the reason.
+// GPU rate for an instance that never existed. A deleting Pod that shows no instance now changes
+// only the reason.
 func TestMarkPhase_TerminatingAProvisioningClaimOpensNoWindow(t *testing.T) {
 	metrics.CostTotal.Reset()
 
