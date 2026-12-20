@@ -39,7 +39,7 @@ const (
 // NamesVirtualNode reports whether a nodeSelector pair selects Nebula's virtual nodes rather
 // than a real node: the placeholder binds by it, and a real pod with it would never schedule.
 func NamesVirtualNode(key, value string) bool {
-	return key == nebulav1alpha1.ProviderLabel || key == virtualNodeRole ||
+	return key == nebulav1alpha1.ProviderLabel || (key == virtualNodeRole && value == "") ||
 		(key == nebulav1alpha1.ManagedByLabel && value == nebulav1alpha1.ManagedByValue) ||
 		(key == virtualNodeTypeLabel && value == virtualNodeTypeValue)
 }

@@ -50,8 +50,12 @@ func TestSetAsideNodeSelector(t *testing.T) {
 			},
 		},
 		"someone else's values of the same keys move": {
-			selector: map[string]string{"type": "gpu", nebulav1alpha1.ManagedByLabel: "karpenter"},
-			moved:    map[string]string{"type": "gpu", nebulav1alpha1.ManagedByLabel: "karpenter"},
+			selector: map[string]string{
+				"type": "gpu", nebulav1alpha1.ManagedByLabel: "karpenter", "node-role.kubernetes.io/nebula": "worker",
+			},
+			moved: map[string]string{
+				"type": "gpu", nebulav1alpha1.ManagedByLabel: "karpenter", "node-role.kubernetes.io/nebula": "worker",
+			},
 		},
 		"mixed": {
 			selector: map[string]string{"type": "virtual-kubelet", "kubernetes.io/arch": "amd64"},
