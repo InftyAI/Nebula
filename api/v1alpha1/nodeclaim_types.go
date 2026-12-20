@@ -65,69 +65,88 @@ type PodReference struct {
 	UID string `json:"uid"`
 }
 
-// NodeClaimPhase is the coarse, user-facing lifecycle state.
-//
-// The claim is a passive teardown ledger, not a status mirror: workload runtime
-// status (CPU/logs/restarts/readiness) belongs to the Pod (see pkg/vnode/status.go).
-// It tracks only what its own job needs, keyed off the served Pod: Provisioning
-// (no instance yet), Allocated (an instance EXISTS and holds its GPU — the guard the
-// teardown backstop trusts), Terminated (gone). Finer states like Preempted are absent
-// because nothing can detect them: InstanceState has no Preempted value, and an absent
-// instance only says it is gone, not why. Add a phase only when something actually sets it.
-//
-// The ledger's question is EXISTENCE, not readiness — a booting instance is just as
-// billable as a serving one, so both are Allocated and readiness is left to the Pod.
-// (Hence no Initializing phase: a readiness distinction on an object that does not
-// track readiness.)
+// NodeClaimPhase is the claim's lifecycle, modelled on a PersistentVolume's: the claim follows
+// its Pod the way a PV follows its PVC. Programs read the phase; Status.Reason is the finer,
+// human-facing word (kubectl's STATUS column). The claim answers existence, not readiness:
+// a booting instance bills like a serving one, so both are Running and readiness stays on the Pod.
 type NodeClaimPhase string
 
 const (
-	// NodeClaimProvisioning: the served Pod has been observed but the external
-	// instance does not yet exist — provisioning is still allocating it. The claim
-	// does NOT earn the Allocated teardown guard here: a Pod that vanishes while still
-	// provisioning is treated as possible cache lag (grace window), not a real
-	// teardown, because we never confirmed an instance was actually created.
-	NodeClaimProvisioning NodeClaimPhase = "Provisioning"
-	// NOTE: there is deliberately no "Initializing" phase. It meant "exists but not
-	// reachable yet" and did NOT earn the teardown guard, which stranded a real,
-	// billable instance behind the grace window whenever its Pod vanished mid-boot.
-	// That state is now Allocated; readiness lives on the Pod alone.
-	//
-	// NodeClaimAllocated: an external instance EXISTS at the provider. This is the durable
-	// guard the backstop trusts — an Allocated claim whose Pod later disappears is a real
-	// teardown, not cache lag, so it is reclaimed immediately instead of after the
-	// grace window.
-	//
-	// Existence, NOT readiness: a booting instance (EC2 "pending", or running with its
-	// 2/2 checks outstanding; a Modal sandbox whose probe has not passed) is Allocated,
-	// because it bills the same as one that is serving. Usability is the Pod's Ready
-	// condition.
-	NodeClaimAllocated NodeClaimPhase = "Allocated"
-	// NodeClaimBoundDeprecated is what Allocated was called before it was renamed. The
-	// NodeClaim controller rewrites it on the next reconcile; nothing else may set it.
-	// Remove it with Status.ProvisionedAt.
-	NodeClaimBoundDeprecated NodeClaimPhase = "Bound"
-	// NodeClaimTerminating: the served Pod is being deleted but the instance may not be
-	// reclaimed yet — teardown is in flight. Distinct from Terminated (already GONE):
-	// here the Pod object still exists (grace period draining, VK's DeletePod running,
-	// a finalizer pending), so the claim reads "going away" rather than being stranded
-	// on a stale Provisioning/Allocated. A forward transition from ANY prior phase, since a
-	// deleting Pod is on its way out regardless of provisioning progress. The claim
-	// self-deletes (firing the backstop) once the Pod object is fully gone.
-	NodeClaimTerminating NodeClaimPhase = "Terminating"
-	// NodeClaimTerminated: the instance is gone. Set when the served Pod reaches a
-	// terminal phase (Failed/Succeeded), which VK reports when the provider's instance
-	// disappears. The claim stays as the ledger of the vanished instance until its Pod
-	// is deleted, and does NOT self-delete here — there is nothing left to reclaim.
-	NodeClaimTerminated NodeClaimPhase = "Terminated"
+	// NodeClaimPending: no capacity committed yet. Not billed.
+	NodeClaimPending NodeClaimPhase = "Pending"
+	// NodeClaimRunning: an instance exists and holds its capacity, booting or serving. It
+	// stays Running while its Pod is deleted, as a Pod does, so it bills until the instance
+	// is gone. It never returns to Pending, whatever the Pod reads later: the instance it
+	// confirmed is still billing.
+	NodeClaimRunning NodeClaimPhase = "Running"
+	// NodeClaimReclaimed: Nebula terminated the instance after its Pod was deleted. Final.
+	NodeClaimReclaimed NodeClaimPhase = "Reclaimed"
+	// NodeClaimFailed: the instance ended on its own, or was never created; Status.Reason is
+	// the Pod's. Final: the claim stays as the record until its Pod is deleted.
+	NodeClaimFailed NodeClaimPhase = "Failed"
 )
+
+// Phases a claim written before the rename to the PersistentVolume model may still carry. The
+// NodeClaim controller rewrites them (see CurrentPhase); nothing may set them.
+const (
+	NodeClaimProvisioningDeprecated NodeClaimPhase = "Provisioning"
+	NodeClaimAllocatedDeprecated    NodeClaimPhase = "Allocated"
+	NodeClaimBoundDeprecated        NodeClaimPhase = "Bound"
+	NodeClaimTerminatingDeprecated  NodeClaimPhase = "Terminating"
+	NodeClaimTerminatedDeprecated   NodeClaimPhase = "Terminated"
+)
+
+// Status.Reason values. A Failed claim takes its Pod's reason instead (see PodReason*).
+const (
+	NodeClaimReasonProvisioning = "Provisioning"
+	NodeClaimReasonAllocated    = "Allocated"
+	// NodeClaimReasonTerminating: the Pod's deletion was requested; the phase is unchanged.
+	NodeClaimReasonTerminating = "Terminating"
+	NodeClaimReasonReclaimed   = "Reclaimed"
+)
+
+// CurrentPhase is the phase under its current name, so a reader handles a claim the controller
+// has not rewritten yet, including one deleted before it could be. Terminating was billed only
+// once accrual had opened, so it reads Running only then. Terminated reads Failed: only the Pod
+// can tell it was Reclaimed, and both are final and bill alike.
+func (s *NodeClaimStatus) CurrentPhase() NodeClaimPhase {
+	switch s.Phase {
+	case NodeClaimProvisioningDeprecated:
+		return NodeClaimPending
+	case NodeClaimAllocatedDeprecated, NodeClaimBoundDeprecated:
+		return NodeClaimRunning
+	case NodeClaimTerminatingDeprecated:
+		if s.LastAccruedAt != nil {
+			return NodeClaimRunning
+		}
+		return NodeClaimPending
+	case NodeClaimTerminatedDeprecated:
+		return NodeClaimFailed
+	}
+	return s.Phase
+}
+
+// Finished reports whether the claim's phase is final.
+func (s *NodeClaimStatus) Finished() bool {
+	p := s.CurrentPhase()
+	return p == NodeClaimReclaimed || p == NodeClaimFailed
+}
 
 // NodeClaimStatus is the durable record reconciled against the provider by the
 // poll loop.
 type NodeClaimStatus struct {
-	// Phase is the coarse lifecycle state.
+	// Phase is the coarse lifecycle state; see NodeClaimPhase.
 	// +optional
 	Phase NodeClaimPhase `json:"phase,omitempty"`
+
+	// Reason is a CamelCase word for the claim's state, always set alongside Phase, which is
+	// what makes it usable as the STATUS column. For people: programs read Phase.
+	// +optional
+	Reason string `json:"reason,omitempty"`
+
+	// Message is a human-readable detail, the Pod's own for a Failed claim.
+	// +optional
+	Message string `json:"message,omitempty"`
 
 	// InstanceID is the provider's identifier for the external instance (e.g. a
 	// RunPod pod id). This is the field that must not be lost: the terminate
@@ -138,10 +157,6 @@ type NodeClaimStatus struct {
 	// NodeName is the virtual Node created for this instance, once it exists.
 	// +optional
 	NodeName string `json:"nodeName,omitempty"`
-
-	// Endpoint is the reachable address (e.g. SSH host:port) once ready.
-	// +optional
-	Endpoint string `json:"endpoint,omitempty"`
 
 	// PriceUSDPerHour is what this instance costs per hour in USD, as a decimal string
 	// ("7.9000"), resolved from the provider's catalog against the served Pod's shape.
@@ -193,8 +208,9 @@ type NodeClaimStatus struct {
 	// TerminatingAt is when teardown began: the served Pod's deletion request (its
 	// deletionTimestamp, a deadline, minus the grace period), recorded as the claim first sees
 	// the Pod deleting and never rewritten. It is the start of nebula_teardown_duration_seconds;
-	// the Pod's own timestamp goes with the Pod, so the claim must hold it. Unset for an instance that ended on its own (Terminated without a
-	// delete), and for a Pod gone before the claim saw it deleting: neither is timed.
+	// the Pod's own timestamp goes with the Pod, so the claim must hold it. Unset for an
+	// instance that ended on its own (Failed without a delete), and for a Pod gone before the
+	// claim saw it deleting: neither is timed.
 	// +optional
 	TerminatingAt *metav1.Time `json:"terminatingAt,omitempty"`
 
@@ -249,7 +265,7 @@ type NodeClaimStatus struct {
 // +kubebuilder:printcolumn:name="CAPACITY_TYPE",type=string,JSONPath=`.spec.capacityType`
 // +kubebuilder:printcolumn:name="PRICE/HR",type=string,JSONPath=`.status.priceUSDPerHour`
 // +kubebuilder:printcolumn:name="EST_COST",type=string,JSONPath=`.status.estimatedCostUSD`
-// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Status",type=string,JSONPath=`.status.reason`
 // +kubebuilder:printcolumn:name="Instance",type=string,JSONPath=`.status.instanceID`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 

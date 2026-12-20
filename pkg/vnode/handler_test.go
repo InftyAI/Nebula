@@ -207,6 +207,20 @@ type fakeCluster struct {
 	err        error // when set, every read fails with it
 	calls      int   // pool reads
 	claimCalls int
+
+	recorded  []string // ids RecordInstanceID wrote, in order
+	recordErr error    // when set, RecordInstanceID fails with it
+}
+
+func (f *fakeCluster) RecordInstanceID(_ context.Context, _ *nebulav1alpha1.NodeClaim, id string) error {
+	if f.recordErr != nil {
+		return f.recordErr
+	}
+	f.recorded = append(f.recorded, id)
+	if f.claim != nil {
+		f.claim.Status.InstanceID = id
+	}
+	return nil
 }
 
 func (f *fakeCluster) Pool(_ context.Context, name string) (*nebulav1alpha1.NodePool, error) {
@@ -579,7 +593,7 @@ func TestCreatePod_EmptyScopeDoesNotBlock(t *testing.T) {
 func TestCreatePod_BlocklistTTLFallsBackToDefault(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		cluster ClusterReader
+		cluster Cluster
 	}{{
 		name:    "pool sets no failover policy",
 		cluster: openCluster(),
@@ -810,10 +824,6 @@ func TestReconcileOnce_LeavesATerminalPodTerminal(t *testing.T) {
 	if got.Status.Phase != corev1.PodFailed {
 		t.Fatalf("phase = %q, want Failed to survive the poll tick", got.Status.Phase)
 	}
-	if got.Annotations[nebulav1alpha1.InstanceIDAnnotation] != "" {
-		t.Fatalf("instance id = %q, want none: the poll loop never records one",
-			got.Annotations[nebulav1alpha1.InstanceIDAnnotation])
-	}
 }
 
 func TestReconcileOnce_LeavesADeletingPodAlone(t *testing.T) {
@@ -926,14 +936,9 @@ func TestNotify_PersistsEndpointAnnotationOnce(t *testing.T) {
 	}
 }
 
-func TestCreatePod_PersistsInstanceIDAlongsideEndpoint(t *testing.T) {
-	// The instance id is VK's alone — Provision returns it and nothing re-derives it — so
-	// it has to reach the Pod for the NodeClaim controller to record status.InstanceID
-	// without asking the provider for a full instance list on every reconcile.
-	//
-	// It rides the SAME patch as the endpoint: both are known the moment Provision returns
-	// for a provider that mints an address at create, and a second write here would be a
-	// second round trip per Pod on the provisioning path.
+// A create-time address reaches the Pod in one patch, and a steady Pod re-emitted every tick is
+// not patched again.
+func TestCreatePod_PersistsTheEndpoint(t *testing.T) {
 	const url = "https://sb-1.modal.host"
 	pod := testPod("default", "p1")
 	client := fake.NewSimpleClientset(pod)
@@ -957,17 +962,13 @@ func TestCreatePod_PersistsInstanceIDAlongsideEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get patched pod: %v", err)
 	}
-	if got := live.Annotations[nebulav1alpha1.InstanceIDAnnotation]; got != "inst-1" {
-		t.Fatalf("instance id annotation = %q, want inst-1", got)
-	}
 	if got := live.Annotations[nebulav1alpha1.EndpointAnnotation]; got != url {
 		t.Fatalf("endpoint annotation = %q, want %q", got, url)
 	}
 	if patches != 1 {
-		t.Fatalf("endpoint and instance id must ride one patch, got %d patches", patches)
+		t.Fatalf("got %d patches, want 1", patches)
 	}
 
-	// A steady pod is re-emitted every tick with both values unchanged: no further write.
 	fp.list = []provider.Instance{{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning}}
 	h.reconcileOnce(context.Background())
 	if patches != 1 {
@@ -975,82 +976,64 @@ func TestCreatePod_PersistsInstanceIDAlongsideEndpoint(t *testing.T) {
 	}
 }
 
-// A pod re-adopted after a VK restart is the case the create-path stamp cannot cover: GetPod
-// builds a fresh Pod from the provider's List, so the id exists only in trackedPod.instance and
-// there is no annotation to re-offer. Nothing re-derives it later either (see setInstanceID), so
-// without persistMetadata's fallback status.InstanceID stays empty for the instance's whole life —
-// leaving teardown to search the provider by claim name and logship to skip the Pod.
-func TestReadoptedPod_PersistsInstanceIDFromTracking(t *testing.T) {
+// The tracked instance id reaches the Pod's claim, a failed write is retried on the next
+// notify, and once it has landed nothing is written again.
+func TestPersistInstanceID_RecordsOnTheClaim(t *testing.T) {
+	ctx := context.Background()
+	cluster := openCluster()
+	cluster.recordErr = errors.New("conflict")
+	h := NewHandler(&fakeProvider{}, nil, nil, cluster)
 	pod := testPod("default", "p1")
-	client := fake.NewSimpleClientset(pod)
+	h.tracked[key("default", "p1")] = &trackedPod{pod: pod.DeepCopy(), claimName: "default-p1", instance: "inst-1"}
 
-	var patches int
-	client.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		patches++
-		return false, nil, nil // fall through to the tracker so the object updates
-	})
-
-	fp := &fakeProvider{list: []provider.Instance{
-		{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning},
-	}}
-	h := NewHandler(fp, client, nil, openCluster())
-	h.NotifyPods(context.Background(), func(*corev1.Pod) {})
-
-	// Cold tracking map, live instance: VK's existence check re-adopts it. No emit here, so
-	// nothing is written yet — the id is in tracking alone.
-	if _, err := h.GetPod(context.Background(), "default", "p1"); err != nil {
-		t.Fatalf("GetPod: %v", err)
-	}
-	h.reconcileOnce(context.Background())
-
-	live, err := client.CoreV1().Pods("default").Get(context.Background(), "p1", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("get patched pod: %v", err)
-	}
-	if got := live.Annotations[nebulav1alpha1.InstanceIDAnnotation]; got != "inst-1" {
-		t.Fatalf("instance id annotation = %q, want inst-1 — a re-adopted pod's id never reaches "+
-			"a reader otherwise", got)
-	}
-
-	// The fallback feeds the same dedup as a stamped value, or every tick re-patches the fleet.
-	h.reconcileOnce(context.Background())
-	if patches != 1 {
-		t.Fatalf("an unchanged instance id must not re-patch; got %d patches", patches)
+	h.persistInstanceID(ctx, pod)
+	cluster.recordErr = nil
+	h.persistInstanceID(ctx, pod)
+	h.persistInstanceID(ctx, pod)
+	if !slices.Equal(cluster.recorded, []string{"inst-1"}) {
+		t.Fatalf("recorded %v, want inst-1 once, after the failed write", cluster.recorded)
 	}
 }
 
-// The dedup is only safe because the write is a MERGE patch: a body carrying one annotation
-// leaves every other one alone. So once the endpoint has been patched, minus drops it from every
-// later body and the id travels by itself without erasing the address. Sending "" for the omitted
-// field instead — the obvious-looking alternative to podMeta.annotations omitting it — would
-// overwrite a working address with an empty string.
-func TestPersistMetadata_OneFieldPatchLeavesTheOtherAlone(t *testing.T) {
-	const dns = "ec2-1-2-3-4.compute.amazonaws.com"
+// A restart loses nothing: a re-adopted instance's id reaches the claim once VK's UpdatePod
+// hands in the real Pod, which proves the claim is this Pod's. GetPod's stub alone cannot.
+func TestReadoptedPod_RecordsInstanceIDOnTheClaim(t *testing.T) {
+	ctx := context.Background()
+	cluster := openCluster()
+	fp := &fakeProvider{list: []provider.Instance{
+		{ID: "inst-1", ClaimName: "default-p1", State: provider.InstanceRunning},
+	}}
+	h := NewHandler(fp, nil, nil, cluster)
+	h.NotifyPods(ctx, func(*corev1.Pod) {})
+
+	if _, err := h.GetPod(ctx, "default", "p1"); err != nil {
+		t.Fatalf("GetPod: %v", err)
+	}
+	h.reconcileOnce(ctx)
+	if len(cluster.recorded) != 0 {
+		t.Fatalf("recorded %v from a stub that cannot say whose claim it is", cluster.recorded)
+	}
+
+	if err := h.UpdatePod(ctx, testPod("default", "p1")); err != nil {
+		t.Fatalf("UpdatePod: %v", err)
+	}
+	h.reconcileOnce(ctx)
+	if !slices.Equal(cluster.recorded, []string{"inst-1"}) {
+		t.Fatalf("recorded %v, want the re-adopted inst-1", cluster.recorded)
+	}
+}
+
+// A claim recorded for another Pod of the same name is not this instance's to write.
+func TestPersistInstanceID_SkipsAnotherPodsClaim(t *testing.T) {
+	cluster := openCluster()
+	cluster.claim.Spec.PodRef.UID = "uid-of-an-earlier-pod"
+	h := NewHandler(&fakeProvider{}, nil, nil, cluster)
 	pod := testPod("default", "p1")
-	pod.Annotations = map[string]string{nebulav1alpha1.EndpointAnnotation: dns}
-	client := fake.NewSimpleClientset(pod)
+	h.tracked[key("default", "p1")] = &trackedPod{pod: pod.DeepCopy(), claimName: "default-p1", instance: "inst-1"}
 
-	h := NewHandler(&fakeProvider{}, client, nil, openCluster())
-	// The endpoint is already durable, the id is not — the state after any tick that patched
-	// the address before the id was known.
-	h.tracked[key("default", "p1")] = &trackedPod{
-		pod:         pod.DeepCopy(),
-		claimName:   "default-p1",
-		instance:    "inst-1",
-		patchedMeta: podMeta{endpoint: dns},
-	}
-
-	h.persistMetadata(context.Background(), pod.DeepCopy())
-
-	live, err := client.CoreV1().Pods("default").Get(context.Background(), "p1", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("get patched pod: %v", err)
-	}
-	if got := live.Annotations[nebulav1alpha1.InstanceIDAnnotation]; got != "inst-1" {
-		t.Fatalf("instance id annotation = %q, want inst-1", got)
-	}
-	if got := live.Annotations[nebulav1alpha1.EndpointAnnotation]; got != dns {
-		t.Fatalf("endpoint annotation = %q, want %q — a patch that omits a field must not clear it", got, dns)
+	h.persistInstanceID(context.Background(), pod)
+	if len(cluster.recorded) != 0 {
+		t.Fatalf("recorded %v on another Pod's claim", cluster.recorded)
 	}
 }
 
@@ -1960,13 +1943,13 @@ func TestCreatePod_BlocklistRegionComesFromTheClaim(t *testing.T) {
 func TestCreatePod_FailsClosedWithoutClusterState(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		cluster func() ClusterReader
+		cluster func() Cluster
 		pod     func() *corev1.Pod
 	}{{
 		// A Pod that never went through placement: a scheduling gate can be removed by
 		// anyone who can patch the Pod, so reaching a virtual node proves nothing.
 		name:    "no pool label",
-		cluster: func() ClusterReader { return openCluster() },
+		cluster: func() Cluster { return openCluster() },
 		pod: func() *corev1.Pod {
 			pod := testPod("default", "p1")
 			delete(pod.Labels, nebulav1alpha1.PoolLabel)
@@ -1974,17 +1957,17 @@ func TestCreatePod_FailsClosedWithoutClusterState(t *testing.T) {
 		},
 	}, {
 		name:    "pool does not exist",
-		cluster: func() ClusterReader { return &fakeCluster{} },
+		cluster: func() Cluster { return &fakeCluster{} },
 		pod:     func() *corev1.Pod { return testPod("default", "p1") },
 	}, {
 		name:    "no reader wired",
-		cluster: func() ClusterReader { return nil },
+		cluster: func() Cluster { return nil },
 		pod:     func() *corev1.Pod { return testPod("default", "p1") },
 	}, {
 		// The claim is the ledger placement writes BEFORE it ungates, so its absence means
 		// this Pod's provisioning terms were never recorded — or never decided.
 		name: "claim does not exist",
-		cluster: func() ClusterReader {
+		cluster: func() Cluster {
 			c := openCluster()
 			c.claim = nil
 			return c
@@ -1994,7 +1977,7 @@ func TestCreatePod_FailsClosedWithoutClusterState(t *testing.T) {
 		// A same-named claim from a PRIOR Pod incarnation. Its region and tier were chosen
 		// for a different workload, so honouring it would provision on someone else's terms.
 		name: "claim names a different Pod",
-		cluster: func() ClusterReader {
+		cluster: func() Cluster {
 			c := openCluster()
 			c.claim.Spec.PodRef.UID = "pod-uid-stale"
 			return c

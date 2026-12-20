@@ -70,7 +70,7 @@ const accrualWorkers = 16
 // CostAccrual advances each claim's durable spend ledger on a ticker.
 //
 // A Runnable rather than a hook on the reconcile path: spend accrues with the CLOCK, not with
-// events, and an Allocated claim can sit for hours without a reconcile. Leader election is
+// events, and a Running claim can sit for hours without a reconcile. Leader election is
 // load-bearing here (see NeedLeaderElection).
 //
 // It lives beside the reconciler rather than in pkg/metrics because it WRITES: the ledger is a
@@ -174,7 +174,7 @@ func (a *CostAccrual) accrueAll(ctx context.Context) {
 // is rejected outright. Together that makes a second, unelected accruer wasteful, not harmful.
 func (a *CostAccrual) accrue(ctx context.Context, nc *nebulav1alpha1.NodeClaim) error {
 	if _, ok := billingRate(nc); !ok {
-		// Not billing. Note this is stricter than costNow, which still reports a Terminated
+		// Not billing. Note this is stricter than costNow, which still reports a final
 		// claim's frozen total: nothing more can be charged, so writing it again is pure churn.
 		return nil
 	}
@@ -185,7 +185,7 @@ func (a *CostAccrual) accrue(ctx context.Context, nc *nebulav1alpha1.NodeClaim) 
 	now := a.now().Truncate(time.Second)
 
 	// No anchor: nothing is counting yet, and this loop is deliberately not what starts it.
-	// stampAccrualStart is the only opener, and it rides the patch that makes a claim Allocated —
+	// stampAccrualStart is the only opener, and it rides the patch that makes a claim Running —
 	// markPhase being the only writer of status.phase, and one that requeues if that patch fails,
 	// so a billable claim reaching this line without an anchor has no path left to produce it.
 	// Opening one here would also bill a teardown that never billed (see billingRate).
@@ -209,7 +209,7 @@ func (a *CostAccrual) accrue(ctx context.Context, nc *nebulav1alpha1.NodeClaim) 
 	// Booked only now that the window is durable — see metrics.RecordWindow. Re-reading the
 	// field instead of using total charges the counter the same ROUNDED dollars the ledger took,
 	// so the two reconcile exactly rather than drifting a fraction of a cent per tick.
-	metrics.RecordWindow(claimLabels(nc), string(nc.Status.Phase), nc.Status.CostLabels, costSoFar(nc)-prev)
+	metrics.RecordWindow(claimLabels(nc), nc.Status.CostLabels, costSoFar(nc)-prev)
 	return nil
 }
 
@@ -218,41 +218,24 @@ func (a *CostAccrual) accrue(ctx context.Context, nc *nebulav1alpha1.NodeClaim) 
 // Two gates, and both are omissions rather than zeros — a zero would be summed and averaged as
 // a real "this costs nothing", while absent spend is honestly unknown:
 //
-//   - Phase. Only Allocated and Terminating hold an instance that exists (see NodeClaimPhase).
-//     Terminating bills only to CONTINUE what was already being charged, which an opened
-//     LastAccruedAt records — without it, deleting a Provisioning claim opens its FIRST window at
-//     teardown (see desiredPhase) and charges the reclaim of an instance that never existed.
-//     Provisioning is excluded and undercounts by roughly one poll tick, the same lag the phase
-//     itself carries.
+//   - Phase. Only Running holds an instance that exists, deleting or not (see NodeClaimPhase).
+//     Pending is excluded and undercounts by roughly one poll tick, the same lag the phase itself
+//     carries.
 //   - Price. Empty means UNPRICED, not free (see Status.PriceUSDPerHour): no Pricer, or no
 //     catalog row. An unparseable value is a corrupted claim and is treated the same.
 //
-// Allocated cannot require LastAccruedAt: it is the phase that opens it (see stampAccrualStart).
+// Running cannot require LastAccruedAt: it is the phase that opens it (see stampAccrualStart).
 func billingRate(nc *nebulav1alpha1.NodeClaim) (float64, bool) {
-	switch {
-	case nc.Status.Phase == nebulav1alpha1.NodeClaimAllocated,
-		nc.Status.Phase == nebulav1alpha1.NodeClaimTerminating && nc.Status.LastAccruedAt != nil:
-	default:
+	if nc.Status.CurrentPhase() != nebulav1alpha1.NodeClaimRunning {
 		return 0, false
 	}
 	return parsePrice(nc)
 }
 
-// billingPhases is every phase a window can be booked under: the two billingRate admits, plus
-// Terminated for the last window settleFinalCost closes. seedClaimBaseline publishes all three up
-// front rather than guessing: one always stays empty, since a reclaimed instance passes through
-// Terminating and a self-terminated one does not, and which of the two it will be is not knowable
-// in advance.
-var billingPhases = []string{
-	string(nebulav1alpha1.NodeClaimAllocated),
-	string(nebulav1alpha1.NodeClaimTerminating),
-	string(nebulav1alpha1.NodeClaimTerminated),
-}
-
 // parsePrice is billingRate without the phase gate: whether an instance of this shape costs money,
 // not whether this claim is accruing right now. Nothing may use it to decide that a claim ACCRUES.
 //
-// Both callers want the ungated form because of Terminated — the phase billingRate refuses, since a
+// Both callers want the ungated form because of the final phases, which billingRate refuses, since a
 // claim sits there until its Pod is deleted and charging those idle hours would be wrong.
 // settleFinalCost books the one window that is real, between the last checkpoint and the instance's
 // death; seedClaimBaseline only asks whether a window could ever be booked at all.
@@ -316,10 +299,9 @@ func stampAccrualStart(nc *nebulav1alpha1.NodeClaim) bool {
 	return true
 }
 
-// seedClaimBaseline publishes a zero-valued series for each phase this claim could ever book a
-// window under, so the first charge has an earlier sample to be differenced against — without one,
-// those dollars are in the counter but in no increase() query, which is what a billing consumer
-// runs (see metrics.TouchSeries).
+// seedClaimBaseline publishes a zero-valued series for this claim's labels, so the first charge
+// has an earlier sample to be differenced against — without one, those dollars are in the counter
+// but in no increase() query, which is what a billing consumer runs (see metrics.TouchSeries).
 //
 // LEVEL-TRIGGERED on purpose, which is why one call site covers two problems that look separate.
 // A claim born mid-process is seeded when it first becomes chargeable; and because counter series
@@ -327,7 +309,7 @@ func stampAccrualStart(nc *nebulav1alpha1.NodeClaim) bool {
 // well before the accrual loop's first tick an interval later. A once-at-startup pass covers only
 // the second, and only for claims that existed by then.
 //
-// parsePrice rather than billingRate: a Terminated claim still books a window when its Pod is
+// parsePrice rather than billingRate: a final claim still books a window when its Pod is
 // finally deleted (see settleFinalCost), so it needs a baseline as much as a live one. Both gates
 // are omissions — no anchor or no price means no window can ever be booked here, and a baseline
 // for one would be an empty promise that only costs cardinality.
@@ -338,7 +320,7 @@ func seedClaimBaseline(nc *nebulav1alpha1.NodeClaim) {
 	if _, ok := parsePrice(nc); !ok || nc.Status.LastAccruedAt == nil {
 		return
 	}
-	metrics.TouchSeries(claimLabels(nc), nc.Status.CostLabels, billingPhases...)
+	metrics.TouchSeries(claimLabels(nc), nc.Status.CostLabels)
 }
 
 // settleFinalCost books the window still open at teardown and logs what the instance cost over its
@@ -355,10 +337,10 @@ func settleFinalCost(ctx context.Context, nc *nebulav1alpha1.NodeClaim) {
 	var final float64
 	if rate, ok := parsePrice(nc); ok && nc.Status.LastAccruedAt != nil {
 		open := time.Since(nc.Status.LastAccruedAt.Time)
-		// Clamped in Terminated alone: its anchor froze when the instance died and the claim may
-		// have sat for days since. A Terminating claim is still running, so its whole open window is
-		// real money — including hours recovered after a manager outage.
-		if nc.Status.Phase == nebulav1alpha1.NodeClaimTerminated && open > accrualInterval {
+		// Clamped in a final phase alone: its anchor froze when the instance died and the claim
+		// may have sat for days since. A Running claim is still running, deleting or not, so its
+		// whole open window is real money — including hours recovered after a manager outage.
+		if nc.Status.Finished() && open > accrualInterval {
 			open = accrualInterval
 		}
 		if open > 0 {
@@ -367,8 +349,8 @@ func settleFinalCost(ctx context.Context, nc *nebulav1alpha1.NodeClaim) {
 	}
 	// Zero for a claim that was never priced or never anchored, which RecordWindow drops rather
 	// than minting a series for.
-	metrics.RecordWindow(claimLabels(nc), string(nc.Status.Phase), nc.Status.CostLabels, final)
-	logf.FromContext(ctx).Info("claim finalized", "phase", nc.Status.Phase,
+	metrics.RecordWindow(claimLabels(nc), nc.Status.CostLabels, final)
+	logf.FromContext(ctx).Info("claim finalized", "phase", nc.Status.CurrentPhase(),
 		"totalTimeCostUSD", formatCost(costSoFar(nc)+final))
 }
 

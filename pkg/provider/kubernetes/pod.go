@@ -28,6 +28,7 @@ import (
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
 	"github.com/InftyAI/Nebula/pkg/provider"
+	"github.com/InftyAI/Nebula/pkg/util"
 )
 
 const (
@@ -96,6 +97,8 @@ type podSpec struct {
 	// batch.kubernetes.io/controller-uid) would let the placeholder's owner adopt it, and anything
 	// selecting on labels (a Service, a PDB, an operator) would count the sandbox twice.
 	labels []string
+	// nodeSelector is the one the webhook set aside (see util.SetAsideNodeSelector).
+	nodeSelector map[string]string
 }
 
 // buildPod renders the real pod from the placeholder: a copy of its spec, so the sandbox runs
@@ -136,9 +139,18 @@ func buildPod(local *corev1.Pod, s podSpec) *corev1.Pod {
 	// Nebula's scheduling: the placeholder is bound to the virtual node through these.
 	spec.NodeName = ""
 	spec.SchedulingGates = nil
-	delete(spec.NodeSelector, nebulav1alpha1.ProviderLabel)
+	maps.DeleteFunc(spec.NodeSelector, util.NamesVirtualNode)
+	if len(s.nodeSelector) > 0 {
+		if spec.NodeSelector == nil {
+			spec.NodeSelector = map[string]string{}
+		}
+		maps.Copy(spec.NodeSelector, s.nodeSelector)
+	}
+	// The webhook's unbounded node-condition tolerations are for the virtual node: a real pod
+	// keeping them would never leave a dead node. The target cluster re-adds its defaults.
 	spec.Tolerations = slices.DeleteFunc(spec.Tolerations, func(t corev1.Toleration) bool {
-		return t.Key == nebulav1alpha1.ProviderLabel
+		return t.Key == nebulav1alpha1.ProviderLabel ||
+			t.Key == corev1.TaintNodeNotReady || t.Key == corev1.TaintNodeUnreachable
 	})
 	spec.Tolerations = append(spec.Tolerations, acceleratorTolerations(&spec.Containers[0])...)
 	spec.Tolerations = append(spec.Tolerations, s.selection.tolerations...)
@@ -153,6 +165,13 @@ func buildPod(local *corev1.Pod, s podSpec) *corev1.Pod {
 	spec.ResourceClaims = nil
 	spec.SchedulerName = ""
 	spec.Overhead = nil
+
+	// The kubelet names a pod's host after the pod, cut to 63 characters, and the claim leads
+	// with the namespace: every real pod of one workload would share the cut. So the real pod
+	// gets the placeholder's hostname instead, the one it would have in the home cluster.
+	if spec.Hostname == "" {
+		spec.Hostname = hostname(local.Name)
+	}
 
 	c := &spec.Containers[0]
 	c.VolumeMounts = nil
@@ -169,6 +188,19 @@ func buildPod(local *corev1.Pod, s podSpec) *corev1.Pod {
 		},
 		Spec: spec,
 	}
+}
+
+// hostname is the one the kubelet gives a pod called name: the name cut to a DNS label's 63
+// characters, then trimmed of a trailing '-' or '.'. Empty, leaving the kubelet's own, for a
+// name that is no DNS label even then (one with a '.'), which the API server would refuse.
+func hostname(name string) string {
+	if len(name) > validation.DNS1123LabelMaxLength {
+		name = strings.TrimRight(name[:validation.DNS1123LabelMaxLength], "-.")
+	}
+	if len(validation.IsDNS1123Label(name)) > 0 {
+		return ""
+	}
+	return name
 }
 
 // withNodeRequirements adds the node autoscaler's required node affinity to the user's own.

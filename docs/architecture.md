@@ -272,26 +272,31 @@ Pod.status, written by pkg/vnode
   List misses instance     -> Failed / Terminated
   DeletePod success        -> Succeeded / Terminated
 
-NodeClaim.status, written by NodeClaim controller
-  present Pod, no instance yet       -> Provisioning
-  present Pod, initializing instance -> Initializing
-  present Running Pod                -> Allocated
-  present deleting Pod               -> Terminating
-  present terminal Pod               -> Terminated
-  absent after Allocated/Terminating -> delete self -> terminate finalizer
-  absent before Allocated            -> wait placementGracePeriod, then delete
+NodeClaim.status (phase / reason), written by NodeClaim controller
+  present Pod, no instance yet         -> Pending / Provisioning
+  present Initializing or Running Pod  -> Running / Allocated
+  present deleting Pod                 -> phase unchanged / Terminating
+  present Succeeded Pod (DeletePod)    -> Reclaimed / Reclaimed
+  present Failed Pod                   -> Failed / the Pod's reason
+  absent, any phase                    -> delete self -> terminate finalizer
+  absent, no phase yet                 -> wait placementGracePeriod, then delete
 ```
 
 Important details:
 
-- `Allocated` is the teardown guard. Once a claim has seen a Running Pod, a later Pod
-  disappearance is trusted as real teardown, not cache lag.
-- `Provisioning` and `Initializing` do not earn the guard. If the Pod is absent
-  before `Allocated`, the controller waits `placementGracePeriod` (15 seconds) before
-  deleting an orphaned claim.
-- `NodeClaimStatus.InstanceID` is recorded on a best-effort basis. The finalizer
-  prefers it when present, but can still recover by matching provider instances
-  by claim name through `List()`.
+- The phases follow a PersistentVolume's: the claim follows its Pod as a PV follows its
+  PVC. Programs read the phase; `status.reason` is kubectl's STATUS column.
+- Only `Running` bills, deleting or not, and it never returns to `Pending`. A `Pending`
+  claim whose Pod shows a running or booting instance becomes `Running` even mid-deletion;
+  one with no instance stays `Pending`, so teardown never charges an instance that never
+  existed.
+- `Reclaimed` and `Failed` are final.
+- A claim with no phase has never seen its Pod. If the Pod is absent then, the controller
+  waits `placementGracePeriod` (15 seconds) before deleting an orphaned claim.
+- `NodeClaimStatus.InstanceID` is recorded by the virtual kubelet once
+  `Provision` returns it, never from the Pod, whose annotations its owner can
+  write. The finalizer prefers it when present, but can still recover by matching
+  provider instances by claim name through `List()`.
 - NodeClaim does not mirror logs, restarts, container state, or fine-grained
   runtime health. Those belong on the Pod.
 
@@ -310,7 +315,19 @@ The webhook mutates external `core/v1` Pods on CREATE only. When a Pod carries
 
 - scheduling gate `nebula.inftyai.com/provider-selection`;
 - toleration for key `nebula.inftyai.com/provider` with operator `Exists` and
-  effect `NoSchedule`.
+  effect `NoSchedule`;
+- unbounded `NoExecute` tolerations for `node.kubernetes.io/not-ready` and
+  `node.kubernetes.io/unreachable`, replacing the 300s defaults: a virtual node's
+  lease lapses when virtual-kubelet restarts, and evicting the placeholder would
+  tear down its instance. The real pod does not get them.
+
+It also moves `spec.nodeSelector`, except the keys that select a virtual node, into
+the `nebula.inftyai.com/node-selector` annotation: the placeholder binds to a
+virtual node, which carries no real node's labels, and the kubernetes provider
+schedules the real pod by it. The annotation is Nebula's; a Pod that sets it is
+refused. So is a selector key from Nebula's domain other than
+`nebula.inftyai.com/provider`, which no node carries, and a selector edit while
+the Pod is gated, as only creation sets the selector aside.
 
 The toleration must be present before native scheduling starts, while the
 provider value is not known yet. That is why it is a key-only toleration from the
@@ -406,10 +423,8 @@ Reconcile behavior:
 
 - add the terminate finalizer before doing anything else;
 - fetch the served Pod by namespace/name and UID;
-- set coarse phase from the served Pod: `Provisioning`, `Allocated`, `Terminating`, or
-  `Terminated`;
-- best-effort record `status.instanceID` by matching the provider instance by
-  claim name;
+- set coarse phase and reason from the served Pod: `Pending`, `Running`, `Reclaimed`, or
+  `Failed`;
 - when a previously observed Pod disappears, delete the claim so the finalizer
   runs teardown;
 - when a never-bound claim's Pod is absent, wait 15 seconds to protect against
@@ -435,7 +450,7 @@ Responsibilities:
 
 - validate environment-dependent provider availability and surface
   `Ready=False / UnknownProvider` when a referenced adapter is not registered;
-- compute `status.placed` from Allocated NodeClaims per provider;
+- compute `status.placed` from Running NodeClaims per provider;
 - watch NodeClaims so placement counts update as instances come and go.
 
 Static spec rules are admission-time CEL validations. Examples: `Weighted`
@@ -562,13 +577,15 @@ spec:
   accelerator: A100-40GB:1
   poolRef: gpu-pool
 status:
-  phase: Allocated
+  phase: Running
+  reason: Allocated
   instanceID: i-0123456789abcdef0
 ```
 
-Valid phases are `Provisioning`, `Allocated`, `Terminating`, and `Terminated`. The
-claim deliberately does not duplicate PodSpec and does not mirror fine-grained
-runtime status — `Allocated` answers existence, not readiness.
+Valid phases are `Pending`, `Running`, `Reclaimed`, and `Failed`. The claim deliberately
+does not duplicate PodSpec and does not mirror fine-grained runtime status — `Running`
+answers existence, not readiness. Claims written by an earlier release are rewritten on
+the next reconcile (`Bound` and `Allocated` become `Running`).
 
 ---
 

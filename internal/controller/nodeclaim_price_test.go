@@ -173,7 +173,7 @@ func TestRecordPrice_UnpriceableLeavesEmpty(t *testing.T) {
 				t.Fatalf("PriceUSDPerHour = %q, want empty (UNPRICED)", got.Status.PriceUSDPerHour)
 			}
 			// The claim's own job must still have happened.
-			if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated {
+			if got.Status.Phase != nebulav1alpha1.NodeClaimRunning {
 				t.Fatalf("phase = %q, want Allocated — pricing must not disturb the ledger", got.Status.Phase)
 			}
 		})

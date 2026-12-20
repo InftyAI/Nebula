@@ -471,6 +471,7 @@ func setupControllers(mgr ctrl.Manager, blocklist *failover.Blocklist, kubeletSr
 		Client:    mgr.GetClient(),
 		Scheme:    mgr.GetScheme(),
 		Blocklist: blocklist,
+		Recorder:  mgr.GetEventRecorder("nebula-placement"),
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create PodPlacement controller: %w", err)
 	}
@@ -626,7 +627,7 @@ func setupVirtualNodes(mgr ctrl.Manager, blocklist vnode.Blocklister, kubeletSrv
 		}
 		// The manager's client, so the pool and claim reads on the provisioning path hit the
 		// shared cache the controllers already keep warm.
-		cluster := vnode.NewCachedClusterReader(mgr.GetClient())
+		cluster := vnode.NewCachedCluster(mgr.GetClient())
 		if err := mgr.Add(vnode.NewRunner(prov, clientset, blocklist, kubeletSrv, cluster)); err != nil {
 			return err
 		}

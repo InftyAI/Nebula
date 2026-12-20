@@ -3,10 +3,11 @@ import { Link } from "react-router-dom";
 import { useLive, useNow } from "../api";
 import { ChartPanel } from "../ChartPanel";
 import { attention, GROUPS } from "../attention";
-import { Card, DataTable, Empty, PageHeader, PhaseBadge, ProviderName, SegmentedBar, Status, ToneIcon } from "../components";
+import { Card, DataTable, Empty, PageHeader, StatusBadge, ProviderName, SegmentedBar, Status, ToneIcon } from "../components";
 import { age, burn, price, usd } from "../format";
 import { IconAlert, IconCheck, IconChevron } from "../icons";
 import { useTheme } from "../theme";
+import { ended } from "../types";
 
 // The Overview: what runs, what is wrong, and the last day of cost and placements. Everything
 // else over time is on Metrics.
@@ -68,13 +69,13 @@ export function Overview() {
   const instancesChart = config?.charts.find((c) => c.id === "instances_live");
   const total = o.instances + o.waiting;
   const providerNames = state.providers.map((p) => p.name);
-  // Waiting takes a series hue, not a status one: it is a phase, not a problem (slow waits are Issues).
-  const phaseColor = { Waiting: slot(6), Provisioning: "var(--accent)", Allocated: "var(--good)", Terminating: "var(--text-3)" } as const;
+  // Waiting takes a series hue, not a status colour: it is a step, not a problem (slow waits are Issues).
+  const statusColor = { Waiting: slot(6), Provisioning: "var(--accent)", Allocated: "var(--good)", Terminating: "var(--text-3)" } as const;
   const worst = issues.find((i) => i.tone === "critical") ?? issues[0];
   // Ranked by what each has cost since it started, not by its rate: the question is where the
   // money went, and a cheap instance running for a day can outspend a pricey new one.
   const top = state.instances
-    .filter((i) => i.phase !== "Terminated" && i.costTracked)
+    .filter((i) => !ended(i.status) && i.costTracked)
     .sort((a, b) => b.estimatedCostUSD - a.estimatedCostUSD)
     .slice(0, TOP);
 
@@ -113,7 +114,7 @@ export function Overview() {
         <Kpi label="Instances" to="/instances" value={total}
           sub={total === 0 ? "None running" : (
             <SegmentedBar compact parts={(["Waiting", "Provisioning", "Allocated", "Terminating"] as const).map((p) => ({
-              key: p, value: p === "Waiting" ? o.waiting : o.byPhase[p] ?? 0, color: phaseColor[p],
+              key: p, value: p === "Waiting" ? o.waiting : o.byStatus[p] ?? 0, color: statusColor[p],
             }))} />
           )} />
         <Kpi label="Issues" to={issues.length ? "#issues" : undefined}
@@ -186,7 +187,7 @@ export function Overview() {
               <DataTable rows={top} rowKey={(i) => i.name}
                 columns={[
                   { key: "pod", label: "Pod", render: (i) => <span className="cell-2"><span>{i.pod}</span><span className="ns">{i.namespace}</span></span> },
-                  { key: "phase", label: "Phase", render: (i) => <PhaseBadge phase={i.phase} /> },
+                  { key: "status", label: "Status", render: (i) => <StatusBadge status={i.status} /> },
                   { key: "provider", label: "Provider", render: (i) => <ProviderName name={i.provider} /> },
                   { key: "accel", label: "Accelerator", hide: "sm", render: (i) => i.accelerator || <span className="faint">CPU</span> },
                   { key: "price", label: "Price / h", align: "right", hide: "sm", render: (i) => price(i.priceUSDPerHour) },

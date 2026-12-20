@@ -84,6 +84,12 @@ const (
 	// added. Case and spacing are free.
 	ProvidersAnnotation = "nebula.inftyai.com/providers"
 
+	// NodeSelectorAnnotation holds, as a JSON object, the Pod's spec.nodeSelector the webhook
+	// moved aside at creation: the placeholder binds to a virtual node, which carries no real
+	// node's labels, and the real pod is scheduled by them on a provider that runs one
+	// (kubernetes); others ignore it. Written by Nebula only: a Pod that sets it is refused.
+	NodeSelectorAnnotation = "nebula.inftyai.com/node-selector"
+
 	// EndpointAnnotation carries the reachable address of the external instance (a DNS
 	// name, an IP, or a URL, in the provider's own form). It is the only way to reach
 	// the workload, and PodIP cannot hold it — the API server validates PodIP as a
@@ -94,24 +100,6 @@ const (
 	// after boot (AWS) publishes from the poll loop. Absent until then, never cleared.
 	// This one flows outward — VK writes, operators read.
 	EndpointAnnotation = "nebula.inftyai.com/endpoint"
-
-	// InstanceIDAnnotation carries the provider's id for the external instance backing
-	// this Pod. Written by the virtual kubelet as soon as Provision returns an id — which
-	// is the only place it is ever learned, since VK otherwise holds it in memory — and
-	// never cleared.
-	//
-	// It exists so the NodeClaim controller can record status.InstanceID from the Pod it
-	// has already fetched. Before this it asked the PROVIDER, listing every instance and
-	// matching on claim name, on every reconcile until the id resolved: correct, but a
-	// provider API call per reconcile per claim, which against a real backend means
-	// hundreds of DescribeInstances/list calls for one large batch, into APIs that rate
-	// limit. The id is a fact VK already knows, so it flows outward on the Pod like the
-	// endpoint does rather than being searched for.
-	//
-	// The claim's own copy is still the durable one: teardown runs after the Pod is gone,
-	// so it reads status.InstanceID, falling back to List-by-claim-name when the id never
-	// made it across.
-	InstanceIDAnnotation = "nebula.inftyai.com/instance-id"
 
 	// TerminateInstanceFinalizer is held by every NodeClaim to guarantee teardown. VK
 	// owns the happy path (DeletePod → provider.Terminate), but its teardown is
@@ -131,8 +119,8 @@ const (
 // They are public rather than private to pkg/vnode because they are a CONTRACT
 // between packages. The Pod phase is lossy — provisioning and booting both surface as
 // PodPending — so the reason is the only thing separating "no instance yet" from "an
-// instance exists and is coming up", and the NodeClaim controller keys its teardown
-// guard off exactly that (see desiredPhase). A rename on the writing side that the
+// instance exists and is coming up", and the NodeClaim controller keys its phase
+// guard off exactly that (see desiredStatus). A rename on the writing side that the
 // reader missed would still compile, still pass tests, and silently leak paid
 // instances. They are also user-facing (operators match status.reason in jsonpath and
 // alerts), so the whole set lives here — not just the values with in-tree readers.

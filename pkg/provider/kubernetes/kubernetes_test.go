@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -165,6 +166,12 @@ func TestBuildPod(t *testing.T) {
 	// As virtual-kubelet hands it over: every reference already resolved to a literal.
 	local.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "STALE", Value: "from-the-placeholder"}}
 	local.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "aws-role"}, {Name: "tok"}}
+	// The webhook's, for the virtual node only.
+	for _, key := range []string{corev1.TaintNodeNotReady, corev1.TaintNodeUnreachable} {
+		local.Spec.Tolerations = append(local.Spec.Tolerations, corev1.Toleration{
+			Key: key, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute,
+		})
+	}
 	got := buildPod(local, podSpec{
 		claim:     "org-1-work-1",
 		selection: karpenter{}.selection([]string{"p5"}, nebulav1alpha1.CapacitySpot),
@@ -192,6 +199,11 @@ func TestBuildPod(t *testing.T) {
 	if got.Annotations[doNotDisruptAnnotation] != "true" {
 		t.Errorf("annotations = %v", got.Annotations)
 	}
+	for _, tol := range got.Spec.Tolerations {
+		if tol.Key == corev1.TaintNodeNotReady || tol.Key == corev1.TaintNodeUnreachable {
+			t.Errorf("node-condition toleration %+v kept: the real pod would never leave a dead node", tol)
+		}
+	}
 	// The real pod's env is the request's, inline and sorted, not the placeholder's own.
 	c := got.Spec.Containers[0]
 	if want := []corev1.EnvVar{{Name: "A", Value: "1"}, {Name: "B", Value: "2"}}; !slices.Equal(c.Env, want) {
@@ -211,6 +223,56 @@ func TestBuildPod(t *testing.T) {
 	}
 	if len(want) > 0 {
 		t.Errorf("missing affinity %v", want)
+	}
+}
+
+// The real pod has the placeholder's hostname, not the kubelet's cut of the claim, which every
+// pod of one workload shares; one the user set is kept.
+func TestBuildPodHostname(t *testing.T) {
+	long := strings.Repeat("a", 62) + "-bcd" // its 63rd character is the "-"
+	for name, tc := range map[string]struct {
+		pod, hostname, want string
+	}{
+		"the placeholder's name":         {pod: "exp-sandbox-5d9f-x7k2q", want: "exp-sandbox-5d9f-x7k2q"},
+		"the user's own":                 {pod: "exp-sandbox-5d9f-x7k2q", hostname: "mine", want: "mine"},
+		"cut and trimmed as the kubelet": {pod: long, want: strings.Repeat("a", 62)},
+		"no DNS label: the kubelet's":    {pod: "exp.sandbox"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			local := placeholder()
+			local.Name, local.Spec.Hostname = tc.pod, tc.hostname
+			claim := "org-a64b33b0-a7e5-48a4-8992-b25e9cd561ee-" + tc.pod
+			if got := buildPod(local, podSpec{claim: claim}).Spec.Hostname; got != tc.want {
+				t.Errorf("hostname = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The set-aside selector joins what is left of the placeholder's own on the real pod and wins a
+// key both set; the keys that select a virtual node stay off, or the pod would never schedule.
+func TestBuildPodAnnotatedNodeSelector(t *testing.T) {
+	local := placeholder()
+	local.Spec.NodeSelector = map[string]string{
+		nebulav1alpha1.ProviderLabel: "kubernetes", "type": "virtual-kubelet",
+		"kubernetes.io/arch": "amd64", "example.com/workload-class": "shared",
+	}
+	got := buildPod(local, podSpec{
+		claim: "team-1-work-1", nodeSelector: map[string]string{"example.com/workload-class": "dedicated"},
+	}).Spec.NodeSelector
+	want := map[string]string{"kubernetes.io/arch": "amd64", "example.com/workload-class": "dedicated"}
+	if !maps.Equal(got, want) {
+		t.Errorf("nodeSelector = %v, want %v", got, want)
+	}
+	if local.Spec.NodeSelector["example.com/workload-class"] != "shared" {
+		t.Error("the placeholder's own nodeSelector was changed")
+	}
+
+	bare := placeholder()
+	bare.Spec.NodeSelector = nil
+	got = buildPod(bare, podSpec{claim: "team-1-work-1", nodeSelector: map[string]string{"k": "v"}}).Spec.NodeSelector
+	if !maps.Equal(got, map[string]string{"k": "v"}) {
+		t.Errorf("without one of its own: nodeSelector = %v", got)
 	}
 }
 

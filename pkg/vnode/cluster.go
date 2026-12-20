@@ -27,7 +27,8 @@ import (
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
 )
 
-// ClusterReader reads the two cluster-scoped objects every provision is derived from:
+// Cluster reads the two cluster-scoped objects every provision is derived from, and records
+// on the NodeClaim the instance that served it:
 //
 //	NodePool  - the pool's POLICY (the egress policy, the failover TTL). Admin-owned.
 //	NodeClaim - the placement DECISION for this Pod (capacity tier, region), recorded by
@@ -39,38 +40,49 @@ import (
 // whoever the policy is meant to constrain — the Pod webhook runs on CREATE only, and
 // placement stops watching a Pod once its gate is gone.
 //
-// Narrower than client.Reader — two methods, two types, no options — because that is the
+// Narrower than client.Client — three methods, two types, no options — because that is the
 // whole dependency: a fake in a test is a few lines, and no test needs a scheme.
-type ClusterReader interface {
+type Cluster interface {
 	Pool(ctx context.Context, name string) (*nebulav1alpha1.NodePool, error)
 	Claim(ctx context.Context, name string) (*nebulav1alpha1.NodeClaim, error)
+	// RecordInstanceID sets claim's status.instanceID. A patch of that field alone, so it
+	// cannot undo a concurrent controller write, conditional on claim's resourceVersion, so it
+	// never lands on a claim recreated under the same name for another Pod.
+	RecordInstanceID(ctx context.Context, claim *nebulav1alpha1.NodeClaim, id string) error
 }
 
-// cachedClusterReader adapts the manager's client.
-type cachedClusterReader struct{ reader client.Reader }
+// cachedCluster adapts the manager's client.
+type cachedCluster struct{ client client.Client }
 
-// NewCachedClusterReader wraps a controller-runtime reader as a ClusterReader. Pass the
+// NewCachedCluster wraps a controller-runtime reader as a Cluster. Pass the
 // manager's client: its cache is already synced before runnables start, and both informers
 // are shared with the controllers that watch NodePools and NodeClaims, so the reads on the
 // provisioning path cost no API call.
-func NewCachedClusterReader(reader client.Reader) ClusterReader {
-	return &cachedClusterReader{reader: reader}
+func NewCachedCluster(c client.Client) Cluster {
+	return &cachedCluster{client: c}
 }
 
-func (c *cachedClusterReader) Pool(ctx context.Context, name string) (*nebulav1alpha1.NodePool, error) {
+func (c *cachedCluster) Pool(ctx context.Context, name string) (*nebulav1alpha1.NodePool, error) {
 	var pool nebulav1alpha1.NodePool
-	if err := c.reader.Get(ctx, client.ObjectKey{Name: name}, &pool); err != nil {
+	if err := c.client.Get(ctx, client.ObjectKey{Name: name}, &pool); err != nil {
 		return nil, err
 	}
 	return &pool, nil
 }
 
-func (c *cachedClusterReader) Claim(ctx context.Context, name string) (*nebulav1alpha1.NodeClaim, error) {
+func (c *cachedCluster) Claim(ctx context.Context, name string) (*nebulav1alpha1.NodeClaim, error) {
 	var claim nebulav1alpha1.NodeClaim
-	if err := c.reader.Get(ctx, client.ObjectKey{Name: name}, &claim); err != nil {
+	if err := c.client.Get(ctx, client.ObjectKey{Name: name}, &claim); err != nil {
 		return nil, err
 	}
 	return &claim, nil
+}
+
+func (c *cachedCluster) RecordInstanceID(ctx context.Context, claim *nebulav1alpha1.NodeClaim, id string) error {
+	patched := claim.DeepCopy()
+	patched.Status.InstanceID = id
+	return c.client.Status().Patch(ctx, patched,
+		client.MergeFromWithOptions(claim, client.MergeFromWithOptimisticLock{}))
 }
 
 // poolFor resolves the NodePool a Pod is placed against — the trusted source for the pool's
@@ -94,7 +106,7 @@ func (h *Handler) poolFor(ctx context.Context, pod *corev1.Pod) (*nebulav1alpha1
 		// Wiring bug, not a user error: every production handler gets a reader (see
 		// NewRunner). Refusing keeps it a loud, immediate failure instead of a fleet that
 		// silently provisions unrestricted.
-		return nil, fmt.Errorf("no cluster reader configured, cannot establish the policy for pool %q", name)
+		return nil, fmt.Errorf("no cluster configured, cannot establish the policy for pool %q", name)
 	}
 	pool, err := h.cluster.Pool(ctx, name)
 	if err != nil {
@@ -107,7 +119,7 @@ func (h *Handler) poolFor(ctx context.Context, pod *corev1.Pod) (*nebulav1alpha1
 // the DECISION: which capacity tier and which region to provision in.
 func (h *Handler) claimFor(ctx context.Context, pod *corev1.Pod, name string) (*nebulav1alpha1.NodeClaim, error) {
 	if h.cluster == nil {
-		return nil, fmt.Errorf("no cluster reader configured, cannot establish the placement for claim %q", name)
+		return nil, fmt.Errorf("no cluster configured, cannot establish the placement for claim %q", name)
 	}
 	claim, err := h.cluster.Claim(ctx, name)
 	if err != nil {

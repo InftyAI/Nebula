@@ -121,6 +121,16 @@ func tolerated(pod *corev1.Pod) bool {
 	return hasProviderToleration(pod)
 }
 
+func providerTolerations(pod *corev1.Pod) []corev1.Toleration {
+	var out []corev1.Toleration
+	for _, t := range pod.Spec.Tolerations {
+		if t.Key == nebulav1alpha1.ProviderLabel {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func TestDefault_InjectsProviderToleration(t *testing.T) {
 	d := &PodCustomDefaulter{}
 	pod := podWith(map[string]string{nebulav1alpha1.EnabledLabel: "true"}, "")
@@ -128,10 +138,11 @@ func TestDefault_InjectsProviderToleration(t *testing.T) {
 	if err := d.Default(context.Background(), pod); err != nil {
 		t.Fatalf("Default: %v", err)
 	}
-	if len(pod.Spec.Tolerations) != 1 {
-		t.Fatalf("expected exactly 1 toleration, got %d", len(pod.Spec.Tolerations))
+	tols := providerTolerations(pod)
+	if len(tols) != 1 {
+		t.Fatalf("expected exactly 1 provider toleration, got %d", len(tols))
 	}
-	tol := pod.Spec.Tolerations[0]
+	tol := tols[0]
 	if tol.Key != nebulav1alpha1.ProviderLabel ||
 		tol.Operator != corev1.TolerationOpExists ||
 		tol.Effect != corev1.TaintEffectNoSchedule {
@@ -151,8 +162,41 @@ func TestDefault_DoesNotDuplicateProviderToleration(t *testing.T) {
 	if err := d.Default(context.Background(), pod); err != nil {
 		t.Fatalf("Default: %v", err)
 	}
-	if len(pod.Spec.Tolerations) != 1 {
-		t.Fatalf("expected the existing provider toleration to be kept without duplication, got %d", len(pod.Spec.Tolerations))
+	if n := len(providerTolerations(pod)); n != 1 {
+		t.Fatalf("expected the existing provider toleration to be kept without duplication, got %d", n)
+	}
+}
+
+// A lapsed virtual node lease must not evict the placeholder, which would tear down its
+// instance: the 300s defaults lose their bound, and a missing one is added unbounded.
+func TestDefault_ToleratesNodeConditionsForGood(t *testing.T) {
+	d := &PodCustomDefaulter{}
+	pod := podWith(map[string]string{nebulav1alpha1.EnabledLabel: "true"}, "")
+	seconds := int64(300)
+	pod.Spec.Tolerations = []corev1.Toleration{
+		// As DefaultTolerationSeconds adds it.
+		{Key: corev1.TaintNodeNotReady, Operator: corev1.TolerationOpExists,
+			Effect: corev1.TaintEffectNoExecute, TolerationSeconds: &seconds},
+		// Matches no taint, which has no value: left as written.
+		{Key: corev1.TaintNodeUnreachable, Operator: corev1.TolerationOpEqual, Value: "x",
+			Effect: corev1.TaintEffectNoExecute, TolerationSeconds: &seconds},
+	}
+	if err := d.Default(context.Background(), pod); err != nil {
+		t.Fatalf("Default: %v", err)
+	}
+	unbounded := map[string]int{}
+	for _, tol := range pod.Spec.Tolerations {
+		if tol.Value == "x" && tol.TolerationSeconds == nil {
+			t.Errorf("rewrote a toleration that matches no taint: %+v", tol)
+		}
+		if tol.Value == "" && tol.TolerationSeconds == nil && tol.Effect == corev1.TaintEffectNoExecute {
+			unbounded[tol.Key]++
+		}
+	}
+	for _, key := range []string{corev1.TaintNodeNotReady, corev1.TaintNodeUnreachable} {
+		if unbounded[key] != 1 {
+			t.Errorf("%s: %d unbounded tolerations, want 1 (tolerations %+v)", key, unbounded[key], pod.Spec.Tolerations)
+		}
 	}
 }
 
@@ -229,6 +273,43 @@ func TestValidateCreate_AcceleratorNeedsGPUCount(t *testing.T) {
 	}
 }
 
+// The placeholder binds to a virtual node, so the real-node part of its nodeSelector is set
+// aside for the real pod, and only Nebula writes where it goes.
+func TestDefault_SetsNodeSelectorAside(t *testing.T) {
+	d := &PodCustomDefaulter{}
+	pod := podWith(map[string]string{nebulav1alpha1.EnabledLabel: "true"}, "")
+	pod.Spec.NodeSelector = map[string]string{"example.com/workload-class": "dedicated", "type": "virtual-kubelet"}
+	if err := d.Default(context.Background(), pod); err != nil {
+		t.Fatalf("Default: %v", err)
+	}
+	if got := pod.Spec.NodeSelector; len(got) != 1 || got["type"] != "virtual-kubelet" {
+		t.Errorf("spec.nodeSelector = %v, want only the virtual-node key", got)
+	}
+	if got := pod.Annotations[nebulav1alpha1.NodeSelectorAnnotation]; got != `{"example.com/workload-class":"dedicated"}` {
+		t.Errorf("annotation = %q", got)
+	}
+
+	supplied := podWith(map[string]string{nebulav1alpha1.EnabledLabel: "true"}, "")
+	supplied.Annotations = map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`}
+	if err := d.Default(context.Background(), supplied); err == nil ||
+		!strings.Contains(err.Error(), nebulav1alpha1.NodeSelectorAnnotation) {
+		t.Fatalf("Default err = %v, want a supplied annotation refused", err)
+	}
+
+	bad := podWith(map[string]string{nebulav1alpha1.EnabledLabel: "true"}, "")
+	bad.Spec.NodeSelector = map[string]string{"bad key": "v"}
+	if err := d.Default(context.Background(), bad); err == nil {
+		t.Fatal("Default err = nil, want an invalid key refused")
+	}
+
+	// Never placed, so its selector is the host scheduler's as written.
+	preBound := podWith(map[string]string{nebulav1alpha1.EnabledLabel: "true"}, "node-1")
+	preBound.Spec.NodeSelector = map[string]string{"example.com/workload-class": "dedicated"}
+	if err := d.Default(context.Background(), preBound); err != nil || len(preBound.Annotations) != 0 {
+		t.Fatalf("Default err = %v, annotations %v: want a pre-bound Pod untouched", err, preBound.Annotations)
+	}
+}
+
 // A host-network Pod would not run as written on any provider, so it is refused; one outside
 // Nebula, or pre-bound, is not Nebula's to judge.
 func TestValidateCreate_RejectsHostNetwork(t *testing.T) {
@@ -288,6 +369,12 @@ func TestValidateUpdate_FreezesPlacementAnnotationsOncePlaced(t *testing.T) {
 		pod.Spec.NodeSelector = map[string]string{nebulav1alpha1.ProviderLabel: "kubernetes"}
 		return pod
 	}
+	// Bound at creation, so never placed nor judged (see validatePod).
+	preBound := func(annotations map[string]string) *corev1.Pod {
+		pod := podWith(optedIn, "node-1")
+		pod.Annotations = annotations
+		return pod
+	}
 	providers := func(v string) map[string]string { return map[string]string{nebulav1alpha1.ProvidersAnnotation: v} }
 	regions := func(v string) map[string]string { return map[string]string{nebulav1alpha1.RegionsAnnotation: v} }
 	cases := []struct {
@@ -304,6 +391,20 @@ func TestValidateUpdate_FreezesPlacementAnnotationsOncePlaced(t *testing.T) {
 		{"providers removed once placed", placed(providers("kubernetes")), placed(nil), "can't change"},
 		{"providers added once placed", placed(nil), placed(providers("modal")), "can't change"},
 		{"regions changed once placed", placed(regions("eu")), placed(regions("us")), "can't change"},
+		{"node selector changed once placed",
+			placed(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`}),
+			placed(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"2"}`}), "can't change"},
+		{"node selector changed while gated",
+			gated(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`}),
+			gated(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"2"}`}), "written by Nebula"},
+		{"node selector added while gated", gated(nil),
+			gated(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`}), "written by Nebula"},
+		{"node selector left alone while gated",
+			gated(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`}),
+			gated(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`, "other": "x"}), ""},
+		{"node selector edited on a pre-bound Pod, which isn't Nebula's",
+			preBound(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: `{"a":"1"}`}),
+			preBound(map[string]string{nebulav1alpha1.NodeSelectorAnnotation: "x"}), ""},
 		{"other annotations change once placed", placed(providers("kubernetes")),
 			placed(map[string]string{nebulav1alpha1.ProvidersAnnotation: "kubernetes", "other": "x"}), ""},
 	}
@@ -316,6 +417,41 @@ func TestValidateUpdate_FreezesPlacementAnnotationsOncePlaced(t *testing.T) {
 				t.Fatalf("ValidateUpdate err = %v, want nil", err)
 			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
 				t.Fatalf("ValidateUpdate err = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// Only CREATE sets the nodeSelector aside, so a gated Pod takes no new real-node keys; placement's
+// provider key, which selects the virtual node, still goes on as it releases the gate.
+func TestValidateUpdate_RefusesNodeSelectorEditsWhileGated(t *testing.T) {
+	optedIn := map[string]string{nebulav1alpha1.EnabledLabel: "true"}
+	pod := func(selector map[string]string, gates ...string) *corev1.Pod {
+		p := podWith(optedIn, "", gates...)
+		p.Spec.NodeSelector = selector
+		return p
+	}
+	gate := nebulav1alpha1.ProviderSelectionGate
+	provider := map[string]string{nebulav1alpha1.ProviderLabel: "kubernetes"}
+	cases := []struct {
+		name     string
+		old, new *corev1.Pod
+		wantErr  bool
+	}{
+		{"real-node key added", pod(nil, gate), pod(map[string]string{"example.com/class": "a"}, gate), true},
+		{"real-node key changed", pod(map[string]string{"k": "a"}, gate), pod(map[string]string{"k": "b"}, gate), true},
+		{"Nebula key added", pod(nil, gate), pod(map[string]string{nebulav1alpha1.AcceleratorTypeLabel: "H100"}, gate), true},
+		{"placement's provider key", pod(nil, gate), pod(provider), false},
+		{"unchanged key", pod(map[string]string{"k": "a"}, gate), pod(map[string]string{"k": "a"}, gate), false},
+		{"key added once released, which the API refuses anyway", pod(provider),
+			pod(map[string]string{nebulav1alpha1.ProviderLabel: "kubernetes", "k": "a"}), false},
+	}
+	v := &PodCustomValidator{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := v.ValidateUpdate(context.Background(), tc.old, tc.new)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateUpdate err = %v, want error %v", err, tc.wantErr)
 			}
 		})
 	}

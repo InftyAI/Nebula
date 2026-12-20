@@ -746,7 +746,7 @@ pre.yaml .y-key { color: var(--accent); }
 }
 .copy-btn:hover { color: var(--text); background: var(--neutral-soft); }
 
-/* Underline tabs: exclusive views over one thing (an instance's phase; a sheet's overview or YAML). */
+/* Underline tabs: exclusive views over one thing (an instance's status; a sheet's overview or YAML). */
 .tabs { display: flex; gap: 22px; padding: 0 20px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
 .tabs::-webkit-scrollbar { display: none; }
 .tab {
@@ -767,7 +767,7 @@ pre.yaml .y-key { color: var(--accent); }
 }
 .tab.active .tab-n { color: var(--accent); background: var(--accent-soft); }
 .tab-dot { width: 7px; height: 7px; border-radius: 50%; }
-/* An empty phase stays readable; only its marks fade, so the row keeps one weight. */
+/* An empty status stays readable; only its marks fade, so the row keeps one weight. */
 .tab.is-empty .tab-n { color: var(--text-3); background: transparent; }
 .tab.is-empty .tab-dot { opacity: 0.4; }
 

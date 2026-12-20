@@ -31,19 +31,22 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 
 	nebulav1alpha1 "github.com/InftyAI/Nebula/api/v1alpha1"
 	"github.com/InftyAI/Nebula/components/logship/internal/supervise"
+	"github.com/InftyAI/Nebula/pkg/util"
 )
 
-// The keys a Pod's identity is read from are Nebula's own (nebulav1alpha1): EnabledLabel and
-// InstanceIDAnnotation, and ProviderLabel, which is a spec.nodeSelector key rather than a label, as
-// it is what routes the Pod to a provider's virtual node. Taken from Nebula's API, so they cannot
-// drift from what its placement controller and virtual kubelet write. They are NOT the domain of
-// the tenant labels, which belong to the consumer and ride along in instanceFor's clone unread.
+// nodeClaims is the resource the instance is read from: the NodeClaim serving a Pod, which the
+// virtual kubelet records the instance on and the Pod's owner cannot write.
+var nodeClaims = nebulav1alpha1.GroupVersion.WithResource("nodeclaims")
 
 // DefaultResync is how often the informer re-delivers the Pods it already has as updates. It is NOT a
 // relist: nothing is fetched, so it cannot notice a Pod that disappeared. A dropped event is repaired
@@ -54,12 +57,11 @@ import (
 // retried by no other path, since Ensure on an already-tracked instance is a no-op.
 const DefaultResync = 10 * time.Minute
 
-// instanceFor decides whether a Pod is one to ship, and builds its Instance.
-//
-// Reading the provider off the nodeSelector is not a formality: nebulav1alpha1.InstanceIDAnnotation holds *the
-// provider's* id, so it is a sandbox id on one Pod and an EC2 instance id on the next, and an id
-// handed to the wrong backend fails every attempt and spends the whole restart budget doing it. The
-// nodeSelector is also the only place to read it — nothing on the Pod's labels names the provider.
+// instanceFor decides whether a Pod is one to ship, and builds its Instance from the Pod's NodeClaim:
+// the provider and the instance id both come from there, never from the Pod, so its owner cannot
+// name another tenant's instance and receive its logs. A claim whose podRef UID is not this Pod's
+// belongs to an earlier Pod of the same name. The id is the provider's own, so it travels with the
+// provider: handed to another backend it would fail every attempt.
 //
 // Which providers can actually be read is not decided here. A Pod on one this build has no backend
 // for is still an Instance, so the caller can say so; dropping it here would make it look identical
@@ -68,21 +70,17 @@ const DefaultResync = 10 * time.Minute
 // Phase is deliberately not consulted. An instance's stream ends on its own and supervise does not
 // retry a stream that ended, so shipping a terminal Pod costs nothing; stopping at the terminal phase
 // would instead cut the tail of the log off, which is the part that says why the run ended.
-func instanceFor(pod *corev1.Pod) (supervise.Instance, bool) {
+func instanceFor(pod *corev1.Pod, claim *nebulav1alpha1.NodeClaim) (supervise.Instance, bool) {
 	if pod.Labels[nebulav1alpha1.EnabledLabel] != nebulav1alpha1.EnabledValue {
 		return supervise.Instance{}, false
 	}
-	provider := pod.Spec.NodeSelector[nebulav1alpha1.ProviderLabel]
-	if provider == "" {
-		return supervise.Instance{}, false
-	}
-	id := pod.Annotations[nebulav1alpha1.InstanceIDAnnotation]
-	if id == "" {
+	if claim == nil || claim.Spec.PodRef.UID != string(pod.UID) ||
+		claim.Spec.Provider == "" || claim.Status.InstanceID == "" {
 		return supervise.Instance{}, false
 	}
 	return supervise.Instance{
-		Provider: provider,
-		ID:       id,
+		Provider: claim.Spec.Provider,
+		ID:       claim.Status.InstanceID,
 		Pod:      pod.Name,
 		// Cloned: the informer's object is shared cache state that no handler may retain a piece of,
 		// and this map outlives the event that delivered it.
@@ -97,9 +95,12 @@ type fleet interface {
 	Forget(ref supervise.Ref)
 }
 
-// Watcher drives a fleet from the Pods of one cluster. Client and Fleet are required.
+// Watcher drives a fleet from the Pods of one cluster and their NodeClaims. Client, Claims and
+// Fleet are required.
 type Watcher struct {
 	Client kubernetes.Interface
+	// Claims reads NodeClaims, which have no generated clientset.
+	Claims dynamic.Interface
 	Fleet  fleet
 
 	// Resync is the informer's relist interval; zero means DefaultResync.
@@ -108,14 +109,16 @@ type Watcher struct {
 	// Log matches supervise's, so cmd passes the same function to both. Nil is silent.
 	Log func(msg string, keysAndValues ...any)
 
+	// mu serializes every event of both informers. A claim event reads the Pod and starts its streams
+	// under it, and the informer drops a Pod from its store before the delete is handled, so a claim
+	// event can never start streams for a Pod whose delete has already run.
 	mu sync.Mutex
 
+	pods, claims cache.Store
+
 	// shipped is the instance each Pod was last started for, keyed namespace/name because instance Pod
-	// names repeat across the one-namespace-per-org layout.
-	//
-	// It exists to notice a REPLACED instance: re-provisioning rewrites the annotation in place, so the
-	// one it displaced gets no delete event of its own, and nothing else would ever forget it — a delete
-	// only ever names the instance the Pod carries now.
+	// names repeat across the one-namespace-per-org layout. A delete forgets it: a re-provisioned claim
+	// displaces the old instance without any event naming it (see ensure).
 	shipped map[string]supervise.Ref
 }
 
@@ -134,48 +137,82 @@ func (w *Watcher) Run(ctx context.Context) error {
 			o.LabelSelector = nebulav1alpha1.EnabledLabel + "=" + nebulav1alpha1.EnabledValue
 		}))
 	informer := factory.Core().V1().Pods().Informer()
+	claimFactory := dynamicinformer.NewDynamicSharedInformerFactory(w.Claims, resync)
+	claimInformer := claimFactory.ForResource(nodeClaims).Informer()
+	w.pods, w.claims = informer.GetStore(), claimInformer.GetStore()
 
 	if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj any) { w.ensure(obj) },
-		// Ensure on update too, and not as a refresh: the id is absent at CREATE and written when
-		// Provision returns one, so for most instances the update IS the event that starts shipping.
-		UpdateFunc: func(_, obj any) { w.ensure(obj) },
+		AddFunc:    func(obj any) { w.syncPod(obj) },
+		UpdateFunc: func(_, obj any) { w.syncPod(obj) },
 		DeleteFunc: w.forget,
 	}); err != nil {
 		return fmt.Errorf("add pod handler: %w", err)
 	}
+	// The claim's update is usually the event that starts shipping: the id is recorded on it once
+	// Provision returns, after the Pod exists.
+	if _, err := claimInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { w.syncClaim(obj) },
+		UpdateFunc: func(_, obj any) { w.syncClaim(obj) },
+		DeleteFunc: w.forgetClaim,
+	}); err != nil {
+		return fmt.Errorf("add nodeclaim handler: %w", err)
+	}
 
 	factory.Start(ctx.Done())
 	defer factory.Shutdown()
+	claimFactory.Start(ctx.Done())
+	defer claimFactory.Shutdown()
 	// Waited on so that an API server that never answers is an error here rather than a process that
 	// sits shipping nothing. The initial list arrives through AddFunc like any other event, so there
 	// is nothing to read out of the store afterwards.
-	if !cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
+	if !cache.WaitForCacheSync(ctx.Done(), informer.HasSynced, claimInformer.HasSynced) {
 		// It also returns false on a cancelled ctx, which is a shutdown during startup rather than a
 		// failure -- and a routine one, since it polls every 100ms and a signal can beat the tick.
 		if ctx.Err() != nil {
 			return nil
 		}
-		return fmt.Errorf("pod cache did not sync")
+		return fmt.Errorf("pod or nodeclaim cache did not sync")
 	}
 
 	<-ctx.Done()
 	return nil
 }
 
-func (w *Watcher) ensure(obj any) {
-	pod, ok := obj.(*corev1.Pod)
+func (w *Watcher) syncPod(obj any) {
+	if pod, ok := obj.(*corev1.Pod); ok {
+		w.sync(pod.Namespace, pod.Name)
+	}
+}
+
+func (w *Watcher) syncClaim(obj any) {
+	if claim, ok := toClaim(obj); ok {
+		w.sync(claim.Spec.PodRef.Namespace, claim.Spec.PodRef.Name)
+	}
+}
+
+// sync ships the named Pod's instance once the Pod and its claim are both in the caches.
+func (w *Watcher) sync(namespace, name string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	obj, ok, _ := w.pods.GetByKey(namespace + "/" + name)
 	if !ok {
 		return
 	}
-	inst, ok := instanceFor(pod)
+	claimObj, _, _ := w.claims.GetByKey(util.ClaimName(namespace, name))
+	claim, _ := toClaim(claimObj)
+	w.ensure(obj.(*corev1.Pod), claim)
+}
+
+// ensure starts the instance pod's claim names, stopping the one it displaced. Called with mu held.
+func (w *Watcher) ensure(pod *corev1.Pod, claim *nebulav1alpha1.NodeClaim) {
+	inst, ok := instanceFor(pod, claim)
 	if !ok {
 		return
 	}
 	if old, ok := w.replace(podKey(pod), inst.Ref()); ok {
 		// This cuts the replaced instance's streams off mid-flight, losing whatever tail had not
 		// shipped — the same loss the drain finalizer will close. Stopping it anyway: the Pod no longer
-		// claims that instance, so leaving it running ships two instances' output under one pod name,
+		// names that instance, so leaving it running ships two instances' output under one pod name,
 		// and nothing else would ever take it out of the tracked set.
 		w.log("this Pod's instance was replaced", "pod", pod.Name, "was", old.ID, "now", inst.ID)
 		w.Fleet.Forget(old)
@@ -183,11 +220,7 @@ func (w *Watcher) ensure(obj any) {
 	w.Fleet.Ensure(inst)
 }
 
-// forget stops an instance when its Pod goes.
-//
-// Both the instance on the object and the one this Pod was started for, because they differ exactly
-// when the update that rewrote the annotation is the event that got dropped. Forgetting something
-// nothing was started for is a no-op, so the union is free and the alternative leaks.
+// forget stops the instance a Pod was started for when the Pod goes.
 func (w *Watcher) forget(obj any) {
 	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 		obj = tombstone.Obj
@@ -196,22 +229,47 @@ func (w *Watcher) forget(obj any) {
 	if !ok {
 		return
 	}
-	started := w.drop(podKey(pod))
-	// Both halves, as instanceFor requires: an id without the provider that minted it is not a Ref this
-	// fleet could ever have tracked.
-	on := supervise.Ref{Provider: pod.Spec.NodeSelector[nebulav1alpha1.ProviderLabel], ID: pod.Annotations[nebulav1alpha1.InstanceIDAnnotation]}
-	if on.Provider != "" && on.ID != "" && on != started {
-		w.Fleet.Forget(on)
-	}
-	if started.ID != "" {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if started := w.drop(podKey(pod)); started.ID != "" {
 		w.Fleet.Forget(started)
 	}
 }
 
-// replace records the instance now on this Pod and returns the one it displaced, if there was one.
-func (w *Watcher) replace(key string, ref supervise.Ref) (supervise.Ref, bool) {
+// forgetClaim stops the instance a deleted claim named. Its finalizer terminates that instance, and a
+// Pod that outlives the claim (a bare one is kept) would otherwise keep it tracked; a recreated claim's
+// add starts shipping again.
+func (w *Watcher) forgetClaim(obj any) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	claim, ok := toClaim(obj)
+	if !ok {
+		return
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if started := w.drop(claim.Spec.PodRef.Namespace + "/" + claim.Spec.PodRef.Name); started.ID != "" {
+		w.Fleet.Forget(started)
+	}
+}
+
+// toClaim reads a NodeClaim out of the dynamic informer's unstructured object.
+func toClaim(obj any) (*nebulav1alpha1.NodeClaim, bool) {
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return nil, false
+	}
+	var claim nebulav1alpha1.NodeClaim
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, &claim); err != nil {
+		return nil, false
+	}
+	return &claim, true
+}
+
+// replace records the instance now on this Pod and returns the one it displaced, if there was one.
+// Called with mu held.
+func (w *Watcher) replace(key string, ref supervise.Ref) (supervise.Ref, bool) {
 	if w.shipped == nil {
 		w.shipped = map[string]supervise.Ref{}
 	}
@@ -222,10 +280,8 @@ func (w *Watcher) replace(key string, ref supervise.Ref) (supervise.Ref, bool) {
 	return old, old.ID != "" && old != ref
 }
 
-// drop stops tracking the Pod, returning the instance it was started for.
+// drop stops tracking the Pod, returning the instance it was started for. Called with mu held.
 func (w *Watcher) drop(key string) supervise.Ref {
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	started := w.shipped[key]
 	delete(w.shipped, key)
 	return started

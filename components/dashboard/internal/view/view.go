@@ -69,13 +69,13 @@ type Snapshot struct {
 	Waiting     []WaitingPod `json:"waiting"`
 }
 
-// Overview's burn rate is the list price of every claim that accrues right now (Allocated and
-// Terminating, see NodeClaimPhase), so it is live where the Prometheus burn rate is a 30m average.
+// Overview's burn rate is the list price of every claim that accrues right now (Running, see
+// NodeClaimPhase), so it is live where the Prometheus burn rate is a 30m average.
 type Overview struct {
 	Instances      int            `json:"instances"`
-	ByPhase        map[string]int `json:"byPhase"`
+	ByStatus       map[string]int `json:"byStatus"`
 	BurnUSDPerHour float64        `json:"burnUSDPerHour"`
-	// EstimatedUSD is the lifetime EST_COST of the live claims only. Terminated claims are left
+	// EstimatedUSD is the lifetime EST_COST of the live claims only. Final claims are left
 	// out because deleting their Pod deletes them, which would make a cumulative total fall.
 	EstimatedUSD float64 `json:"estimatedUSD"`
 	Unpriced     int     `json:"unpriced"`
@@ -111,9 +111,8 @@ type Instance struct {
 	CapacityType string `json:"capacityType"`
 	Accelerator  string `json:"accelerator"`
 	Pool         string `json:"pool"`
-	Phase        string `json:"phase"`
+	Status       string `json:"status"`
 	InstanceID   string `json:"instanceID"`
-	Endpoint     string `json:"endpoint"`
 	// PriceUSDPerHour is nil for a claim with no usable price, never 0: see the Cost section of
 	// docs/metrics.md for why an unpriced claim must not sum as free.
 	PriceUSDPerHour *float64 `json:"priceUSDPerHour"`
@@ -166,7 +165,7 @@ type Provider struct {
 	Auth           string         `json:"auth"`
 	Pools          []string       `json:"pools"`
 	Instances      int            `json:"instances"`
-	ByPhase        map[string]int `json:"byPhase"`
+	ByStatus       map[string]int `json:"byStatus"`
 	BurnUSDPerHour float64        `json:"burnUSDPerHour"`
 	Unpriced       int            `json:"unpriced"`
 	Untracked      int            `json:"untracked"`
@@ -204,36 +203,48 @@ type WaitingPod struct {
 	Created     time.Time `json:"created"`
 }
 
-// live is a claim still holding, or about to hold, an instance. Terminated claims are history:
-// shown in the table, never counted as instances.
-func live(p nebulav1alpha1.NodeClaimPhase) bool {
-	return p != nebulav1alpha1.NodeClaimTerminated
+// live is a claim still holding, or about to hold, an instance. Final claims are history: shown
+// in the table, never counted as instances.
+func live(c *nebulav1alpha1.NodeClaim) bool {
+	return !c.Status.Finished()
 }
 
-func accrues(p nebulav1alpha1.NodeClaimPhase) bool {
-	return p == nebulav1alpha1.NodeClaimAllocated || p == nebulav1alpha1.NodeClaimTerminating
+func accrues(c *nebulav1alpha1.NodeClaim) bool {
+	return c.Status.CurrentPhase() == nebulav1alpha1.NodeClaimRunning
 }
 
-// current reads a claim written before the Bound → Allocated rename by today's names, for a
-// dashboard rolled out ahead of the manager that migrates it. Remove with NodeClaimBoundDeprecated.
+// status is the claim's state in the words of kubectl's STATUS column: its reason while live, its
+// phase once final, since a Failed claim's reason is its Pod's and unbounded. A claim the manager
+// has not rewritten yet carries no reason, so one is derived from its old phase.
+func status(c *nebulav1alpha1.NodeClaim) string {
+	switch st := &c.Status; {
+	case st.Finished():
+		return string(st.CurrentPhase())
+	case st.Reason != "":
+		return st.Reason
+	case st.Phase == nebulav1alpha1.NodeClaimTerminatingDeprecated:
+		return nebulav1alpha1.NodeClaimReasonTerminating
+	case st.CurrentPhase() == nebulav1alpha1.NodeClaimRunning:
+		return nebulav1alpha1.NodeClaimReasonAllocated
+	}
+	return nebulav1alpha1.NodeClaimReasonProvisioning
+}
+
+// current fills AllocatedAt from ProvisionedAt on a claim written before that rename, for a
+// dashboard rolled out ahead of the manager that migrates it. Remove with the deprecated phases.
 func current(c *nebulav1alpha1.NodeClaim) *nebulav1alpha1.NodeClaim {
-	if c.Status.Phase != nebulav1alpha1.NodeClaimBoundDeprecated && (c.Status.AllocatedAt != nil || c.Status.ProvisionedAt == nil) {
+	if c.Status.AllocatedAt != nil || c.Status.ProvisionedAt == nil {
 		return c
 	}
 	c = c.DeepCopy()
-	if c.Status.Phase == nebulav1alpha1.NodeClaimBoundDeprecated {
-		c.Status.Phase = nebulav1alpha1.NodeClaimAllocated
-	}
-	if c.Status.AllocatedAt == nil {
-		c.Status.AllocatedAt = c.Status.ProvisionedAt
-	}
+	c.Status.AllocatedAt = c.Status.ProvisionedAt
 	return c
 }
 
 func Build(now time.Time, in Inputs) Snapshot {
 	s := Snapshot{
 		GeneratedAt: now,
-		Overview:    Overview{ByPhase: map[string]int{}},
+		Overview:    Overview{ByStatus: map[string]int{}},
 		Instances:   []Instance{},
 		Pools:       []Pool{},
 		Providers:   []Provider{},
@@ -244,7 +255,7 @@ func Build(now time.Time, in Inputs) Snapshot {
 	prov := func(name string) *Provider {
 		p, ok := providers[name]
 		if !ok {
-			p = &Provider{Name: name, Auth: AuthUnknown, ByPhase: map[string]int{}, Pools: []string{}, Offerings: []Offering{}}
+			p = &Provider{Name: name, Auth: AuthUnknown, ByStatus: map[string]int{}, Pools: []string{}, Offerings: []Offering{}}
 			providers[name] = p
 		}
 		return p
@@ -265,17 +276,17 @@ func Build(now time.Time, in Inputs) Snapshot {
 		inst := instance(c)
 		priceExternally(&inst, c, in.ExternalCost, clusterIn, now)
 		s.Instances = append(s.Instances, inst)
-		// A cluster counts every claim it holds, Terminated included: the claim exists until its Pod
+		// A cluster counts every claim it holds, final ones included: the claim exists until its Pod
 		// is deleted, so it is still that cluster's to explain.
 		if c.Spec.Provider == provider.ProviderKubernetes {
 			inRegion[c.Spec.Region]++
 		}
-		if !live(c.Status.Phase) {
+		if !live(c) {
 			continue
 		}
 		s.Overview.EstimatedUSD += inst.EstimatedCostUSD
 		var ch charge
-		if accrues(c.Status.Phase) {
+		if accrues(c) {
 			switch {
 			case !inst.CostTracked:
 				ch.untracked = 1
@@ -290,20 +301,20 @@ func Build(now time.Time, in Inputs) Snapshot {
 		}
 		s.Overview.Unpriced += ch.unpriced
 		s.Overview.Untracked += ch.untracked
-		phase := inst.Phase
+		status := inst.Status
 		s.Overview.Instances++
-		s.Overview.ByPhase[phase]++
+		s.Overview.ByStatus[status]++
 		s.Overview.BurnUSDPerHour += ch.burn
 		p := prov(inst.Provider)
 		p.Instances++
-		p.ByPhase[phase]++
+		p.ByStatus[status]++
 		p.BurnUSDPerHour += ch.burn
 		p.Unpriced += ch.unpriced
 		p.Untracked += ch.untracked
 		add(byProvider, inst.Provider, ch)
 		add(byAccel, inst.Accelerator, ch)
 		add(byPool, c.Spec.PoolRef, ch)
-		if c.Status.Phase == nebulav1alpha1.NodeClaimAllocated {
+		if accrues(c) {
 			allocatedIn[c.Spec.PoolRef]++
 		}
 
@@ -412,15 +423,11 @@ func instance(c *nebulav1alpha1.NodeClaim) Instance {
 		CapacityType: string(c.Spec.CapacityType),
 		Accelerator:  c.Spec.Accelerator,
 		Pool:         c.Spec.PoolRef,
-		Phase:        string(c.Status.Phase),
+		Status:       status(c),
 		InstanceID:   c.Status.InstanceID,
-		Endpoint:     c.Status.Endpoint,
 		CostTracked:  costTracked(c.Spec.Provider),
 		Created:      c.CreationTimestamp.Time,
 		CostLabels:   c.Status.CostLabels,
-	}
-	if inst.Phase == "" {
-		inst.Phase = string(nebulav1alpha1.NodeClaimProvisioning)
 	}
 	if v, err := strconv.ParseFloat(c.Status.PriceUSDPerHour, 64); err == nil {
 		inst.PriceUSDPerHour = &v
@@ -504,9 +511,9 @@ func gated(pod *corev1.Pod) bool {
 // than asking OpenCost for a lifetime. The clock starts at status.allocatedAt, as Nebula bills its
 // own providers, but the manager sets that only on claims it prices, so for these it starts at the
 // claim's creation: that counts the few minutes of provisioning too, a slight overstatement. Only a
-// claim still billing is priced; a Terminated one has no end time to stop the clock at.
+// claim still billing is priced; a final one has no end time to stop the clock at.
 func priceExternally(inst *Instance, c *nebulav1alpha1.NodeClaim, ext func(string, string, string) (float64, bool), clusterIn map[string]string, now time.Time) {
-	if inst.CostTracked || ext == nil || !accrues(c.Status.Phase) {
+	if inst.CostTracked || ext == nil || !accrues(c) {
 		return
 	}
 	rate, ok := ext(clusterIn[c.Spec.Region], c.Spec.PodRef.Namespace, c.Name)

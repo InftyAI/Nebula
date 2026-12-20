@@ -141,7 +141,7 @@ func (r *NodePoolReconciler) refreshPlaced(ctx context.Context, pool *nebulav1al
 		if nc.Spec.PoolRef != pool.Name {
 			continue
 		}
-		if nc.Status.Phase == nebulav1alpha1.NodeClaimAllocated {
+		if nc.Status.CurrentPhase() == nebulav1alpha1.NodeClaimRunning {
 			placed[nc.Spec.Provider]++
 		}
 	}

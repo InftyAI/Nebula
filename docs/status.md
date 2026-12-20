@@ -11,9 +11,9 @@ provider.InstanceState        Pending | Running | Terminated | Failed
         |  pkg/vnode/status.go applyState
         v
 Pod.status                    phase + reason + Ready condition
-        |  internal/controller desiredPhase
+        |  internal/controller desiredStatus
         v
-NodeClaim.status.phase        Provisioning | Allocated | Terminating | Terminated
+NodeClaim.status.phase        Pending | Running | Reclaimed | Failed
 ```
 
 The narrowing is the point. `InstanceState` is a closed four-value set so the
@@ -41,21 +41,22 @@ teardown.
 
 | Pod phase | reason | writer | instance exists? | claim phase |
 |---|---|---|---|---|
-| `Pending` | `Provisioning` | `CreatePod`, before `Provision` | no | `Provisioning` (grace applies) |
-| `Pending` | `Provisioning` | held, after an UNRESERVED `Provision` | yes, unreserved | `Provisioning` (grace applies) |
-| `Pending` | `Initializing` | `CreatePod`, after a RESERVED `Provision` | yes | `Allocated` |
-| `Pending` | `Initializing` | `applyState` ← `InstancePending` | yes | `Allocated` |
-| `Running` | `Running` | `applyState` ← `InstanceRunning` | yes | `Allocated` |
-| `Failed` | `ProvisionFailed` | `CreatePod` | no | `Terminated` (via `isTerminal`) |
-| `Failed` | `Failed` | `applyState` ← `InstanceFailed` | yes | `Terminated` |
-| `Failed` | `ReadinessTimeout` | `applyReadinessTimeout`, poll loop | yes, still running | `Terminated` |
-| `Failed` | `Terminated` | `applyState` ← `InstanceTerminated` | gone | `Terminated` |
-| `Succeeded` | `Terminated` | `DeletePod` | gone | `Terminated` |
+| `Pending` | `Provisioning` | `CreatePod`, before `Provision` | no | `Pending` |
+| `Pending` | `Provisioning` | held, after an UNRESERVED `Provision` | yes, unreserved | `Pending` |
+| `Pending` | `Initializing` | `CreatePod`, after a RESERVED `Provision` | yes | `Running` |
+| `Pending` | `Initializing` | `applyState` ← `InstancePending` | yes | `Running` |
+| `Running` | `Running` | `applyState` ← `InstanceRunning` | yes | `Running` |
+| `Failed` | `ProvisionFailed` | `CreatePod` | no | `Failed` |
+| `Failed` | `Failed` | `applyState` ← `InstanceFailed` | yes | `Failed` |
+| `Failed` | `ReadinessTimeout` | `applyReadinessTimeout`, poll loop | yes, still running | `Failed` |
+| `Failed` | `Terminated` | `applyState` ← `InstanceTerminated` | gone | `Failed` |
+| `Succeeded` | `Terminated` | `DeletePod` | gone | `Reclaimed` |
 
-`Running` also sets `Ready=True`. A Pod carrying a `DeletionTimestamp` maps to
-`Terminating` from any non-terminal phase. When the served Pod is ABSENT: after
-`Allocated`/`Terminating`, the claim deletes itself and the terminate finalizer runs;
-before `Allocated`, it waits `placementGracePeriod` first.
+`Running` also sets `Ready=True`. A Pod carrying a `DeletionTimestamp` sets the claim's
+reason to `Terminating` and leaves its phase alone, as a deleting Pod stays `Running`.
+A failed claim takes the Pod's reason. When the served Pod is ABSENT, a claim with any
+phase deletes itself and the terminate finalizer runs; one with no phase yet waits
+`placementGracePeriod` first.
 
 The endpoint annotation is written on whichever path first knows the address, which
 differs by provider and is independent of phase. A provider that mints a connect URL
@@ -92,29 +93,24 @@ readiness — that is `applyState`'s job one tick later.
 
 That hold is short-lived by design. One poll tick later the same queued sandbox
 reads `Initializing`, because a provider that queues cannot tell queued from booting
-(see below). For that window the claim is `Provisioning` rather than `Allocated`, so an
-orphan waits the grace period instead of being reclaimed at once — teardown still
-resolves the instance from `List()`, so nothing leaks.
+(see below). For that window the claim is `Pending` rather than `Running`, so it is not
+billed — teardown still resolves the instance from `List()`, so nothing leaks.
 
 Important details:
 
-- `Allocated` means an instance EXISTS at the provider, not that the workload is
-  ready. It is the teardown guard: a later Pod disappearance is trusted as real
-  teardown, not cache lag, and is reclaimed with no grace period.
-- A booting instance is `Allocated` too — just as real and just as billable as a
-  serving one. There is no `Initializing` claim phase; readiness lives on the Pod
-  alone. Note `Pending` carries two reasons: the phase alone cannot separate
-  "nothing exists yet" from "exists and booting", so the claim keys off
-  `status.reason`, which is why the reasons are declared once as `PodReason*` in
-  `api/v1alpha1`.
-- Only `Provisioning` fails to earn the guard. If the Pod is absent then, the
-  controller waits `placementGracePeriod` (15 seconds) before deleting an orphaned
-  claim. An unreserved instance reads `Provisioning` even though it exists, so it
-  gets the grace window rather than immediate reclaim — safe either way, because
-  teardown resolves the instance from `List()`, not from the reason.
-- `NodeClaimStatus.InstanceID` is recorded on a best-effort basis. The finalizer
-  prefers it when present, but can still recover by matching provider instances
-  by claim name through `List()`.
+- `Running` means an instance EXISTS at the provider and holds its capacity, not that
+  the workload is ready. It is what bills, and it never returns to `Pending`.
+- A booting instance is `Running` too — just as real and just as billable as a
+  serving one. Readiness lives on the Pod alone. Note the Pod's `Pending` carries two
+  reasons: its phase alone cannot separate "nothing exists yet" from "exists and
+  booting", so the claim keys off the Pod's `status.reason`, which is why the reasons
+  are declared once as `PodReason*` in `api/v1alpha1`.
+- An unreserved instance reads `Pending` even though it exists, so it is not billed —
+  and teardown still resolves it from `List()`, not from the reason.
+- `NodeClaimStatus.InstanceID` is recorded by the virtual kubelet once
+  `Provision` returns it, never from the Pod, whose annotations its owner can
+  write. The finalizer prefers it when present, but can still recover by matching
+  provider instances by claim name through `List()`.
 - NodeClaim does not mirror logs, restarts, container state, or fine-grained
   runtime health. Those belong on the Pod.
 
@@ -164,7 +160,7 @@ folded in by `List` (`StatusChecksPassed`).
   reason it could not launch. A capacity shortfall is an error
   (`ErrNoCapacity`/`ErrSpotCapacity`) that drives AZ/region/tier failover, not a
   pending instance. So an AWS instance that exists is always allocated; `pending`
-  vs `running`-without-checks are both "booting", and both are `Allocated`. This is why
+  vs `running`-without-checks are both "booting", and both are `Running`. This is why
   `Provision` always returns `reserved` — the Pod can go straight to `Initializing`.
 - **No `Failed` case.** Impaired status checks and `StateReason` are not consumed,
   so an instance that failed to boot currently reads as `Terminated` (looks like a
@@ -231,7 +227,7 @@ only two signals and has to record a third fact itself.
   the provider what exists.
 - **Modal DOES queue**, unlike AWS: `Sandboxes.Create` returns an id immediately
   and the sandbox then waits for capacity, potentially for minutes on a large GPU
-  shape. It is `Allocated` and billing throughout. So `Provision` returns
+  shape. So `Provision` returns
   `reserved=false` for a fresh sandbox and the Pod holds at `Provisioning` until the
   first poll tick. An *adopted* sandbox has been observed, so a `running` one is
   known to be reserved. See below for why queued is not reported distinctly.

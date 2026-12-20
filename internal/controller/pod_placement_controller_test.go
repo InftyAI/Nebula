@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1261,5 +1262,56 @@ func TestReap_NonNebulaTerminalPodIsIgnored(t *testing.T) {
 
 	if !podPresent(c, "default", "p1") {
 		t.Fatal("must not reap a non-Nebula Pod")
+	}
+}
+
+// Each placement decision leaves an event on the Pod, so `kubectl describe pod` explains it
+// without the controller's logs. A waiting Pod's event says what its gated reason says.
+func TestPlacement_EventsSayWhereThePodWentOrWhyItWaits(t *testing.T) {
+	onDemand := []nebulav1alpha1.CapacityType{nebulav1alpha1.CapacityOnDemand}
+	h100 := &fakeProvider{name: provider.ProviderModal, gpus: []string{"H100"}}
+	for _, tc := range []struct {
+		name      string
+		objs      []client.Object
+		blocklist Blocklister
+		want      string
+	}{
+		{name: "placed", objs: []client.Object{poolWith("pool-a", onDemand, provider.ProviderModal)},
+			want: "Normal Placed placed on modal (OnDemand)"},
+		{name: "blocked", objs: []client.Object{poolWith("pool-a", onDemand, provider.ProviderModal)},
+			blocklist: &fakeBlocklist{blocked: []failover.Candidate{{Provider: provider.ProviderModal}}, until: 90 * time.Second},
+			want:      "Normal PlacementBlocked every candidate in NodePool pool-a that can serve H100:1 failed recently"},
+		{name: "not placeable", objs: []client.Object{poolWith("pool-a", onDemand, "runpod")},
+			want: "Warning NotPlaceable no provider in NodePool pool-a can serve H100:1"},
+		{name: "no pool",
+			want: "Warning NoNodePool NodePool \"pool-a\" named by the Pod's nebula.inftyai.com/nodepool label does not exist"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := append([]client.Object{gatedPod("p1", "default", "uid-1", "pool-a", "H100")}, tc.objs...)
+			r, _ := newPlacementReconciler(t, objs, h100, &fakeProvider{name: "runpod", gpus: []string{"A100"}})
+			recorder := events.NewFakeRecorder(4)
+			r.Recorder = recorder
+			if tc.blocklist != nil {
+				r.Blocklist = tc.blocklist
+			}
+
+			reconcilePod(t, r, "default", "p1")
+
+			select {
+			case got := <-recorder.Events:
+				if !strings.HasPrefix(got, tc.want) {
+					t.Fatalf("event %q, want one starting %q", got, tc.want)
+				}
+			default:
+				t.Fatalf("no event, want %q", tc.want)
+			}
+		})
+	}
+}
+
+func TestPlacement_NamesTheRegionItPlacedIn(t *testing.T) {
+	p := placement{provider: "kubernetes", capacityType: nebulav1alpha1.CapacitySpot, region: "us-east-1"}
+	if got := p.String(); got != "kubernetes (Spot, us-east-1)" {
+		t.Fatalf("placement %q, want %q", got, "kubernetes (Spot, us-east-1)")
 	}
 }

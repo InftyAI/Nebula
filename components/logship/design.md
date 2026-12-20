@@ -85,8 +85,8 @@ about a provider or about where a line lands; `cmd` is where they meet.
 | `internal/supervise` | lifetimes: a changing set of instances → a running set of pipelines |
 | `cmd` | wiring: an instance → its provider, a Pod's labels → a `Record`, one sink for the process. No flags — there is nothing to configure |
 
-**The provider is the Pod's, not a flag's.** `nebula.inftyai.com/provider` on the Pod's nodeSelector
-is what Nebula placed the instance with, and it travels through `supervise.Instance` to the backend
+**The provider is the claim's, not a flag's.** The NodeClaim's `spec.provider` is what Nebula placed
+the instance with, and it travels through `supervise.Instance` to the backend
 that can read that instance's id — the same field holds a Modal sandbox id or an EC2 instance id, so
 handing one to the wrong reader fails every attempt and spends the whole restart budget doing it. A
 configured provider would instead have to be kept in agreement with the cluster's node pools, and
@@ -340,7 +340,7 @@ timestamp rather than sorting, which keeps the output in the order the lines wer
 | node dies with lines kubelet has not been read out of | those lines are lost; the finalizer already released on the write |
 | stdout pipe full | the queue drops newest lines and counts them; the reader keeps draining the provider |
 | a Pod on a provider this build has no backend for | logged and skipped, once per event; nothing of that instance ships |
-| a Pod re-provisioned onto a new instance | the replaced instance is forgotten on the update that rewrote the annotation, losing its unshipped tail; leaving it running would ship two instances under one pod name |
+| a Pod re-provisioned onto a new instance | the replaced instance is forgotten on the claim update that recorded the new id, losing its unshipped tail; leaving it running would ship two instances under one pod name |
 
 ## What is left
 

@@ -41,7 +41,7 @@ func CountNodeClaims(r client.Reader) func(context.Context) ([]metrics.NodeClaim
 		n := map[key]int{}
 		for i := range claims.Items {
 			nc := &claims.Items[i]
-			n[key{claimLabels(nc), nc.Status.Phase}]++
+			n[key{claimLabels(nc), nc.Status.CurrentPhase()}]++
 		}
 		out := make([]metrics.NodeClaimCount, 0, len(n))
 		for k, v := range n {

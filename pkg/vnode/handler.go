@@ -110,7 +110,7 @@ type Handler struct {
 	// the Pod. Unlike blocklist, nil is NOT a no-op: provisioning refuses without it,
 	// because the alternative is enforcing a containment policy nobody has read (see
 	// poolFor and claimFor).
-	cluster ClusterReader
+	cluster Cluster
 
 	mu sync.Mutex
 
@@ -149,16 +149,11 @@ type trackedPod struct {
 	claimName string
 	instance  string
 	storeSeq  uint64 // see Handler.storeSeq
-	// patchedMeta is what VK has already patched onto the Pod in the API server. notify
-	// fires every poll tick for the pod's whole life, and the pod it hands us is our own
-	// stamped copy — which always carries these values, so it cannot say whether they ever
-	// reached etcd. This is that answer, narrowing the patch to the ticks where one
-	// actually changed (see persistMetadata).
-	//
-	// A cache, not a record: losing it on a restart costs one redundant patch, never a
-	// lost value, since the annotations live in etcd. Holds no credential — see
-	// persistCredential.
-	patchedMeta podMeta
+	// patchedEndpoint is the endpoint VK has already patched onto the Pod. The Pod notify hands
+	// us is our own stamped copy, which always carries it, so it cannot say whether it ever
+	// reached etcd (see persistMetadata). A cache, not a record: a restart costs one redundant
+	// patch.
+	patchedEndpoint string
 
 	// initializingAt is when the instance was first observed Initializing, and arms the
 	// readiness deadline (see readyExpired). Deliberately NOT placement.provisioningAt: it
@@ -207,53 +202,12 @@ type placement struct {
 	provisioningAt time.Time
 }
 
-// podMeta is the Pod metadata the virtual kubelet owns: the annotations it is the sole
-// writer of, both flowing outward to readers (operators, the NodeClaim controller) rather
-// than in. Named fields rather than a map keyed by annotation because the set is fixed and
-// small, and the compiler should be the one that knows it.
-//
-// Every field is optional and "" means "VK does not know this yet" — never "clear it". The
-// two are learned independently: a provider that mints an address at create knows both at
-// once, while one whose address only exists after boot learns the id at create and the
-// endpoint from a later poll.
-type podMeta struct {
-	endpoint   string
-	instanceID string
-}
-
-// annotations renders the set fields as a merge-patch body. Unset ones are omitted, so a
-// patch can only ever add or update — the annotations are never cleared from here.
-func (m podMeta) annotations() map[string]string {
-	out := make(map[string]string, 2)
-	if m.endpoint != "" {
-		out[nebulav1alpha1.EndpointAnnotation] = m.endpoint
-	}
-	if m.instanceID != "" {
-		out[nebulav1alpha1.InstanceIDAnnotation] = m.instanceID
-	}
-	return out
-}
-
-// empty reports whether m carries nothing worth writing.
-func (m podMeta) empty() bool { return m.endpoint == "" && m.instanceID == "" }
-
-// minus drops the fields done already holds, leaving only what a patch still has to say.
-func (m podMeta) minus(done podMeta) podMeta {
-	if m.endpoint == done.endpoint {
-		m.endpoint = ""
-	}
-	if m.instanceID == done.instanceID {
-		m.instanceID = ""
-	}
-	return m
-}
-
 // NewHandler builds a Handler for one provider backend. The poll cadence comes from
 // Capabilities.PollInterval, falling back to defaultPollInterval. blocklist (failover
 // recording) and client (the endpoint patch) may both be nil; cluster may not, for anything
 // that provisions — see poolFor and claimFor.
 func NewHandler(
-	prov provider.Provider, client kubernetes.Interface, blocklist Blocklister, cluster ClusterReader,
+	prov provider.Provider, client kubernetes.Interface, blocklist Blocklister, cluster Cluster,
 ) *Handler {
 	poll := prov.Capabilities().PollInterval
 	if poll <= 0 {
@@ -418,10 +372,6 @@ func (h *Handler) CreatePod(ctx context.Context, pod *corev1.Pod) error {
 	// copy is what the poll loop re-emits. The emit below publishes it, and every later
 	// tick re-offers it until a write lands. No lock: the Pod is not shared until store.
 	setEndpoint(pod, res.ConnectURL)
-	// The id travels the same way and for the same reason: stamped before store so the
-	// tracked copy carries it, published by the emit below, re-offered every tick until a
-	// write lands. Its reader is the NodeClaim controller (see InstanceIDAnnotation).
-	setInstanceID(pod, res.InstanceID)
 	h.store(pod, claim, res.InstanceID, place)
 
 	// The TOKEN cannot ride the Pod (readable with `get pod`, unencrypted in etcd), so it
@@ -490,7 +440,6 @@ func (h *Handler) UpdatePod(_ context.Context, pod *corev1.Pod) error {
 	defer h.mu.Unlock()
 	if tp, ok := h.tracked[key(pod.Namespace, pod.Name)]; ok {
 		// Preserve status and the endpoint if this API-server copy predates our writes.
-		// persistMetadata recovers the instance ID from tp.instance instead.
 		status := tp.pod.Status
 		endpoint := tp.pod.Annotations[nebulav1alpha1.EndpointAnnotation]
 		tp.pod = pod.DeepCopy()
@@ -660,6 +609,7 @@ func (h *Handler) NotifyPods(ctx context.Context, cb func(*corev1.Pod)) {
 	h.mu.Lock()
 	h.notify = func(pod *corev1.Pod) {
 		h.persistMetadata(ctx, pod)
+		h.persistInstanceID(ctx, pod)
 		cb(pod)
 	}
 	h.mu.Unlock()
@@ -893,22 +843,6 @@ func setEndpoint(pod *corev1.Pod, endpoint string) {
 	setAnnotation(pod, nebulav1alpha1.EndpointAnnotation, endpoint)
 }
 
-// setInstanceID stamps the provider's instance id on the Pod. One stamping site —
-// CreatePod, the moment Provision returns it — and, unlike the endpoint, no read-path
-// site that re-applies it every tick.
-//
-// So this is not the only way the id reaches etcd, and must not become it: a re-adopted
-// pod (see GetPod) learns its id from the provider's List without any Pod to stamp, which
-// is why persistMetadata falls back to trackedPod.instance. Anything that drops the
-// annotation from a tracked copy depends on that fallback to recover.
-//
-// It rides the Pod so the NodeClaim controller can record it from an object it already
-// has, instead of asking the provider for a full instance list on every reconcile (see
-// InstanceIDAnnotation). Same never-cleared rule as the endpoint.
-func setInstanceID(pod *corev1.Pod, id string) {
-	setAnnotation(pod, nebulav1alpha1.InstanceIDAnnotation, id)
-}
-
 // setAnnotation writes one annotation on the Pod, ignoring an empty value rather than
 // clearing what is there, and skipping a value already current. Callers stamping a tracked
 // pod's own Pod must hold h.mu.
@@ -983,101 +917,76 @@ func (h *Handler) emit(pod *corev1.Pod) {
 	}
 }
 
-// persistMetadata writes the annotations VK owns — the address and the instance id — from
-// the emitted Pod to the API server. It is the write half for whichever path stamped them
-// (see setEndpoint, setInstanceID), and runs inside the notify wrapper, just before VK's
-// status callback, which would drop these metadata changes.
+// persistInstanceID records the tracked instance's id on the Pod's NodeClaim, where teardown
+// reads it if VK, which otherwise holds it only in memory, has died. Every notify offers it,
+// so a failed write retries next tick; the cached claim says when it has landed.
 //
-// Both in ONE patch: they are usually stamped together by CreatePod, and a second write per
-// Pod would be a second round trip on the provisioning path for a value that fits beside
-// the first.
-//
-// Because the poll loop re-emits every pod each tick, this is also the retry for any failed
-// patch. It carries no credential — a token is written once on the create path.
-//
-// It runs per pod per tick, so anything unconditional is multiplied by the whole fleet;
-// hence the dedup below.
-//
-// Best-effort: a nil client (tests) is a no-op, and a failure is retried next tick.
-func (h *Handler) persistMetadata(ctx context.Context, pod *corev1.Pod) {
-	if h.client == nil {
+// A Pod re-adopted after a restart is tracked as GetPod's stub, which has no UID, until VK
+// calls UpdatePod with the API server's copy. VK always does, in the same sync: the stub has
+// no containers, so it never equals the real Pod. The id is written from then on.
+func (h *Handler) persistInstanceID(ctx context.Context, pod *corev1.Pod) {
+	if h.cluster == nil {
 		return
 	}
-
-	want := podMeta{
-		endpoint:   pod.Annotations[nebulav1alpha1.EndpointAnnotation],
-		instanceID: pod.Annotations[nebulav1alpha1.InstanceIDAnnotation],
-	}
-
 	h.mu.Lock()
-	// An untracked pod has nothing to compare against, so everything it carries is
-	// patched: these annotations are the only place those values reach a reader.
-	if tp, tracked := h.tracked[key(pod.Namespace, pod.Name)]; tracked {
-		// The ANNOTATION wins: it is the value already offered to readers, so etcd stays the
-		// source of truth. trackedPod.instance is the fallback for the paths that hold an id
-		// without one ever being stamped on the Pod — a re-adopted pod (see GetPod), and one
-		// whose copy UpdatePod replaced from the API server before the patch landed. They are
-		// the same value wherever both exist.
-		//
-		// Load-bearing, not belt-and-braces: nothing re-derives this annotation later (see
-		// setInstanceID), so an id missing here is missing for the instance's whole life, and
-		// with it status.InstanceID — leaving teardown to search the provider by claim name
-		// and logship to skip the Pod entirely.
-		if want.instanceID == "" {
-			want.instanceID = tp.instance
-		}
-		want = want.minus(tp.patchedMeta)
+	var claimName, id string
+	if tp, ok := h.tracked[key(pod.Namespace, pod.Name)]; ok {
+		claimName, id = tp.claimName, tp.instance
 	}
 	h.mu.Unlock()
-
-	if !want.empty() {
-		h.patchMeta(ctx, pod, want)
+	if id == "" {
+		return
+	}
+	claim, err := h.cluster.Claim(ctx, claimName)
+	if err != nil || claim.Status.InstanceID == id || claim.Spec.PodRef.UID != string(pod.UID) {
+		return
+	}
+	if err := h.cluster.RecordInstanceID(ctx, claim, id); err != nil && !apierrors.IsNotFound(err) {
+		logf.FromContext(ctx).WithName("vnode-handler").V(1).Info(
+			"record instance id on the NodeClaim; the poll loop retries next tick",
+			"claim", claimName, "instanceID", id, "error", err.Error())
 	}
 }
 
-// patchMeta merge-patches VK's metadata onto the Pod, which needs its own write since VK's
-// status callback drops metadata. Scoped to the annotations want actually carries, so it
-// does not collide with the status write that follows.
+// persistMetadata writes the endpoint annotation, which VK alone writes, from the emitted Pod to
+// the API server. It runs inside the notify wrapper, just before VK's status callback, which
+// drops metadata changes. The poll loop re-emits every Pod each tick, so this is also the retry
+// for a failed patch; patchedEndpoint keeps it to the ticks where the address changed.
 //
-// The ONLY write of these annotations, and persistMetadata its only caller, so every
-// address — minted at create or observed at boot — and every instance id reaches etcd
-// through here. Unset fields are omitted rather than sent empty, so nothing here ever
-// clears a value: the annotations are where those facts live for the Pod's life.
-//
-// patchedMeta advances only on success, so a failed patch retries next tick. NotFound is
-// ignored — the Pod is gone.
-func (h *Handler) patchMeta(ctx context.Context, pod *corev1.Pod, want podMeta) {
+// A merge patch of that one annotation, so it never collides with the status write that follows,
+// and never clears it: an empty address is not written. NotFound is ignored — the Pod is gone.
+// A nil client (tests) is a no-op.
+func (h *Handler) persistMetadata(ctx context.Context, pod *corev1.Pod) {
+	endpoint := pod.Annotations[nebulav1alpha1.EndpointAnnotation]
+	if h.client == nil || endpoint == "" {
+		return
+	}
+	h.mu.Lock()
+	tp, tracked := h.tracked[key(pod.Namespace, pod.Name)]
+	done := tracked && tp.patchedEndpoint == endpoint
+	h.mu.Unlock()
+	if done {
+		return
+	}
+
 	patch, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{"annotations": want.annotations()},
+		"metadata": map[string]any{"annotations": map[string]string{nebulav1alpha1.EndpointAnnotation: endpoint}},
 	})
 	if err != nil {
-		// A fixed-shape map cannot realistically fail to marshal; guard anyway so a future
-		// change surfaces rather than panics.
-		logf.FromContext(ctx).WithName("vnode-handler").Error(err,
-			"marshal pod annotation patch", "pod", key(pod.Namespace, pod.Name))
 		return
 	}
 	if _, err := h.client.CoreV1().Pods(pod.Namespace).Patch(
 		ctx, pod.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
 		if !apierrors.IsNotFound(err) {
 			logf.FromContext(ctx).WithName("vnode-handler").Error(err,
-				"persist pod annotations; the poll loop retries next tick",
-				"pod", key(pod.Namespace, pod.Name), "endpoint", want.endpoint,
-				"instanceID", want.instanceID)
+				"persist the endpoint annotation; the poll loop retries next tick",
+				"pod", key(pod.Namespace, pod.Name), "endpoint", endpoint)
 		}
-		return // leave patchedMeta unchanged so the next tick retries
+		return
 	}
-
-	// Record success so subsequent ticks skip the patch until a value changes. Only the
-	// fields this patch carried: an unset one says nothing about what is already there.
 	h.mu.Lock()
 	if tp, ok := h.tracked[key(pod.Namespace, pod.Name)]; ok {
-		if want.endpoint != "" {
-			tp.patchedMeta.endpoint = want.endpoint
-		}
-		if want.instanceID != "" {
-			tp.patchedMeta.instanceID = want.instanceID
-		}
+		tp.patchedEndpoint = endpoint
 	}
 	h.mu.Unlock()
 }

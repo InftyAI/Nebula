@@ -69,7 +69,7 @@ func metricNameFor(podKey string) (string, error) {
 // Prometheus would not, the same key twice, and two keys folding to the SAME name. That last one is
 // a corner case now that the prefix is kept ("org-id" and "org.id" still meet), but it would merge
 // two tenants' spend into one series, so it fails rather than being tolerated. A derived name that
-// shadows a dimension the counter already carries ("provider", "phase") gets through here and fails
+// shadows a dimension the counter already carries ("provider", "region") gets through here and fails
 // at InitCost, where the registry rejects a duplicate label name; still at startup, just with a
 // less pointed message.
 //

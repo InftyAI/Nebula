@@ -33,7 +33,9 @@ func TestCountNodeClaims(t *testing.T) {
 		return nc
 	}
 	_, c := newClaimReconciler(t, []client.Object{
-		claim("a", nebulav1alpha1.NodeClaimAllocated), claim("b", nebulav1alpha1.NodeClaimAllocated), claim("c", nebulav1alpha1.NodeClaimTerminating),
+		claim("a", nebulav1alpha1.NodeClaimRunning), claim("b", nebulav1alpha1.NodeClaimRunning), claim("c", nebulav1alpha1.NodeClaimPending),
+		// Not rewritten yet: counted under its current name, not as a series of its own.
+		claim("d", nebulav1alpha1.NodeClaimAllocatedDeprecated),
 	})
 
 	got, err := CountNodeClaims(c)(t.Context())
@@ -41,7 +43,7 @@ func TestCountNodeClaims(t *testing.T) {
 		t.Fatal(err)
 	}
 	l4 := metrics.Labels{Provider: "fake", Region: "eu-north-1", Accelerator: "L4", AcceleratorCount: 1}
-	want := map[string]int{"Allocated": 2, "Terminating": 1}
+	want := map[string]int{"Running": 3, "Pending": 1}
 	if len(got) != len(want) {
 		t.Fatalf("got %+v, want one count per phase %v", got, want)
 	}

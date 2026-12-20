@@ -18,18 +18,22 @@ package vnode
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
 	vknode "github.com/virtual-kubelet/virtual-kubelet/node"
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -42,6 +46,23 @@ import (
 
 // informerResync is the full-resync period for the virtual node's informers.
 const informerResync = time.Minute
+
+// nodeArch and nodeOS are what every virtual node runs: amd64 Linux, true of every wired
+// provider. They are both the node's kubernetes.io/arch and kubernetes.io/os labels, which a Pod
+// pinning its architecture or OS is scheduled against, and its NodeInfo, which only describes it:
+// a real kubelet sets the labels itself, and nothing derives them from NodeInfo.
+// TODO: an arm64 backend (GH200, Graviton) needs a virtual node of its own, labelled arm64.
+const (
+	nodeArch = "amd64"
+	nodeOS   = "linux"
+)
+
+// typeLabel=typeValue is virtual-kubelet's convention for its nodes, which charts exclude
+// DaemonSets by (node-exporter, the Secrets Store CSI driver).
+const (
+	typeLabel = "type"
+	typeValue = "virtual-kubelet"
+)
 
 // podSyncWorkers is how many workers the pod controller runs per queue. VK serializes
 // work per pod key, so distinct pods provision in parallel while one key never runs
@@ -109,6 +130,7 @@ func NodeName(providerName string) string {
 // input that is not the workload's own shape is resolved from cluster state at provision
 // time rather than from the Pod (see Handler.poolFor and Handler.claimFor).
 // +kubebuilder:rbac:groups=nebula.inftyai.com,resources=nodepools;nodeclaims,verbs=get;list;watch
+// +kubebuilder:rbac:groups=nebula.inftyai.com,resources=nodeclaims/status,verbs=patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;create;update;patch;delete
@@ -130,7 +152,7 @@ type Runner struct {
 	prov      provider.Provider
 	client    kubernetes.Interface
 	blocklist Blocklister
-	cluster   ClusterReader
+	cluster   Cluster
 	nodeName  string
 
 	// kubelet is the shared endpoint serving `kubectl logs` for every node. Nil is
@@ -145,7 +167,7 @@ type Runner struct {
 // the Pod, so a nil one leaves this node unable to provision at all (see Handler.poolFor).
 func NewRunner(
 	prov provider.Provider, client kubernetes.Interface, blocklist Blocklister,
-	kubelet *KubeletServer, cluster ClusterReader,
+	kubelet *KubeletServer, cluster Cluster,
 ) *Runner {
 	return &Runner{
 		prov:      prov,
@@ -228,6 +250,12 @@ func (r *Runner) Start(ctx context.Context) error {
 		return fmt.Errorf("build pod controller for %q: %w", r.nodeName, err)
 	}
 
+	// virtual-kubelet creates a missing node with nodeSpec's labels, but on one that already
+	// exists it patches the status alone, so a label added since would never reach it.
+	if err := ensureNodeLabels(ctx, r.client.CoreV1().Nodes(), nodeSpec); err != nil {
+		return fmt.Errorf("label virtual node %q: %w", r.nodeName, err)
+	}
+
 	// A NaiveNodeProvider marks the node Ready and answers pings; our Handler
 	// owns only pod lifecycle, not node health.
 	np := vknode.NewNaiveNodeProvider()
@@ -241,6 +269,8 @@ func (r *Runner) Start(ctx context.Context) error {
 	}
 
 	eb.StartLogging(func(format string, args ...interface{}) { log.Info(fmt.Sprintf(format, args...)) })
+	// To the API too, so a Pod's provider events (ProviderCreateFailed and the rest) show on it.
+	eb.StartRecordingToSink(&corev1client.EventSinkImpl{Interface: r.client.CoreV1().Events("")})
 	defer eb.Shutdown()
 
 	go podFactory.Start(ctx.Done())
@@ -323,6 +353,33 @@ func noServiceLinksFactory(client kubernetes.Interface) informers.SharedInformer
 	)
 }
 
+// ensureNodeLabels sets want's labels on the node of that name if it exists, leaving any other
+// label as it is, and does nothing if it doesn't: virtual-kubelet then creates it with them.
+func ensureNodeLabels(ctx context.Context, nodes corev1client.NodeInterface, want *corev1.Node) error {
+	got, err := nodes.Get(ctx, want.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	missing := map[string]string{}
+	for k, v := range want.Labels {
+		if value, ok := got.Labels[k]; !ok || value != v {
+			missing[k] = v
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"labels": missing}})
+	if err != nil {
+		return err
+	}
+	_, err = nodes.Patch(ctx, want.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+	return err
+}
+
 // nodeSpec produces the Node object for a provider's virtual node: the
 // ProviderLabel the placement controller selects on, and a NoSchedule taint so
 // only Nebula-placed Pods (which the placement controller tolerates) ever land
@@ -344,6 +401,10 @@ func nodeSpec(nodeName, providerName string, maxDiskGiBPerPod int) *corev1.Node 
 				// normal schedulable worker, "nebula" so ours stand out from real ones.
 				"node-role.kubernetes.io/worker": "",
 				"node-role.kubernetes.io/nebula": "",
+				// What a Pod pinning its architecture or OS is scheduled against; see nodeArch.
+				corev1.LabelArchStable: nodeArch,
+				corev1.LabelOSStable:   nodeOS,
+				typeLabel:              typeValue,
 			},
 		},
 		Spec: corev1.NodeSpec{
@@ -357,14 +418,10 @@ func nodeSpec(nodeName, providerName string, maxDiskGiBPerPod int) *corev1.Node 
 			NodeInfo: corev1.NodeSystemInfo{
 				// The VERSION column of `kubectl get nodes`, stamped at build time via
 				// -ldflags (see pkg/version); an unstamped build reports "nebula-dev".
-				KubeletVersion:  version.Get(),
-				OperatingSystem: "linux",
-				// Architecture feeds the kubernetes.io/arch label that workloads pin on.
-				// A default, not a truth: no instance exists yet at node-creation time,
-				// and amd64 is right for every wired provider.
-				// TODO: source it from the provider when an arm64 backend (GH200) lands,
-				// or a Pod pinning arch=arm64 will fail to schedule here.
-				Architecture: "amd64",
+				KubeletVersion: version.Get(),
+				// Descriptive only: the labels above are what scheduling reads.
+				OperatingSystem: nodeOS,
+				Architecture:    nodeArch,
 			},
 			// Advertise generous virtual capacity; the external provider, not the
 			// kubelet, enforces the real shape. Placement is driven by the

@@ -35,8 +35,8 @@ spec:
     - jsonPath: .status.estimatedCostUSD
       name: EST_COST
       type: string
-    - jsonPath: .status.phase
-      name: Phase
+    - jsonPath: .status.reason
+      name: Status
       type: string
     - jsonPath: .status.instanceID
       name: Instance
@@ -179,10 +179,6 @@ spec:
                   write, so every reconcile would re-read the Pod and a label added later could still move
                   the claim's attribution.
                 type: object
-              endpoint:
-                description: Endpoint is the reachable address (e.g. SSH host:port)
-                  once ready.
-                type: string
               estimatedCostUSD:
                 description: |-
                   EstimatedCostUSD is what this instance has cost SO FAR, as a decimal string ("412.94000000")
@@ -226,12 +222,16 @@ spec:
                   on the first tick.
                 format: date-time
                 type: string
+              message:
+                description: Message is a human-readable detail, the Pod's own for
+                  a Failed claim.
+                type: string
               nodeName:
                 description: NodeName is the virtual Node created for this instance,
                   once it exists.
                 type: string
               phase:
-                description: Phase is the coarse lifecycle state.
+                description: Phase is the coarse lifecycle state; see NodeClaimPhase.
                 type: string
               priceUSDPerHour:
                 description: |-
@@ -256,13 +256,19 @@ spec:
                   NodeClaimBoundDeprecated.
                 format: date-time
                 type: string
+              reason:
+                description: |-
+                  Reason is a CamelCase word for the claim's state, always set alongside Phase, which is
+                  what makes it usable as the STATUS column. For people: programs read Phase.
+                type: string
               terminatingAt:
                 description: |-
                   TerminatingAt is when teardown began: the served Pod's deletion request (its
                   deletionTimestamp, a deadline, minus the grace period), recorded as the claim first sees
                   the Pod deleting and never rewritten. It is the start of nebula_teardown_duration_seconds;
-                  the Pod's own timestamp goes with the Pod, so the claim must hold it. Unset for an instance that ended on its own (Terminated without a
-                  delete), and for a Pod gone before the claim saw it deleting: neither is timed.
+                  the Pod's own timestamp goes with the Pod, so the claim must hold it. Unset for an
+                  instance that ended on its own (Failed without a delete), and for a Pod gone before the
+                  claim saw it deleting: neither is timed.
                 format: date-time
                 type: string
             type: object

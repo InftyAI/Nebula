@@ -251,12 +251,18 @@ func (p *Provider) Provision(
 	if err != nil {
 		return provider.ProvisionResult{}, err
 	}
+	// Only the webhook writes it, so a malformed one was written around it.
+	selector, err := util.NodeSelector(pod)
+	if err != nil {
+		return provider.ProvisionResult{}, fmt.Errorf("kubernetes: %w: %w", provider.ErrSpec, err)
+	}
 	real := buildPod(pod, podSpec{
 		claim:        req.ClaimName,
 		selection:    cl.nodeAutoscaler.selection(families, req.CapacityType),
 		env:          req.Env.All(),
 		capacityType: req.CapacityType,
 		labels:       p.labels,
+		nodeSelector: selector,
 	})
 	kube := cl.clients.kube
 
