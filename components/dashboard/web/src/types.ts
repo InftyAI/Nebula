@@ -76,7 +76,6 @@ export interface Instance {
   pool: string;
   phase: string;
   instanceID: string;
-  endpoint: string;
   // null is unpriced, never free.
   priceUSDPerHour: number | null;
   costTracked: boolean;

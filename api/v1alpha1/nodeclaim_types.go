@@ -139,10 +139,6 @@ type NodeClaimStatus struct {
 	// +optional
 	NodeName string `json:"nodeName,omitempty"`
 
-	// Endpoint is the reachable address (e.g. SSH host:port) once ready.
-	// +optional
-	Endpoint string `json:"endpoint,omitempty"`
-
 	// PriceUSDPerHour is what this instance costs per hour in USD, as a decimal string
 	// ("7.9000"), resolved from the provider's catalog against the served Pod's shape.
 	// Status, not spec: it is a derived result nobody can declare up front. A string

@@ -113,7 +113,6 @@ type Instance struct {
 	Pool         string `json:"pool"`
 	Phase        string `json:"phase"`
 	InstanceID   string `json:"instanceID"`
-	Endpoint     string `json:"endpoint"`
 	// PriceUSDPerHour is nil for a claim with no usable price, never 0: see the Cost section of
 	// docs/metrics.md for why an unpriced claim must not sum as free.
 	PriceUSDPerHour *float64 `json:"priceUSDPerHour"`
@@ -414,7 +413,6 @@ func instance(c *nebulav1alpha1.NodeClaim) Instance {
 		Pool:         c.Spec.PoolRef,
 		Phase:        string(c.Status.Phase),
 		InstanceID:   c.Status.InstanceID,
-		Endpoint:     c.Status.Endpoint,
 		CostTracked:  costTracked(c.Spec.Provider),
 		Created:      c.CreationTimestamp.Time,
 		CostLabels:   c.Status.CostLabels,
