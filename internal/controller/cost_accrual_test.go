@@ -52,7 +52,7 @@ func billingClaim(name, price string, ago *time.Duration) *nebulav1alpha1.NodeCl
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec:       nebulav1alpha1.NodeClaimSpec{Provider: "modal", Accelerator: "H100:1"},
 		Status: nebulav1alpha1.NodeClaimStatus{
-			Phase:           nebulav1alpha1.NodeClaimAllocated,
+			Phase:           nebulav1alpha1.NodeClaimRunning,
 			PriceUSDPerHour: price,
 		},
 	}
@@ -282,18 +282,18 @@ func TestCostAccrual_SkipsNonBilling(t *testing.T) {
 		return nc
 	}
 	claims := []*nebulav1alpha1.NodeClaim{
-		unbilled("provisioning", "3.9500", nebulav1alpha1.NodeClaimProvisioning),
+		unbilled("provisioning", "3.9500", nebulav1alpha1.NodeClaimPending),
 		// The instance is gone; the claim lingers only as a ledger.
-		unbilled("terminated", "3.9500", nebulav1alpha1.NodeClaimTerminated),
+		unbilled("terminated", "3.9500", nebulav1alpha1.NodeClaimFailed),
 		unbilled("no-phase", "3.9500", ""),
 		// Allocated but UNPRICED (no Pricer, or no catalog row) — not free.
-		unbilled("unpriced", "", nebulav1alpha1.NodeClaimAllocated),
-		unbilled("malformed", "cheap", nebulav1alpha1.NodeClaimAllocated),
-		unbilled("nonpositive", "0.0000", nebulav1alpha1.NodeClaimAllocated),
+		unbilled("unpriced", "", nebulav1alpha1.NodeClaimRunning),
+		unbilled("malformed", "cheap", nebulav1alpha1.NodeClaimRunning),
+		unbilled("nonpositive", "0.0000", nebulav1alpha1.NodeClaimRunning),
 		// ParseFloat reads these as valid floats and they outrank every ordering check, so
 		// without an explicit test the guard against them is one refactor from vanishing.
-		unbilled("nan", "NaN", nebulav1alpha1.NodeClaimAllocated),
-		unbilled("inf", "+Inf", nebulav1alpha1.NodeClaimAllocated),
+		unbilled("nan", "NaN", nebulav1alpha1.NodeClaimRunning),
+		unbilled("inf", "+Inf", nebulav1alpha1.NodeClaimRunning),
 	}
 	a, c := newAccrual(t, claims...)
 
@@ -309,11 +309,11 @@ func TestCostAccrual_SkipsNonBilling(t *testing.T) {
 	}
 }
 
-// A Terminating claim with no previously opened window must remain unbillable, because it may
-// never have held an instance.
+// A claim stored as Terminating with no window open must remain unbillable until it is rewritten,
+// because it may never have held an instance (see CurrentPhase).
 func TestCostAccrual_TerminatingWithoutAWindowNeverStarts(t *testing.T) {
 	nc := billingClaim("terminating", "98.3200", nil)
-	nc.Status.Phase = nebulav1alpha1.NodeClaimTerminating
+	nc.Status.Phase = nebulav1alpha1.NodeClaimTerminatingDeprecated
 	a, c := newAccrual(t, nc)
 
 	a.accrueAll(context.Background())
@@ -336,13 +336,13 @@ func TestCostAccrual_TerminatingWithoutAWindowNeverStarts(t *testing.T) {
 	}
 }
 
-// The other half of the same rule: a claim that WAS billing keeps billing through teardown, which
-// is the only reason Terminating is a billing phase at all. A gate that looked at the phase alone
-// would stop the meter while the instance is still alive and still costing money.
+// The other half of the same rule: a stored Terminating claim that WAS billing keeps billing
+// through teardown, as a Running one does. Stopping the meter there would drop money while the
+// instance is still alive.
 func TestCostAccrual_TerminatingKeepsAnOpenWindowRunning(t *testing.T) {
 	halfHour := 30 * time.Minute
 	nc := billingClaim("terminating", "10.0000", &halfHour)
-	nc.Status.Phase = nebulav1alpha1.NodeClaimTerminating
+	nc.Status.Phase = nebulav1alpha1.NodeClaimTerminatingDeprecated
 	a, c := newAccrual(t, nc)
 
 	a.accrueAll(context.Background())
@@ -431,13 +431,13 @@ func TestCostNow(t *testing.T) {
 	anchored := billingClaim("bound", "10.0000", &hour)
 	anchored.Status.EstimatedCostUSD = "5.0000"
 
-	// Terminated: the instance is gone, so the persisted total is final and no window is added.
+	// Final: the instance is gone, so the persisted total is final and no window is added.
 	settled := billingClaim("settled", "10.0000", &hour)
-	settled.Status.Phase = nebulav1alpha1.NodeClaimTerminated
+	settled.Status.Phase = nebulav1alpha1.NodeClaimFailed
 	settled.Status.EstimatedCostUSD = "5.0000"
 
 	terminatingUnanchored := billingClaim("torn-down", "10.0000", nil)
-	terminatingUnanchored.Status.Phase = nebulav1alpha1.NodeClaimTerminating
+	terminatingUnanchored.Status.Phase = nebulav1alpha1.NodeClaimTerminatingDeprecated
 
 	cases := map[string]struct {
 		claim  *nebulav1alpha1.NodeClaim
@@ -488,7 +488,6 @@ func TestSettleFinalCost_BooksTheOpenWindow(t *testing.T) {
 	hour := time.Hour
 	// Never checkpointed: the whole of its life is the open window.
 	nc := billingClaim("bound", "10.0000", &hour)
-	nc.Status.Phase = nebulav1alpha1.NodeClaimTerminating
 
 	settleFinalCost(context.Background(), nc)
 
@@ -516,7 +515,7 @@ func TestSettleFinalCost_BooksTheLastWindowOfADeadInstance(t *testing.T) {
 			metrics.CostTotal.Reset()
 
 			nc := billingClaim("settled", "10.0000", &tc.ago)
-			nc.Status.Phase = nebulav1alpha1.NodeClaimTerminated
+			nc.Status.Phase = nebulav1alpha1.NodeClaimFailed
 			nc.Status.EstimatedCostUSD = "5.0000"
 
 			settleFinalCost(context.Background(), nc)
@@ -537,7 +536,7 @@ func TestSettleFinalCost_BooksNothingUnpriced(t *testing.T) {
 
 	hour := time.Hour
 	nc := billingClaim("unpriced", "", &hour)
-	nc.Status.Phase = nebulav1alpha1.NodeClaimTerminated
+	nc.Status.Phase = nebulav1alpha1.NodeClaimFailed
 
 	settleFinalCost(context.Background(), nc)
 
@@ -562,7 +561,7 @@ func TestCostAccrual_BooksAgainstTheCandidate(t *testing.T) {
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="Spot",phase="Allocated",provider="modal",region="us-east-1"} 10
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="Spot",phase="Running",provider="modal",region="us-east-1"} 10
 `
 	if err := testutil.CollectAndCompare(metrics.CostTotal, strings.NewReader(want)); err != nil {
 		t.Fatal(err)
@@ -642,7 +641,7 @@ func TestCostAccrual_BooksAttribution(t *testing.T) {
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",example_com_org_id="acme",phase="Allocated",provider="modal",region="none"} 10
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",example_com_org_id="acme",phase="Running",provider="modal",region="none"} 10
 `
 	if err := testutil.CollectAndCompare(metrics.CostTotal, strings.NewReader(want)); err != nil {
 		t.Fatal(err)
@@ -693,7 +692,7 @@ func TestMarkPhase_StampsAttributionThatIsThenBooked(t *testing.T) {
 		t.Fatalf("%d status writes, want 1 — the attribution and the anchor must ride one patch", writes)
 	}
 	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimAllocated || got.Status.PriceUSDPerHour != "10.0000" {
+	if got.Status.Phase != nebulav1alpha1.NodeClaimRunning || got.Status.PriceUSDPerHour != "10.0000" {
 		t.Fatalf("phase %q price %q, want Allocated / 10.0000", got.Status.Phase, got.Status.PriceUSDPerHour)
 	}
 	want := map[string]string{"example.com/org-id": "acme"}
@@ -728,9 +727,9 @@ func TestMarkPhase_StampsAttributionThatIsThenBooked(t *testing.T) {
 	wantSeries := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Allocated",provider="fake",region="us-east-1"} 10
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Terminated",provider="fake",region="us-east-1"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Terminating",provider="fake",region="us-east-1"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Failed",provider="fake",region="us-east-1"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Reclaimed",provider="fake",region="us-east-1"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Running",provider="fake",region="us-east-1"} 10
 `
 	if err := testutil.CollectAndCompare(metrics.CostTotal, strings.NewReader(wantSeries)); err != nil {
 		t.Fatal(err)
@@ -800,9 +799,9 @@ func TestMarkPhase_SeedsBaseline(t *testing.T) {
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Allocated",provider="fake",region="us-east-1"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Terminated",provider="fake",region="us-east-1"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Terminating",provider="fake",region="us-east-1"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Failed",provider="fake",region="us-east-1"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Reclaimed",provider="fake",region="us-east-1"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Running",provider="fake",region="us-east-1"} 0
 `
 	if err := testutil.CollectAndCompare(metrics.CostTotal, strings.NewReader(want)); err != nil {
 		t.Fatal(err)
@@ -834,7 +833,7 @@ func TestSeedClaimBaseline(t *testing.T) {
 	// Anchored and priced, so its last window is still booked at teardown: it needs a baseline as
 	// much as a running claim does, which is why seeding asks parsePrice rather than billingRate.
 	terminated := billingClaim("terminated", "10.0000", &hour)
-	terminated.Status.Phase = nebulav1alpha1.NodeClaimTerminated
+	terminated.Status.Phase = nebulav1alpha1.NodeClaimFailed
 	terminated.Spec.Accelerator = "A100:2"
 	unanchored := billingClaim("unanchored", "10.0000", nil)
 	unanchored.Spec.Accelerator = "L4:1"
@@ -858,15 +857,15 @@ func TestSeedClaimBaseline(t *testing.T) {
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Allocated",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Terminated",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Terminating",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Allocated",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Terminated",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Terminating",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Allocated",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Terminated",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Terminating",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Failed",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Reclaimed",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Running",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Failed",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Reclaimed",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Running",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Failed",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Reclaimed",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Running",provider="modal",region="none"} 0
 `
 	if err := testutil.CollectAndCompare(metrics.CostTotal, strings.NewReader(want)); err != nil {
 		t.Fatal(err)
@@ -886,15 +885,15 @@ func TestStampAccrualStart(t *testing.T) {
 		"unpriced":                {claim: billingClaim("c", "", nil), want: false},
 	}
 	provisioning := billingClaim("d", "3.9500", nil)
-	provisioning.Status.Phase = nebulav1alpha1.NodeClaimProvisioning
+	provisioning.Status.Phase = nebulav1alpha1.NodeClaimPending
 	cases["not holding an instance"] = struct {
 		claim *nebulav1alpha1.NodeClaim
 		want  bool
 	}{claim: provisioning, want: false}
-	// Terminating BILLS but must not OPEN: a claim reaching it with nothing stamped never held an
-	// instance, so a window opened here would charge the teardown of something that never ran.
+	// A stored Terminating claim with nothing stamped never held an instance, so a window opened
+	// here would charge the teardown of something that never ran.
 	terminating := billingClaim("e", "3.9500", nil)
-	terminating.Status.Phase = nebulav1alpha1.NodeClaimTerminating
+	terminating.Status.Phase = nebulav1alpha1.NodeClaimTerminatingDeprecated
 	cases["terminating with no window already open"] = struct {
 		claim *nebulav1alpha1.NodeClaim
 		want  bool
@@ -933,11 +932,9 @@ func TestStampAccrualStart(t *testing.T) {
 
 // Deleting a claim that never got capacity must cost nothing, through the real reconcile.
 //
-// The path that made this a leak is not obvious from either half: a Provisioning claim is not
-// billable, but deleting its Pod promotes it straight past Allocated to Terminating (desiredPhase
-// checks the deletion before the Allocated hold), and Terminating IS billable — so the same patch
-// opened the claim's first accrual window, and teardown was then charged at the full GPU rate for
-// an instance that never existed.
+// The path that once made this a leak: deleting a Pending claim's Pod moved it to a billable
+// phase, so the same patch opened its first accrual window and teardown was charged at the full
+// GPU rate for an instance that never existed. A deleting Pod now changes only the reason.
 func TestMarkPhase_TerminatingAProvisioningClaimOpensNoWindow(t *testing.T) {
 	metrics.CostTotal.Reset()
 
@@ -952,7 +949,7 @@ func TestMarkPhase_TerminatingAProvisioningClaimOpensNoWindow(t *testing.T) {
 	nc := newClaim("c1", "p1", "default", "uid-1", "fake")
 	nc.Spec.Accelerator = "L4:1"
 	nc.Spec.CapacityType = nebulav1alpha1.CapacityOnDemand
-	nc.Status.Phase = nebulav1alpha1.NodeClaimProvisioning
+	nc.Status.Phase = nebulav1alpha1.NodeClaimPending
 	nc.Status.PriceUSDPerHour = "12.9559"
 
 	pp := &pricedProvider{fakeProvider: &fakeProvider{name: "fake"}, rate: 12.9559}
@@ -961,9 +958,9 @@ func TestMarkPhase_TerminatingAProvisioningClaimOpensNoWindow(t *testing.T) {
 	reconcileClaim(t, r, "c1")
 
 	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimTerminating {
-		t.Fatalf("phase %q, want Terminating — the rest of this test asserts nothing otherwise",
-			got.Status.Phase)
+	if got.Status.Phase != nebulav1alpha1.NodeClaimPending || got.Status.Reason != nebulav1alpha1.NodeClaimReasonTerminating {
+		t.Fatalf("phase %q, reason %q; want Pending, Terminating — the rest of this test asserts nothing otherwise",
+			got.Status.Phase, got.Status.Reason)
 	}
 	if got.Status.LastAccruedAt != nil {
 		t.Fatalf("an accrual window was opened at teardown (anchor %v); a claim that never held an "+
@@ -995,7 +992,7 @@ func TestIgnoreCostAccrual(t *testing.T) {
 	}
 
 	alsoPhase := costOnly.DeepCopy()
-	alsoPhase.Status.Phase = nebulav1alpha1.NodeClaimTerminating
+	alsoPhase.Status.Phase = nebulav1alpha1.NodeClaimReclaimed
 	if !p.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: alsoPhase}) {
 		t.Fatal("a phase change riding along with a checkpoint was dropped")
 	}

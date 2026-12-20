@@ -272,23 +272,25 @@ Pod.status, written by pkg/vnode
   List misses instance     -> Failed / Terminated
   DeletePod success        -> Succeeded / Terminated
 
-NodeClaim.status, written by NodeClaim controller
-  present Pod, no instance yet       -> Provisioning
-  present Pod, initializing instance -> Initializing
-  present Running Pod                -> Allocated
-  present deleting Pod               -> Terminating
-  present terminal Pod               -> Terminated
-  absent after Allocated/Terminating -> delete self -> terminate finalizer
-  absent before Allocated            -> wait placementGracePeriod, then delete
+NodeClaim.status (phase / reason), written by NodeClaim controller
+  present Pod, no instance yet         -> Pending / Provisioning
+  present Initializing or Running Pod  -> Running / Allocated
+  present deleting Pod                 -> phase unchanged / Terminating
+  present Succeeded Pod (DeletePod)    -> Reclaimed / Reclaimed
+  present Failed Pod                   -> Failed / the Pod's reason
+  absent, any phase                    -> delete self -> terminate finalizer
+  absent, no phase yet                 -> wait placementGracePeriod, then delete
 ```
 
 Important details:
 
-- `Allocated` is the teardown guard. Once a claim has seen a Running Pod, a later Pod
-  disappearance is trusted as real teardown, not cache lag.
-- `Provisioning` and `Initializing` do not earn the guard. If the Pod is absent
-  before `Allocated`, the controller waits `placementGracePeriod` (15 seconds) before
-  deleting an orphaned claim.
+- The phases follow a PersistentVolume's: the claim follows its Pod as a PV follows its
+  PVC. Programs read the phase; `status.reason` is kubectl's STATUS column.
+- Only `Running` bills, deleting or not. It never returns to `Pending`, and a deleting
+  Pod never promotes a `Pending` claim, so a teardown cannot open a first billing window.
+- `Reclaimed` and `Failed` are final.
+- A claim with no phase has never seen its Pod. If the Pod is absent then, the controller
+  waits `placementGracePeriod` (15 seconds) before deleting an orphaned claim.
 - `NodeClaimStatus.InstanceID` is recorded by the virtual kubelet once
   `Provision` returns it, never from the Pod, whose annotations its owner can
   write. The finalizer prefers it when present, but can still recover by matching
@@ -417,8 +419,8 @@ Reconcile behavior:
 
 - add the terminate finalizer before doing anything else;
 - fetch the served Pod by namespace/name and UID;
-- set coarse phase from the served Pod: `Provisioning`, `Allocated`, `Terminating`, or
-  `Terminated`;
+- set coarse phase and reason from the served Pod: `Pending`, `Running`, `Reclaimed`, or
+  `Failed`;
 - when a previously observed Pod disappears, delete the claim so the finalizer
   runs teardown;
 - when a never-bound claim's Pod is absent, wait 15 seconds to protect against
@@ -444,7 +446,7 @@ Responsibilities:
 
 - validate environment-dependent provider availability and surface
   `Ready=False / UnknownProvider` when a referenced adapter is not registered;
-- compute `status.placed` from Allocated NodeClaims per provider;
+- compute `status.placed` from Running NodeClaims per provider;
 - watch NodeClaims so placement counts update as instances come and go.
 
 Static spec rules are admission-time CEL validations. Examples: `Weighted`
@@ -571,13 +573,15 @@ spec:
   accelerator: A100-40GB:1
   poolRef: gpu-pool
 status:
-  phase: Allocated
+  phase: Running
+  reason: Allocated
   instanceID: i-0123456789abcdef0
 ```
 
-Valid phases are `Provisioning`, `Allocated`, `Terminating`, and `Terminated`. The
-claim deliberately does not duplicate PodSpec and does not mirror fine-grained
-runtime status — `Allocated` answers existence, not readiness.
+Valid phases are `Pending`, `Running`, `Reclaimed`, and `Failed`. The claim deliberately
+does not duplicate PodSpec and does not mirror fine-grained runtime status — `Running`
+answers existence, not readiness. Claims written by an earlier release are rewritten on
+the next reconcile (`Bound` and `Allocated` become `Running`).
 
 ---
 

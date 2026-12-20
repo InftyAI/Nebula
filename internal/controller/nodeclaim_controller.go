@@ -55,8 +55,8 @@ import (
 // The window is small: a claim is always created AFTER its Pod, so the Pod already exists at
 // the API server and only cache propagation is being waited on. A Pod watch re-enqueues the
 // claim as soon as the cache catches up, so this is just the backstop for a missed event.
-// Once an instance has been confirmed (Phase Allocated), a later disappearance is trusted
-// immediately — we KNOW the Pod existed and is now gone.
+// Once the claim has any phase, a later disappearance is trusted immediately — we KNOW the
+// Pod existed and is now gone.
 const placementGracePeriod = 15 * time.Second
 
 // podReasonInitializing is the Pod status.Reason the virtual node stamps while the
@@ -132,11 +132,8 @@ func (r *NodeClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	if pod != nil {
-		// The workload is present. We do not mirror the Pod's fine-grained runtime
-		// status, but we DO reflect the coarse phase that matters to the ledger.
-		// markPhase maps the Pod onto that phase (Terminated / Terminating / Allocated /
-		// Provisioning, see desiredPhase) and persists it, together with the instance id
-		// the Pod carries, idempotently.
+		// The workload is present: reflect the coarse phase that matters to the ledger
+		// (see desiredStatus), not the Pod's runtime status.
 		return ctrl.Result{}, r.markPhase(ctx, &nc, pod)
 	}
 
@@ -146,7 +143,7 @@ func (r *NodeClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		// Any phase proves this controller already saw the Pod alive: markPhase is the only
 		// writer of status.phase and runs only from the pod != nil branch above, while
 		// ensureClaim creates the claim with no status. So this is a real teardown — delete
-		// the claim so its finalizer fires the backstop. Provisioning counts too: waiting
+		// the claim so its finalizer fires the backstop. Pending counts too: waiting
 		// on it delayed every workload deleted while its instance was still booting.
 		log.Info("served Pod is gone after being observed placed; deleting claim to trigger teardown",
 			"pod", nc.Spec.PodRef.Name, "phase", nc.Status.Phase)
@@ -304,51 +301,57 @@ func deletionRequestedAt(pod *corev1.Pod) *metav1.Time {
 	return &metav1.Time{Time: t}
 }
 
-// desiredPhase maps a present served Pod onto the claim phase to record. The
-// claim does NOT mirror the Pod's fine-grained runtime status — it tracks only
-// the coarse lifecycle its teardown job needs:
+// desiredStatus maps a present served Pod onto the claim's phase, reason and message. The claim
+// tracks only what teardown and billing need, not the Pod's runtime status:
 //
-//   - Terminal Pod (Failed/Succeeded) => Terminated. A restartPolicy:Never Pod lingers
-//     terminal rather than being deleted, so keying off existence alone would wedge the
-//     claim at Allocated.
-//   - Pod being deleted => Terminating. A forward transition from ANY phase, checked before
-//     the Allocated-hold so a deleting Pod is not stranded on its prior phase. Terminal wins:
-//     an already-gone instance is Terminated, not merely terminating.
-//   - Allocated already => "" (hold). Allocated is the durable teardown guard and must never be
-//     stripped, or a later disappearance would read as cache lag and skip teardown of a
-//     live instance. "" holds the phase while markPhase still refreshes the id.
-//   - An instance EXISTS => Allocated. Both Running and Pending/Initializing prove existence,
-//     and the claim's question is existence, not readiness: a booting GPU box is just as
-//     billable as a serving one, so if its Pod vanishes it is reclaimed with no grace.
-//   - Otherwise => Provisioning. No capacity allocated yet (the call may be in flight, or
-//     returned an unreserved id), so a vanished Pod may be cache lag and grace applies. An
-//     unreserved instance does exist, so this understates it for one tick; the grace path
-//     still reclaims by asking the provider what exists.
-func (r *NodeClaimReconciler) desiredPhase(nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) nebulav1alpha1.NodeClaimPhase {
-	switch {
-	case util.Finished(pod.Status.Phase):
-		return nebulav1alpha1.NodeClaimTerminated
-	case !pod.DeletionTimestamp.IsZero():
-		return nebulav1alpha1.NodeClaimTerminating
-	case r.wasAllocated(nc):
-		return "" // hold Allocated (or Terminated); never downgrade
-	case pod.Status.Phase == corev1.PodRunning,
-		pod.Status.Reason == podReasonInitializing:
-		return nebulav1alpha1.NodeClaimAllocated
-	default:
-		return nebulav1alpha1.NodeClaimProvisioning
+//   - A final claim keeps what it has.
+//   - A terminal Pod ends the claim: Succeeded is only ever DeletePod's, so Reclaimed; Failed
+//     takes the Pod's reason. A restartPolicy:Never Pod lingers terminal, so keying off its
+//     existence alone would leave the claim billing.
+//   - Running never returns to Pending (see NodeClaimRunning). A Pending claim becomes Running
+//     once an instance exists, booting (the Initializing reason) or serving, unless its Pod is
+//     deleting: billing would then open at teardown for an instance never seen allocated.
+//   - A deleting Pod changes only the reason, as on a Pod.
+func desiredStatus(nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) (nebulav1alpha1.NodeClaimPhase, string, string) {
+	if nc.Status.Finished() {
+		return nc.Status.CurrentPhase(), nc.Status.Reason, nc.Status.Message
 	}
+	if util.Finished(pod.Status.Phase) {
+		return terminalStatus(pod)
+	}
+	deleting := !pod.DeletionTimestamp.IsZero()
+	phase, reason := nebulav1alpha1.NodeClaimPending, nebulav1alpha1.NodeClaimReasonProvisioning
+	if nc.Status.CurrentPhase() == nebulav1alpha1.NodeClaimRunning ||
+		!deleting && (pod.Status.Phase == corev1.PodRunning || pod.Status.Reason == podReasonInitializing) {
+		phase, reason = nebulav1alpha1.NodeClaimRunning, nebulav1alpha1.NodeClaimReasonAllocated
+	}
+	if deleting {
+		reason = nebulav1alpha1.NodeClaimReasonTerminating
+	}
+	return phase, reason, ""
 }
 
-// markPhase reflects the served Pod into the claim's status: the coarse phase
-// desiredPhase maps it to, plus best-effort status.PriceUSDPerHour, in one idempotent write.
-// An empty desiredPhase means "leave the phase as-is" (the Allocated-flap hold). The instance
-// id is the virtual kubelet's to record (see vnode.Cluster). A no-op writes nothing.
+// terminalStatus is the final status a terminal Pod gives its claim.
+func terminalStatus(pod *corev1.Pod) (nebulav1alpha1.NodeClaimPhase, string, string) {
+	if pod.Status.Phase == corev1.PodSucceeded {
+		return nebulav1alpha1.NodeClaimReclaimed, nebulav1alpha1.NodeClaimReasonReclaimed, ""
+	}
+	reason := pod.Status.Reason
+	if reason == "" {
+		reason = nebulav1alpha1.PodReasonFailed
+	}
+	return nebulav1alpha1.NodeClaimFailed, reason, pod.Status.Message
+}
+
+// markPhase reflects the served Pod into the claim's status: what desiredStatus maps it to, plus
+// best-effort status.PriceUSDPerHour, in one idempotent write. The instance id is the virtual
+// kubelet's to record (see vnode.Cluster). A no-op writes nothing.
 func (r *NodeClaimReconciler) markPhase(ctx context.Context, nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) error {
-	// First, so wasAllocated sees the new name of a claim written before the rename.
-	changed := migrateDeprecatedStatus(nc)
-	if phase := r.desiredPhase(nc, pod); phase != "" && nc.Status.Phase != phase {
-		nc.Status.Phase = phase
+	// First, so desiredStatus sees a final claim written before the rename as final.
+	changed := migrateDeprecatedStatus(nc, pod)
+	if phase, reason, message := desiredStatus(nc, pod); nc.Status.Phase != phase ||
+		nc.Status.Reason != reason || nc.Status.Message != message {
+		nc.Status.Phase, nc.Status.Reason, nc.Status.Message = phase, reason, message
 		changed = true
 	}
 	if nc.Status.TerminatingAt == nil && !pod.DeletionTimestamp.IsZero() {
@@ -441,14 +444,19 @@ func (r *NodeClaimReconciler) recordPrice(ctx context.Context, nc *nebulav1alpha
 	return true
 }
 
-// migrateDeprecatedStatus rewrites what a claim written before the Bound → Allocated rename
-// still carries: the phase, and ProvisionedAt copied into AllocatedAt. ProvisionedAt is kept (see
-// its doc), so a migrated claim matches on the next pass and is written once. Returns whether it
-// mutated the claim. Remove it with NodeClaimBoundDeprecated.
-func migrateDeprecatedStatus(nc *nebulav1alpha1.NodeClaim) bool {
+// migrateDeprecatedStatus rewrites what a claim written before a rename still carries: the
+// phase (see CurrentPhase), and ProvisionedAt copied into AllocatedAt. A Terminated claim is
+// split by its Pod, which alone knows whether Nebula reclaimed the instance. ProvisionedAt is kept
+// (see its doc), so a migrated claim matches on the next pass and is written once. Returns whether
+// it mutated the claim. Remove it with the deprecated phases.
+func migrateDeprecatedStatus(nc *nebulav1alpha1.NodeClaim, pod *corev1.Pod) bool {
 	changed := false
-	if nc.Status.Phase == nebulav1alpha1.NodeClaimBoundDeprecated {
-		nc.Status.Phase = nebulav1alpha1.NodeClaimAllocated
+	switch {
+	case nc.Status.Phase == nebulav1alpha1.NodeClaimTerminatedDeprecated && util.Finished(pod.Status.Phase):
+		nc.Status.Phase, nc.Status.Reason, nc.Status.Message = terminalStatus(pod)
+		changed = true
+	case nc.Status.CurrentPhase() != nc.Status.Phase:
+		nc.Status.Phase = nc.Status.CurrentPhase()
 		changed = true
 	}
 	if nc.Status.ProvisionedAt != nil && nc.Status.AllocatedAt == nil {
@@ -456,14 +464,6 @@ func migrateDeprecatedStatus(nc *nebulav1alpha1.NodeClaim) bool {
 		changed = true
 	}
 	return changed
-}
-
-// wasAllocated reports whether an external instance has ever been confirmed to exist
-// for this claim — the fact the teardown backstop keys off. A Terminated claim was
-// necessarily Allocated first, so it also counts.
-func (r *NodeClaimReconciler) wasAllocated(nc *nebulav1alpha1.NodeClaim) bool {
-	return nc.Status.Phase == nebulav1alpha1.NodeClaimAllocated ||
-		nc.Status.Phase == nebulav1alpha1.NodeClaimTerminated
 }
 
 // deleteSelf deletes the claim, which triggers reconcileDelete (the backstop)
@@ -502,7 +502,7 @@ func (r *NodeClaimReconciler) patchStatus(ctx context.Context, nc *nebulav1alpha
 
 // SetupWithManager wires the controller. It watches NodeClaims and also watches
 // Pods (mapping a Pod back to the claim that references it) so that a Pod's
-// appearance promptly marks the claim Allocated and its deletion promptly triggers
+// appearance promptly marks the claim Running and its deletion promptly triggers
 // the self-delete/teardown path — rather than waiting for the grace-period
 // requeue.
 func (r *NodeClaimReconciler) SetupWithManager(mgr ctrl.Manager) error {

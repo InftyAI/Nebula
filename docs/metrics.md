@@ -92,7 +92,7 @@ What the external call cost, and how it failed.
 | `nebula_provision_duration_seconds{result}` | histogram | Latency of the `Provision` call alone. What lands here is provider-specific: AWS sweeps a region's availability zones inside the call, so a capacity shortage shows up as latency *here*; Modal builds the image inside it, so a build-cache miss does. Bucketed to 600s, the largest `ProvisionTimeout` — so `+Inf` means a call outran its own deadline. |
 | `nebula_instance_ready_duration_seconds` | histogram | The whole user-visible wait, from `CreatePod` to the first poll tick reporting `Running` — including provider-side queueing, image pull, GPU attach and up to one poll interval of detection lag. |
 | `nebula_teardown_duration_seconds` | histogram | The other end of an instance's life: from its Pod's deletion to its NodeClaim's release, so graceful termination through the virtual kubelet, the provider's `Terminate` and the backstop together. The same interval as the perf test's "NodeClaims gone" curve, measured on every teardown. Not observed for an instance that ended on its own, and skipped for a Pod gone before its claim saw it deleting, so the very fastest teardowns are under-sampled. A growing tail is a stuck finalizer. |
-| `nebula_nodeclaims{phase}` | gauge | The claims in each phase, by candidate, counted from the manager's cache at scrape time. `Allocated` claims hold an instance; series recorded before the rename call it `Bound`, so a range query across the upgrade should match `phase=~"Allocated\|Bound"`. `phase=~"Provisioning\|Allocated\|Terminating"` counts active claims, an upper bound on instances: a `Provisioning` claim may not have one yet and a `Terminating` one may have released it. A `Terminated` claim has none. Every replica exports the same counts, so aggregate across scrape targets with `max`, not `sum`. |
+| `nebula_nodeclaims{phase}` | gauge | The claims in each phase, by candidate, counted from the manager's cache at scrape time. `Running` claims hold an instance, including while their Pod is deleted; `phase=~"Pending\|Running"` counts active claims, an upper bound on instances, since a `Pending` claim may not have one yet. `Reclaimed` and `Failed` claims have none. Series recorded before the rename to these phases use `Provisioning`, `Allocated` (earlier `Bound`), `Terminating` and `Terminated`, so a range query across the upgrade must match both sets. Every replica exports the same counts, so aggregate across scrape targets with `max`, not `sum`. |
 | `nebula_nodeclaim_accelerators{phase}` | gauge | The GPUs those claims ask for, on the same labels: claims times `accelerator_count`, as a value so it can be summed (`sum by (accelerator)` is the GPU count by type). CPU-only claims export none. |
 
 `nebula_provision_failures_total` deliberately overlaps
@@ -212,7 +212,7 @@ per-claim rollup of them, and "what did this one instance cost" is a `kubectl ge
 query:
 
 ```
-NAME               PROVIDER   ACCELERATOR   PRICE/HR   EST_COST       PHASE
+NAME               PROVIDER   ACCELERATOR   PRICE/HR   EST_COST       STATUS
 nc-train-0         modal      H100:8        23.7000    148.12500000   Allocated
 ```
 
@@ -246,31 +246,18 @@ reprice a running instance. These are hand-maintained list prices: no committed-
 no private pricing, no gap between a Spot quote and the actual charge. Reconcile against the
 provider's billing export before anyone gets invoiced.
 
-**Which claims are charged.** Only `Allocated` and `Terminating` hold an instance (see
-`NodeClaimPhase`), so only they accrue; a `Terminated` claim's `EST_COST` is its frozen final total.
-`Provisioning` is excluded, undercounting by about one poll interval per instance.
+**Which claims are charged.** Only `Running` holds an instance (see `NodeClaimPhase`), so only it
+accrues, including while its Pod is being deleted. A `Reclaimed` or `Failed` claim's `EST_COST` is
+its frozen final total. `Pending` is excluded, undercounting by about one poll interval per instance.
 
-`Terminating` bills only to *continue* a window that was already open, which `status.lastAccruedAt`
-records — it is opened, together with `status.allocatedAt`, the instant a claim is first seen holding
-a chargeable instance. Deleting a Pod promotes its claim straight from `Provisioning` to `Terminating`,
-so without that check the teardown of an instance that never existed would be charged at the full GPU
-rate.
+The window opens, together with `status.allocatedAt`, the instant a claim becomes `Running`. A
+deleting Pod never moves a `Pending` claim to `Running`, so the teardown of an instance that was
+never seen allocated is not charged.
 
-An instance that ends on its own — a preemption, a crashed sandbox — reaches `Terminated` without
-passing through `Terminating`, and the loop will not touch it again. Teardown books the time since
-its last checkpoint anyway, under `phase="Terminated"`, capped at one accrual interval: the claim
-then waits in that phase until its Pod is deleted, and charging the wait would bill idle hours at GPU
-rates. So that series is a real one, accurate to ±1 interval, and it separates spend that ended by
-itself from spend we ended.
-
-`Terminating` still bills until teardown finishes, which is what makes the `phase` label worth
-having:
-
-```promql
-# Dollars burned on instances whose workload was already gone. Rising steadily means the
-# teardown backstop is stuck.
-sum(increase(nebula_cost_usd_total{phase="Terminating"}[1d]))
-```
+An instance that ends on its own — a preemption, a crashed sandbox — reaches `Failed`, and the loop
+will not touch it again. Teardown books the time since its last checkpoint anyway, capped at one
+accrual interval: the claim then waits until its Pod is deleted, and charging the wait would bill
+idle hours at GPU rates. `Reclaimed` is capped the same way.
 
 A claim with no usable price (no `Pricer`, or no catalog row) accrues **nothing**, never `0` — a
 zero would be summed and averaged as a real "this costs nothing". Fleet totals therefore
@@ -328,7 +315,7 @@ Three things follow from pinning them there rather than reading the Pod at accru
 
 - **Spend cannot be re-attributed.** Relabelling a Pod does not move dollars already reported
   under another tenant, exactly as a catalog edit cannot reprice a running instance.
-- **The last window is attributable.** A `Terminating` claim's Pod is often already gone, and that
+- **The last window is attributable.** A deleting claim's Pod is often already gone, and that
   window is [booked at teardown](#cost) — from `status`, which is still there.
 - **The breakdown is auditable per claim.** `kubectl get nodeclaim -o yaml` shows who a given
   instance was charged to, which no aggregate metric can answer.
@@ -513,7 +500,7 @@ knowing before trusting a dashboard.
   line agreeing with it. `EST_COST` also lags live spend by up to one interval while a claim is
   running — a freshness limit, not an error, since a window not charged now is charged in full next
   tick.
-- **The last window of a self-terminated instance is capped, not measured.** A `Terminated` claim's
+- **The last window of a self-terminated instance is capped, not measured.** A `Failed` claim's
   anchor froze when the instance died, and nothing since distinguishes "died 30 seconds ago" from
   "died while the manager was down three hours ago", so teardown charges one interval either way
   (see [Cost](#cost)). The cap is the safe direction — it cannot bill idle hours — but a preemption
@@ -524,7 +511,7 @@ knowing before trusting a dashboard.
   anchor to fall back on, so a process that dies in between charges it nowhere. Exactly-once in the
   direction that matters — it cannot double-charge — but it can drop one partial window per
   unlucky teardown.
-- **Cost is a list price, and misses two windows** — `Provisioning` claims, and any claim the
+- **Cost is a list price, and misses two windows** — `Pending` claims, and any claim the
   provider cannot price. See [Cost](#cost); reconcile against the billing export before
   invoicing anyone.
 - **Attribution is only as good as the Pod's labels, and is frozen.** A Pod that was missing its

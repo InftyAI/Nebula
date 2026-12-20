@@ -8,11 +8,11 @@ import { age, duration, price, usd } from "../format";
 import { IconSearch } from "../icons";
 import { YamlView } from "../YamlDrawer";
 import { Select } from "../Select";
-import type { Instance, WaitingPod } from "../types";
+import { ended, type Instance, type WaitingPod } from "../types";
 
 // Waiting comes first because it is the first step of an instance's life: a Pod still gated, with
 // no provider chosen and so no NodeClaim yet.
-const PHASES = ["Waiting", "Provisioning", "Allocated", "Terminating", "Terminated"];
+const PHASES = ["Waiting", "Provisioning", "Allocated", "Terminating", "Reclaimed", "Failed"];
 
 type Row =
   | { key: string; phase: "Waiting"; namespace: string; pod: string; pool: string; accelerator: string; since: string; waiting: WaitingPod }
@@ -141,14 +141,14 @@ export function Instances() {
   const secondsSince = (t?: string) => (t ? (now - Date.parse(t)) / 1000 : -1);
   // A waiting Pod has no provider yet, so a provider filter hides it.
   const all: Row[] = [...(provider ? [] : state.waiting.map(fromWaiting)), ...state.instances.filter((i) => !provider || i.provider === provider).map(fromClaim)];
-  const inPhase = (r: Row, p: string) => (p === "all" ? true : p === "live" ? r.phase !== "Terminated" : r.phase === p);
+  const inPhase = (r: Row, p: string) => (p === "all" ? true : p === "live" ? !ended(r.phase) : p === "ended" ? ended(r.phase) : r.phase === p);
   const count = (p: string) => all.filter((r) => inPhase(r, p)).length;
   const needle = q.trim().toLowerCase();
   const open = all.find((r) => r.key === openKey);
   // The phases' colours across the app: Waiting a series hue (it is a phase, not a problem), the rest
   // their status.
   const phaseDot: Record<string, string> = {
-    Waiting: slot(6), Provisioning: "var(--accent)", Allocated: "var(--good)", Terminating: "var(--text-3)", Terminated: "var(--border-strong)",
+    Waiting: slot(6), Provisioning: "var(--accent)", Allocated: "var(--good)", Terminating: "var(--text-3)", Reclaimed: "var(--border-strong)", Failed: "var(--critical)",
   };
   const rows = all.filter((r) => inPhase(r, phase) &&
     (!needle || `${r.namespace}/${r.pod} ${"claim" in r ? `${r.claim.name} ${r.claim.instanceID}` : ""}`.toLowerCase().includes(needle)));
@@ -159,7 +159,7 @@ export function Instances() {
       <PageHeader title="Instances" meta={[
         `${count("live")} live`,
         count("Waiting") > 0 && `${count("Waiting")} waiting`,
-        `${count("Terminated")} terminated`,
+        `${count("ended")} ended`,
       ]}>
         <label className="search">
           <IconSearch size={14} />

@@ -119,8 +119,8 @@ const (
 // They are public rather than private to pkg/vnode because they are a CONTRACT
 // between packages. The Pod phase is lossy — provisioning and booting both surface as
 // PodPending — so the reason is the only thing separating "no instance yet" from "an
-// instance exists and is coming up", and the NodeClaim controller keys its teardown
-// guard off exactly that (see desiredPhase). A rename on the writing side that the
+// instance exists and is coming up", and the NodeClaim controller keys its phase
+// guard off exactly that (see desiredStatus). A rename on the writing side that the
 // reader missed would still compile, still pass tests, and silently leak paid
 // instances. They are also user-facing (operators match status.reason in jsonpath and
 // alerts), so the whole set lives here — not just the values with in-tree readers.

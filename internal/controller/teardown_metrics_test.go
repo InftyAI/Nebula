@@ -47,14 +47,15 @@ func TestMarkPhase_RecordsWhenTeardownBegan(t *testing.T) {
 	pod.DeletionTimestamp = &deadline
 	pod.DeletionGracePeriodSeconds = ptr.To[int64](30)
 	nc := newClaim("c1", "p1", "default", "uid-1", "fake")
-	nc.Status.Phase = nebulav1alpha1.NodeClaimAllocated
+	nc.Status.Phase = nebulav1alpha1.NodeClaimRunning
 	r, c := newClaimReconciler(t, []client.Object{pod, nc})
 
 	reconcileClaim(t, r, "c1")
 	got := getClaim(t, c, "c1")
-	if got.Status.Phase != nebulav1alpha1.NodeClaimTerminating || got.Status.TerminatingAt == nil ||
-		!got.Status.TerminatingAt.Equal(&deleted) {
-		t.Fatalf("phase %q, terminatingAt %v; want Terminating since %v", got.Status.Phase, got.Status.TerminatingAt, deleted)
+	if got.Status.Phase != nebulav1alpha1.NodeClaimRunning || got.Status.Reason != nebulav1alpha1.NodeClaimReasonTerminating ||
+		got.Status.TerminatingAt == nil || !got.Status.TerminatingAt.Equal(&deleted) {
+		t.Fatalf("phase %q, reason %q, terminatingAt %v; want Running, Terminating since %v",
+			got.Status.Phase, got.Status.Reason, got.Status.TerminatingAt, deleted)
 	}
 
 	earlier := metav1.NewTime(deleted.Add(-time.Hour))

@@ -145,11 +145,11 @@ func TestPool_PlacedCountsBoundClaims(t *testing.T) {
 	// (ignored); 1 pending on modal for this pool (ignored — not Allocated).
 	r, c := newPoolReconciler(t, []string{"modal", "runpod"},
 		pool,
-		poolClaim("a", "gpu", "modal", nebulav1alpha1.NodeClaimAllocated),
-		poolClaim("b", "gpu", "modal", nebulav1alpha1.NodeClaimAllocated),
-		poolClaim("c", "gpu", "runpod", nebulav1alpha1.NodeClaimAllocated),
-		poolClaim("x", "otherpool", "modal", nebulav1alpha1.NodeClaimAllocated),
-		poolClaim("pend", "gpu", "modal", nebulav1alpha1.NodeClaimProvisioning),
+		poolClaim("a", "gpu", "modal", nebulav1alpha1.NodeClaimRunning),
+		poolClaim("b", "gpu", "modal", nebulav1alpha1.NodeClaimRunning),
+		poolClaim("c", "gpu", "runpod", nebulav1alpha1.NodeClaimRunning),
+		poolClaim("x", "otherpool", "modal", nebulav1alpha1.NodeClaimRunning),
+		poolClaim("pend", "gpu", "modal", nebulav1alpha1.NodeClaimPending),
 	)
 
 	reconcilePool(t, r, "gpu")
@@ -171,7 +171,7 @@ func TestPool_PlacedNilWhenNothingRunning(t *testing.T) {
 		nebulav1alpha1.ProviderSpec{Name: "modal"})
 	r, c := newPoolReconciler(t, []string{"modal"},
 		pool,
-		poolClaim("pend", "gpu", "modal", nebulav1alpha1.NodeClaimProvisioning),
+		poolClaim("pend", "gpu", "modal", nebulav1alpha1.NodeClaimPending),
 	)
 
 	reconcilePool(t, r, "gpu")

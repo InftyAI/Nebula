@@ -7,6 +7,7 @@ import { Card, DataTable, Empty, PageHeader, PhaseBadge, ProviderName, Segmented
 import { age, burn, price, usd } from "../format";
 import { IconAlert, IconCheck, IconChevron } from "../icons";
 import { useTheme } from "../theme";
+import { ended } from "../types";
 
 // The Overview: what runs, what is wrong, and the last day of cost and placements. Everything
 // else over time is on Metrics.
@@ -74,7 +75,7 @@ export function Overview() {
   // Ranked by what each has cost since it started, not by its rate: the question is where the
   // money went, and a cheap instance running for a day can outspend a pricey new one.
   const top = state.instances
-    .filter((i) => i.phase !== "Terminated" && i.costTracked)
+    .filter((i) => !ended(i.phase) && i.costTracked)
     .sort((a, b) => b.estimatedCostUSD - a.estimatedCostUSD)
     .slice(0, TOP);
 

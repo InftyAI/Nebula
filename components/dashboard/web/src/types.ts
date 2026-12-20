@@ -74,6 +74,7 @@ export interface Instance {
   capacityType: string;
   accelerator: string;
   pool: string;
+  // The claim's STATUS word: Provisioning, Allocated or Terminating while live, Reclaimed or Failed once ended.
   phase: string;
   instanceID: string;
   // null is unpriced, never free.
@@ -162,3 +163,6 @@ export interface Snapshot {
   clusters: Cluster[];
   waiting: WaitingPod[];
 }
+
+// ended is a claim whose instance is gone: history, never counted as live.
+export const ended = (phase: string) => phase === "Reclaimed" || phase === "Failed";

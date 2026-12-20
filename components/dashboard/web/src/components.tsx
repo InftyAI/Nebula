@@ -41,7 +41,8 @@ const PHASE_TONES: Record<string, Tone> = {
   Allocated: "good",
   // Winding down, not in progress: grey, as the phase bars draw it.
   Terminating: "neutral",
-  Terminated: "neutral",
+  Reclaimed: "neutral",
+  Failed: "critical",
 };
 
 export const PhaseBadge = ({ phase }: { phase: string }) => <Status tone={PHASE_TONES[phase] ?? "neutral"}>{phase}</Status>;
