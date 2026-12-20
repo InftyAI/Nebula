@@ -92,7 +92,7 @@ What the external call cost, and how it failed.
 | `nebula_provision_duration_seconds{result}` | histogram | Latency of the `Provision` call alone. What lands here is provider-specific: AWS sweeps a region's availability zones inside the call, so a capacity shortage shows up as latency *here*; Modal builds the image inside it, so a build-cache miss does. Bucketed to 600s, the largest `ProvisionTimeout` — so `+Inf` means a call outran its own deadline. |
 | `nebula_instance_ready_duration_seconds` | histogram | The whole user-visible wait, from `CreatePod` to the first poll tick reporting `Running` — including provider-side queueing, image pull, GPU attach and up to one poll interval of detection lag. |
 | `nebula_teardown_duration_seconds` | histogram | The other end of an instance's life: from its Pod's deletion to its NodeClaim's release, so graceful termination through the virtual kubelet, the provider's `Terminate` and the backstop together. The same interval as the perf test's "NodeClaims gone" curve, measured on every teardown. Not observed for an instance that ended on its own, and skipped for a Pod gone before its claim saw it deleting, so the very fastest teardowns are under-sampled. A growing tail is a stuck finalizer. |
-| `nebula_nodeclaims{phase}` | gauge | The claims in each phase, by candidate, counted from the manager's cache at scrape time. `Running` claims hold an instance, including while their Pod is deleted; `phase=~"Pending\|Running"` counts active claims, an upper bound on instances, since a `Pending` claim may not have one yet. `Reclaimed` and `Failed` claims have none. Series recorded before the rename to these phases use `Provisioning`, `Allocated` (earlier `Bound`), `Terminating` and `Terminated`, so a range query across the upgrade must match both sets. Every replica exports the same counts, so aggregate across scrape targets with `max`, not `sum`. |
+| `nebula_nodeclaims{phase}` | gauge | The claims in each phase, by candidate, counted from the manager's cache at scrape time. `Running` claims hold an instance, including while their Pod is deleted; `phase=~"Pending\|Running"` counts active claims, an upper bound on instances, since a `Pending` claim may not have one yet. `Reclaimed` and `Failed` claims have none. Series recorded before the rename to these phases use `Provisioning`, `Allocated` (earlier `Bound`), `Terminating` and `Terminated`. Every replica exports the same counts, so aggregate across scrape targets with `max`, not `sum`. |
 | `nebula_nodeclaim_accelerators{phase}` | gauge | The GPUs those claims ask for, on the same labels: claims times `accelerator_count`, as a value so it can be summed (`sum by (accelerator)` is the GPU count by type). CPU-only claims export none. |
 
 `nebula_provision_failures_total` deliberately overlaps
@@ -159,7 +159,7 @@ What the fleet has actually spent.
 
 | Metric | Type | What it answers |
 | --- | --- | --- |
-| `nebula_cost_usd_total{phase,...}` | counter | Dollars the fleet has run up, added one accrual window at a time. Also carries whatever `--cost-labels` names (see [Attribution](#attribution)). |
+| `nebula_cost_usd_total` | counter | Dollars the fleet has run up, added one accrual window at a time. Also carries whatever `--cost-labels` names (see [Attribution](#attribution)). |
 
 ```promql
 # Dollars spent yesterday, by provider.
@@ -175,7 +175,8 @@ sum(rate(nebula_cost_usd_total[30m])) * 3600
 ```
 
 **Per shape, not per instance.** One series per candidate — the labels in [Label
-semantics](#label-semantics), plus `phase` — with no claim identity on it. That is what makes the
+semantics](#label-semantics) — with no claim identity on it, and no phase: a dollar is the same
+dollar whatever state the claim was in. That is what makes the
 metric *billable* rather than merely observable: `increase(...[w])` is a pure function of the
 window `w`, so a billing service replaying an old window re-derives the same dollars and can
 upsert them idempotently. A per-claim counter would give up exactly that — differencing a
@@ -186,9 +187,8 @@ lives on the claim instead (below).
 Sharing series across claims narrows that problem rather than removing it, because `increase()`
 still needs a sample from *before* the charge and a series' first sample has none. Counter series are
 also **process-local**: a redeploy or a leader handoff starts the new process with none of them. So
-`markPhase` publishes every priced, anchored claim's label set at `0` under all three billing phases
-— a baseline for the first window any of them will book — on **every** reconcile pass rather than
-once at startup.
+`markPhase` publishes every priced, anchored claim's label set at `0` — a baseline for the first
+window it will book — on **every** reconcile pass rather than once at startup.
 
 Being level-triggered is what makes one seeding point cover two problems that look separate. A claim
 born mid-process, carrying a shape or a tenant seen for the first time, is baselined the moment it
@@ -292,7 +292,7 @@ Rejected at startup: a key Kubernetes would not accept, one whose derived name P
 (anything starting with a digit — a bare `2team`, or a domain like `4paradigm.com/org-id`; use an
 unqualified Pod label there), the same key twice, two keys folding to the same name (`org-id` and
 `org.id` still meet), and a bare key that shadows a label the metric already carries (`provider`,
-`region`, `phase`, …). Every one of those fails the process at boot instead of silently reporting
+`region`, …). Every one of those fails the process at boot instead of silently reporting
 every tenant as `none`.
 
 Two names nothing rejects but you should still avoid: **`job` and `instance`**. Prometheus attaches
@@ -529,8 +529,7 @@ knowing before trusting a dashboard.
   values onto a counter that never releases a series, and nothing caps it: a bad label choice grows
   manager memory and the scrape payload until a restart. The 5000-series warning is a smoke alarm,
   not a limit — see [Attribution](#attribution) for why it does not enforce, and alert on
-  `count(nebula_cost_usd_total)`. Budget three series per distinct label set, not one: the baselines
-  above are seeded for all three billing phases, and a claim only ever spends under two of them.
+  `count(nebula_cost_usd_total)`. Budget one series per distinct label set.
 - **`instance_ready_duration` under-samples slow boots.** The start timestamp lives only in
   the virtual node's in-memory tracking map, so a provision still in flight when the
   manager restarts is re-adopted without one and is never observed. A missing sample beats

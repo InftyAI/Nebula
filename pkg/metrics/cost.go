@@ -49,7 +49,7 @@ func newCostTotal(podKeys []string) *prometheus.CounterVec {
 			Name: "nebula_cost_usd_total",
 			Help: "Cumulative USD billed by external instances, added window by window as it accrues.",
 		},
-		withExtra(append([]string{"phase"}, metricNames(podKeys)...)...),
+		withExtra(metricNames(podKeys)...),
 	)
 }
 
@@ -92,7 +92,7 @@ func configureCost(podKeys []string) {
 // Call it only AFTER the window has been persisted: a counter has no idempotency key, so a
 // window added twice is charged twice. Nothing is lost by waiting, because a failed write leaves
 // the anchor in place and the next tick re-derives the same window.
-func RecordWindow(l Labels, phase string, attribution map[string]string, usd float64) {
+func RecordWindow(l Labels, attribution map[string]string, usd float64) {
 	// A zero window is the ordinary case for a claim whose anchor was just opened, and a
 	// negative one would panic. Neither is worth a series.
 	//
@@ -103,13 +103,13 @@ func RecordWindow(l Labels, phase string, attribution map[string]string, usd flo
 	if usd <= 0 || math.IsNaN(usd) || math.IsInf(usd, 0) {
 		return
 	}
-	values := l.values(append([]string{phase}, attributionValues(attribution)...)...)
+	values := l.values(attributionValues(attribution)...)
 	noteSeries(values)
 	CostTotal.WithLabelValues(values...).Add(usd)
 }
 
-// TouchSeries publishes one claim's label set as a zero-valued series under each of phases, so the
-// first charge booked there has an earlier sample to be differenced against.
+// TouchSeries publishes one claim's label set as a zero-valued series, so the first charge booked
+// there has an earlier sample to be differenced against.
 //
 // increase() recovers a RISE between two samples, so a series whose very first sample already holds
 // money reads as no rise at all: those dollars are in the counter's absolute value but not in any
@@ -125,10 +125,8 @@ func RecordWindow(l Labels, phase string, attribution map[string]string, usd flo
 // charging, on every pass rather than once at startup — see controller.seedClaimBaseline, the one
 // caller. A scrape still has to land between the baseline and the first charge, which is what keeps
 // this a mitigation rather than a fix; see docs/metrics.md.
-func TouchSeries(l Labels, attribution map[string]string, phases ...string) {
-	for _, phase := range phases {
-		values := l.values(append([]string{phase}, attributionValues(attribution)...)...)
-		noteSeries(values)
-		CostTotal.WithLabelValues(values...).Add(0)
-	}
+func TouchSeries(l Labels, attribution map[string]string) {
+	values := l.values(attributionValues(attribution)...)
+	noteSeries(values)
+	CostTotal.WithLabelValues(values...).Add(0)
 }

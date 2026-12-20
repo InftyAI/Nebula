@@ -561,7 +561,7 @@ func TestCostAccrual_BooksAgainstTheCandidate(t *testing.T) {
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="Spot",phase="Running",provider="modal",region="us-east-1"} 10
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="Spot",provider="modal",region="us-east-1"} 10
 `
 	if err := testutil.CollectAndCompare(metrics.CostTotal, strings.NewReader(want)); err != nil {
 		t.Fatal(err)
@@ -641,7 +641,7 @@ func TestCostAccrual_BooksAttribution(t *testing.T) {
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",example_com_org_id="acme",phase="Running",provider="modal",region="none"} 10
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",example_com_org_id="acme",provider="modal",region="none"} 10
 `
 	if err := testutil.CollectAndCompare(metrics.CostTotal, strings.NewReader(want)); err != nil {
 		t.Fatal(err)
@@ -727,9 +727,7 @@ func TestMarkPhase_StampsAttributionThatIsThenBooked(t *testing.T) {
 	wantSeries := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Failed",provider="fake",region="us-east-1"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Reclaimed",provider="fake",region="us-east-1"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",phase="Running",provider="fake",region="us-east-1"} 10
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",example_com_org_id="acme",provider="fake",region="us-east-1"} 10
 `
 	if err := testutil.CollectAndCompare(metrics.CostTotal, strings.NewReader(wantSeries)); err != nil {
 		t.Fatal(err)
@@ -799,9 +797,7 @@ func TestMarkPhase_SeedsBaseline(t *testing.T) {
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Failed",provider="fake",region="us-east-1"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Reclaimed",provider="fake",region="us-east-1"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",phase="Running",provider="fake",region="us-east-1"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="OnDemand",provider="fake",region="us-east-1"} 0
 `
 	if err := testutil.CollectAndCompare(metrics.CostTotal, strings.NewReader(want)); err != nil {
 		t.Fatal(err)
@@ -848,7 +844,7 @@ func TestSeedClaimBaseline(t *testing.T) {
 		seedClaimBaseline(nc)
 	}
 
-	// Three shapes, three phases each. The two claims sharing H100:1 collapse onto one set of series
+	// Three shapes, one series each. The two claims sharing H100:1 collapse onto one series
 	// — a baseline is per SERIES, not per claim — while L4 and T4 are absent entirely: no window can
 	// ever be booked for a claim with no anchor or no price, so a baseline would be an empty promise.
 	//
@@ -857,15 +853,9 @@ func TestSeedClaimBaseline(t *testing.T) {
 	want := `
 # HELP nebula_cost_usd_total Cumulative USD billed by external instances, added window by window as it accrues.
 # TYPE nebula_cost_usd_total counter
-nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Failed",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Reclaimed",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",phase="Running",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Failed",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Reclaimed",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",phase="Running",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Failed",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Reclaimed",provider="modal",region="none"} 0
-nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",phase="Running",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="A100",accelerator_count="2",capacity_type="none",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="H100",accelerator_count="1",capacity_type="none",provider="modal",region="none"} 0
+nebula_cost_usd_total{accelerator="none",accelerator_count="none",capacity_type="none",provider="modal",region="none"} 0
 `
 	if err := testutil.CollectAndCompare(metrics.CostTotal, strings.NewReader(want)); err != nil {
 		t.Fatal(err)

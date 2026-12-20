@@ -209,7 +209,7 @@ func (a *CostAccrual) accrue(ctx context.Context, nc *nebulav1alpha1.NodeClaim) 
 	// Booked only now that the window is durable — see metrics.RecordWindow. Re-reading the
 	// field instead of using total charges the counter the same ROUNDED dollars the ledger took,
 	// so the two reconcile exactly rather than drifting a fraction of a cent per tick.
-	metrics.RecordWindow(claimLabels(nc), string(nc.Status.CurrentPhase()), nc.Status.CostLabels, costSoFar(nc)-prev)
+	metrics.RecordWindow(claimLabels(nc), nc.Status.CostLabels, costSoFar(nc)-prev)
 	return nil
 }
 
@@ -230,15 +230,6 @@ func billingRate(nc *nebulav1alpha1.NodeClaim) (float64, bool) {
 		return 0, false
 	}
 	return parsePrice(nc)
-}
-
-// billingPhases is every phase a window can be booked under: Running, which billingRate admits,
-// plus the two final phases for the last window settleFinalCost closes. seedClaimBaseline
-// publishes all three up front: which final phase a claim will end in is not knowable in advance.
-var billingPhases = []string{
-	string(nebulav1alpha1.NodeClaimRunning),
-	string(nebulav1alpha1.NodeClaimReclaimed),
-	string(nebulav1alpha1.NodeClaimFailed),
 }
 
 // parsePrice is billingRate without the phase gate: whether an instance of this shape costs money,
@@ -308,10 +299,9 @@ func stampAccrualStart(nc *nebulav1alpha1.NodeClaim) bool {
 	return true
 }
 
-// seedClaimBaseline publishes a zero-valued series for each phase this claim could ever book a
-// window under, so the first charge has an earlier sample to be differenced against — without one,
-// those dollars are in the counter but in no increase() query, which is what a billing consumer
-// runs (see metrics.TouchSeries).
+// seedClaimBaseline publishes a zero-valued series for this claim's labels, so the first charge
+// has an earlier sample to be differenced against — without one, those dollars are in the counter
+// but in no increase() query, which is what a billing consumer runs (see metrics.TouchSeries).
 //
 // LEVEL-TRIGGERED on purpose, which is why one call site covers two problems that look separate.
 // A claim born mid-process is seeded when it first becomes chargeable; and because counter series
@@ -330,7 +320,7 @@ func seedClaimBaseline(nc *nebulav1alpha1.NodeClaim) {
 	if _, ok := parsePrice(nc); !ok || nc.Status.LastAccruedAt == nil {
 		return
 	}
-	metrics.TouchSeries(claimLabels(nc), nc.Status.CostLabels, billingPhases...)
+	metrics.TouchSeries(claimLabels(nc), nc.Status.CostLabels)
 }
 
 // settleFinalCost books the window still open at teardown and logs what the instance cost over its
@@ -359,7 +349,7 @@ func settleFinalCost(ctx context.Context, nc *nebulav1alpha1.NodeClaim) {
 	}
 	// Zero for a claim that was never priced or never anchored, which RecordWindow drops rather
 	// than minting a series for.
-	metrics.RecordWindow(claimLabels(nc), string(nc.Status.CurrentPhase()), nc.Status.CostLabels, final)
+	metrics.RecordWindow(claimLabels(nc), nc.Status.CostLabels, final)
 	logf.FromContext(ctx).Info("claim finalized", "phase", nc.Status.CurrentPhase(),
 		"totalTimeCostUSD", formatCost(costSoFar(nc)+final))
 }
