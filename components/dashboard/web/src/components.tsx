@@ -36,16 +36,16 @@ export const ToneIcon = ({ tone, size = 16 }: { tone: Tone; size?: number }) => 
   );
 };
 
-const PHASE_TONES: Record<string, Tone> = {
+const STATUS_TONES: Record<string, Tone> = {
   Provisioning: "progress",
   Allocated: "good",
-  // Winding down, not in progress: grey, as the phase bars draw it.
+  // Winding down, not in progress: grey, as the status bars draw it.
   Terminating: "neutral",
   Reclaimed: "neutral",
   Failed: "critical",
 };
 
-export const PhaseBadge = ({ phase }: { phase: string }) => <Status tone={PHASE_TONES[phase] ?? "neutral"}>{phase}</Status>;
+export const StatusBadge = ({ status }: { status: string }) => <Status tone={STATUS_TONES[status] ?? "neutral"}>{status}</Status>;
 
 // Tag names an entity with its colour on the swatch beside it, never on the text.
 export function Tag({ name, colorKey }: { name: string; colorKey?: string }) {
@@ -405,7 +405,7 @@ export function KV({ items }: { items: [string, ReactNode][] }) {
 
 // Tabs are a row of exclusive views with an underline on the chosen one; a count follows each
 // label, and a tab with nothing in it is dimmed rather than hidden, so the set never shifts.
-// dot is an option's status colour (a phase's).
+// dot is an option's status colour (a status's).
 export function Tabs<T extends string>({ options, value, onChange }: {
   options: { value: T; label: ReactNode; n?: number; dot?: string }[]; value: T; onChange: (v: T) => void;
 }) {

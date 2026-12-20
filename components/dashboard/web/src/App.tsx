@@ -80,7 +80,7 @@ export function App() {
     { to: "/metrics", label: "Metrics", icon: <IconMetrics /> },
   ];
   const resources: NavItem[] = [
-    // Waiting Pods are the first phase of an instance, so they count here and turn the badge amber.
+    // Waiting Pods are the first step of an instance, so they count here and turn the badge amber.
     { to: "/instances", label: "Instances", icon: <IconInstances />, count: o && o.instances + o.waiting, alert: (o?.waiting ?? 0) > 0 },
     { to: "/pools", label: "Pools", icon: <IconPools />, count: o?.pools, alert: !!o && o.poolsReady < o.pools },
     { to: "/providers", label: "Providers", icon: <IconProviders />, count: o?.providers, alert: !!o && o.providersReady < o.providers },
@@ -138,7 +138,7 @@ export function App() {
           <Route path="/pools" element={<Pools />} />
           <Route path="/providers" element={<Providers />} />
           <Route path="/clusters" element={<Clusters />} />
-          <Route path="/waiting" element={<Navigate to="/instances?phase=Waiting" replace />} />
+          <Route path="/waiting" element={<Navigate to="/instances?status=Waiting" replace />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>

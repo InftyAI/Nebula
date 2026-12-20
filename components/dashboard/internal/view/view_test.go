@@ -55,8 +55,8 @@ func TestBuildCountsOnlyWhatAccrues(t *testing.T) {
 	}}
 	s := Build(time.Unix(2000, 0), in)
 	o := s.Overview
-	if o.Instances != 4 || o.ByPhase["Failed"] != 0 || o.ByPhase["Allocated"] != 2 || o.ByPhase["Terminating"] != 1 {
-		t.Errorf("instances = %d, byPhase = %v", o.Instances, o.ByPhase)
+	if o.Instances != 4 || o.ByStatus["Failed"] != 0 || o.ByStatus["Allocated"] != 2 || o.ByStatus["Terminating"] != 1 {
+		t.Errorf("instances = %d, byPhase = %v", o.Instances, o.ByStatus)
 	}
 	if o.BurnUSDPerHour != 100 {
 		t.Errorf("burn = %v, want 100", o.BurnUSDPerHour)
@@ -154,8 +154,8 @@ func TestBuildReadsADeprecatedBoundClaimAsAllocated(t *testing.T) {
 	old := claim("a", "aws", "us-east-1", "H100:1", "gpu", nebulav1alpha1.NodeClaimBoundDeprecated, "4", "")
 	old.Status.ProvisionedAt = &at
 	s := Build(time.Unix(2000, 0), Inputs{Claims: []nebulav1alpha1.NodeClaim{old}})
-	if s.Overview.ByPhase["Allocated"] != 1 || s.Overview.BurnUSDPerHour != 4 {
-		t.Errorf("byPhase = %v, burn = %v", s.Overview.ByPhase, s.Overview.BurnUSDPerHour)
+	if s.Overview.ByStatus["Allocated"] != 1 || s.Overview.BurnUSDPerHour != 4 {
+		t.Errorf("byPhase = %v, burn = %v", s.Overview.ByStatus, s.Overview.BurnUSDPerHour)
 	}
 	if got := s.Instances[0].AllocatedAt; got == nil || !got.Equal(at.Time) {
 		t.Errorf("allocatedAt = %v, want %v", got, at.Time)

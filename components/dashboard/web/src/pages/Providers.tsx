@@ -16,7 +16,7 @@ function NodeStatus({ p }: { p: Provider }) {
   return p.nodeReady ? <Status tone="good">Ready</Status> : <Status tone="warning">NotReady</Status>;
 }
 
-const PHASE_COLOR: Record<string, string> = { Allocated: "var(--good)", Provisioning: "var(--accent)", Terminating: "var(--text-3)" };
+const STATUS_COLOR: Record<string, string> = { Allocated: "var(--good)", Provisioning: "var(--accent)", Terminating: "var(--text-3)" };
 
 // An offering row: one instance shape, with its Spot and OnDemand price side by side, since the
 // catalog lists them as two entries and a reader compares them.
@@ -82,8 +82,8 @@ function ProviderSheet({ p, onClose }: { p: Provider; onClose: () => void }) {
           { label: "Offerings", value: <>{offered}<span className="of">/{p.offerings.length}</span></> },
         ]} />
         <section className="ssec">
-          <h4 className="ssec-title">Live instances by phase</h4>
-          <SegmentedBar parts={["Allocated", "Provisioning", "Terminating"].map((ph) => ({ key: ph, value: p.byPhase[ph] ?? 0, color: PHASE_COLOR[ph] }))} />
+          <h4 className="ssec-title">Live instances by status</h4>
+          <SegmentedBar parts={["Allocated", "Provisioning", "Terminating"].map((ph) => ({ key: ph, value: p.byStatus[ph] ?? 0, color: STATUS_COLOR[ph] }))} />
         </section>
         {rows.length > 0 && (
           <section className="ssec">

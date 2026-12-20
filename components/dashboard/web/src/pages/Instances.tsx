@@ -2,7 +2,7 @@ import { useSearchParams } from "react-router-dom";
 import { useCallback, useState } from "react";
 import { useLive, useNow } from "../api";
 import { useTheme } from "../theme";
-import { Card, Copyable, DataTable, Empty, PageHeader, PhaseBadge, ProviderMark, ProviderName, SheetSection, Status, Tabs } from "../components";
+import { Card, Copyable, DataTable, Empty, PageHeader, StatusBadge, ProviderMark, ProviderName, SheetSection, Status, Tabs } from "../components";
 import { Figures, Sheet } from "../Sheet";
 import { age, duration, price, usd } from "../format";
 import { IconSearch } from "../icons";
@@ -12,21 +12,21 @@ import { ended, type Instance, type WaitingPod } from "../types";
 
 // Waiting comes first because it is the first step of an instance's life: a Pod still gated, with
 // no provider chosen and so no NodeClaim yet.
-const PHASES = ["Waiting", "Provisioning", "Allocated", "Terminating", "Reclaimed", "Failed"];
+const STATUSES = ["Waiting", "Provisioning", "Allocated", "Terminating", "Reclaimed", "Failed"];
 
 type Row =
-  | { key: string; phase: "Waiting"; namespace: string; pod: string; pool: string; accelerator: string; since: string; waiting: WaitingPod }
-  | { key: string; phase: string; namespace: string; pod: string; pool: string; accelerator: string; since: string; claim: Instance };
+  | { key: string; status: "Waiting"; namespace: string; pod: string; pool: string; accelerator: string; since: string; waiting: WaitingPod }
+  | { key: string; status: string; namespace: string; pod: string; pool: string; accelerator: string; since: string; claim: Instance };
 
 function fromWaiting(w: WaitingPod): Row {
-  return { key: `waiting/${w.namespace}/${w.name}`, phase: "Waiting", namespace: w.namespace, pod: w.name, pool: w.pool,
+  return { key: `waiting/${w.namespace}/${w.name}`, status: "Waiting", namespace: w.namespace, pod: w.name, pool: w.pool,
     accelerator: w.accelerator, since: w.created, waiting: w };
 }
 
 function fromClaim(i: Instance): Row {
   // Age runs from the claim's creation, as kubectl's AGE does, so a claim stuck Provisioning shows
   // how long it has been stuck. Time since provisioning is in the detail panel.
-  return { key: i.name, phase: i.phase, namespace: i.namespace, pod: i.pod, pool: i.pool, accelerator: i.accelerator,
+  return { key: i.name, status: i.status, namespace: i.namespace, pod: i.pod, pool: i.pool, accelerator: i.accelerator,
     since: i.created, claim: i };
 }
 
@@ -44,7 +44,7 @@ function InstanceSheet({ r, onClose }: { r: Row; onClose: () => void }) {
       <div className="sheet-title">{r.pod}</div>
       <div className="sheet-sub mono">{r.namespace}</div>
       <div className="sheet-tags">
-        {claim ? <PhaseBadge phase={r.phase} /> : <Status tone="neutral">Waiting</Status>}
+        {claim ? <StatusBadge status={r.status} /> : <Status tone="neutral">Waiting</Status>}
         {claim && <span className="tag"><ProviderMark name={claim.provider} />{claim.provider}</span>}
       </div>
     </>
@@ -119,15 +119,15 @@ export function Instances() {
   const { state } = useLive();
   const now = useNow(1000);
   const { slot } = useTheme();
-  // The phase is in the URL so the Overview can link straight to the waiting Pods.
+  // The status is in the URL so the Overview can link straight to the waiting Pods.
   const [params, setParams] = useSearchParams();
   // "live" was a tab once; a link that still names it opens All.
-  const asked = params.get("phase") ?? "all";
-  const phase = asked === "live" ? "all" : asked;
-  const setPhase = (v: string) => {
+  const asked = params.get("status") ?? "all";
+  const status = asked === "live" ? "all" : asked;
+  const setStatus = (v: string) => {
     const p = new URLSearchParams(params);
-    if (v === "all") p.delete("phase");
-    else p.set("phase", v);
+    if (v === "all") p.delete("status");
+    else p.set("status", v);
     setParams(p, { replace: true });
   };
   const [provider, setProvider] = useState("");
@@ -141,16 +141,16 @@ export function Instances() {
   const secondsSince = (t?: string) => (t ? (now - Date.parse(t)) / 1000 : -1);
   // A waiting Pod has no provider yet, so a provider filter hides it.
   const all: Row[] = [...(provider ? [] : state.waiting.map(fromWaiting)), ...state.instances.filter((i) => !provider || i.provider === provider).map(fromClaim)];
-  const inPhase = (r: Row, p: string) => (p === "all" ? true : p === "live" ? !ended(r.phase) : p === "ended" ? ended(r.phase) : r.phase === p);
-  const count = (p: string) => all.filter((r) => inPhase(r, p)).length;
+  const inStatus = (r: Row, p: string) => (p === "all" ? true : p === "live" ? !ended(r.status) : p === "ended" ? ended(r.status) : r.status === p);
+  const count = (p: string) => all.filter((r) => inStatus(r, p)).length;
   const needle = q.trim().toLowerCase();
   const open = all.find((r) => r.key === openKey);
-  // The phases' colours across the app: Waiting a series hue (it is a phase, not a problem), the rest
+  // The statuses' colours across the app: Waiting a series hue (it is a step, not a problem), the rest
   // their status.
-  const phaseDot: Record<string, string> = {
+  const statusDot: Record<string, string> = {
     Waiting: slot(6), Provisioning: "var(--accent)", Allocated: "var(--good)", Terminating: "var(--text-3)", Reclaimed: "var(--border-strong)", Failed: "var(--critical)",
   };
-  const rows = all.filter((r) => inPhase(r, phase) &&
+  const rows = all.filter((r) => inStatus(r, status) &&
     (!needle || `${r.namespace}/${r.pod} ${"claim" in r ? `${r.claim.name} ${r.claim.instanceID}` : ""}`.toLowerCase().includes(needle)));
   const providers = [...new Set(state.instances.map((i) => i.provider))].sort();
 
@@ -171,19 +171,19 @@ export function Instances() {
         ]} />
       </PageHeader>
       <Card flush>
-        <Tabs value={phase} onChange={setPhase} options={[
+        <Tabs value={status} onChange={setStatus} options={[
           { value: "all", label: "All", n: count("all") },
-          ...PHASES.map((p) => ({ value: p, label: p, n: count(p), dot: phaseDot[p] })),
+          ...STATUSES.map((p) => ({ value: p, label: p, n: count(p), dot: statusDot[p] })),
         ]} />
         <DataTable
           rows={rows}
           rowKey={(r) => r.key}
           onOpen={(r) => setOpenKey(r.key)}
           selected={openKey}
-          initialSort={{ key: "phase", desc: false }}
+          initialSort={{ key: "status", desc: false }}
           pageSize={50}
-          resetKey={`${phase}|${provider}|${needle}`}
-          empty={phase === "Waiting" ? "No Pods are waiting for placement." : "No instances match these filters."}
+          resetKey={`${status}|${provider}|${needle}`}
+          empty={status === "Waiting" ? "No Pods are waiting for placement." : "No instances match these filters."}
           columns={[
             { key: "pod", label: "Pod", sort: (r) => `${r.namespace}/${r.pod}`,
               render: (r) => (
@@ -191,8 +191,8 @@ export function Instances() {
                   <span className="strong">{middle(r.pod)}</span><span className="ns">{r.namespace}</span>
                 </span>
               ) },
-            { key: "phase", label: "Phase", sort: (r) => PHASES.indexOf(r.phase) * 1e9 - secondsSince(r.since),
-              render: (r) => ("waiting" in r ? <Status tone="neutral">Waiting</Status> : <PhaseBadge phase={r.phase} />) },
+            { key: "status", label: "Status", sort: (r) => STATUSES.indexOf(r.status) * 1e9 - secondsSince(r.since),
+              render: (r) => ("waiting" in r ? <Status tone="neutral">Waiting</Status> : <StatusBadge status={r.status} />) },
             // Where and what, two facts a cell: the provider over its region, the accelerator over its
             // capacity type. Four columns would not fit beside the costs on a laptop.
             { key: "provider", label: "Provider", sort: (r) => ("claim" in r ? `${r.claim.provider}/${r.claim.region}` : ""),

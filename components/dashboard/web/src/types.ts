@@ -51,7 +51,7 @@ export interface Breakdown {
 export interface Overview {
   openCostUSDPerHour?: number;
   instances: number;
-  byPhase: Record<string, number>;
+  byStatus: Record<string, number>;
   burnUSDPerHour: number;
   estimatedUSD: number;
   unpriced: number;
@@ -75,7 +75,7 @@ export interface Instance {
   accelerator: string;
   pool: string;
   // The claim's STATUS word: Provisioning, Allocated or Terminating while live, Reclaimed or Failed once ended.
-  phase: string;
+  status: string;
   instanceID: string;
   // null is unpriced, never free.
   priceUSDPerHour: number | null;
@@ -130,7 +130,7 @@ export interface Provider {
   auth: AuthState;
   pools: string[];
   instances: number;
-  byPhase: Record<string, number>;
+  byStatus: Record<string, number>;
   burnUSDPerHour: number;
   unpriced: number;
   untracked: number;
@@ -165,4 +165,4 @@ export interface Snapshot {
 }
 
 // ended is a claim whose instance is gone: history, never counted as live.
-export const ended = (phase: string) => phase === "Reclaimed" || phase === "Failed";
+export const ended = (status: string) => status === "Reclaimed" || status === "Failed";

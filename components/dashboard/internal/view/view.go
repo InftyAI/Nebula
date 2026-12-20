@@ -73,7 +73,7 @@ type Snapshot struct {
 // NodeClaimPhase), so it is live where the Prometheus burn rate is a 30m average.
 type Overview struct {
 	Instances      int            `json:"instances"`
-	ByPhase        map[string]int `json:"byPhase"`
+	ByStatus       map[string]int `json:"byStatus"`
 	BurnUSDPerHour float64        `json:"burnUSDPerHour"`
 	// EstimatedUSD is the lifetime EST_COST of the live claims only. Final claims are left
 	// out because deleting their Pod deletes them, which would make a cumulative total fall.
@@ -111,7 +111,7 @@ type Instance struct {
 	CapacityType string `json:"capacityType"`
 	Accelerator  string `json:"accelerator"`
 	Pool         string `json:"pool"`
-	Phase        string `json:"phase"`
+	Status       string `json:"status"`
 	InstanceID   string `json:"instanceID"`
 	// PriceUSDPerHour is nil for a claim with no usable price, never 0: see the Cost section of
 	// docs/metrics.md for why an unpriced claim must not sum as free.
@@ -165,7 +165,7 @@ type Provider struct {
 	Auth           string         `json:"auth"`
 	Pools          []string       `json:"pools"`
 	Instances      int            `json:"instances"`
-	ByPhase        map[string]int `json:"byPhase"`
+	ByStatus       map[string]int `json:"byStatus"`
 	BurnUSDPerHour float64        `json:"burnUSDPerHour"`
 	Unpriced       int            `json:"unpriced"`
 	Untracked      int            `json:"untracked"`
@@ -244,7 +244,7 @@ func current(c *nebulav1alpha1.NodeClaim) *nebulav1alpha1.NodeClaim {
 func Build(now time.Time, in Inputs) Snapshot {
 	s := Snapshot{
 		GeneratedAt: now,
-		Overview:    Overview{ByPhase: map[string]int{}},
+		Overview:    Overview{ByStatus: map[string]int{}},
 		Instances:   []Instance{},
 		Pools:       []Pool{},
 		Providers:   []Provider{},
@@ -255,7 +255,7 @@ func Build(now time.Time, in Inputs) Snapshot {
 	prov := func(name string) *Provider {
 		p, ok := providers[name]
 		if !ok {
-			p = &Provider{Name: name, Auth: AuthUnknown, ByPhase: map[string]int{}, Pools: []string{}, Offerings: []Offering{}}
+			p = &Provider{Name: name, Auth: AuthUnknown, ByStatus: map[string]int{}, Pools: []string{}, Offerings: []Offering{}}
 			providers[name] = p
 		}
 		return p
@@ -301,13 +301,13 @@ func Build(now time.Time, in Inputs) Snapshot {
 		}
 		s.Overview.Unpriced += ch.unpriced
 		s.Overview.Untracked += ch.untracked
-		phase := inst.Phase
+		status := inst.Status
 		s.Overview.Instances++
-		s.Overview.ByPhase[phase]++
+		s.Overview.ByStatus[status]++
 		s.Overview.BurnUSDPerHour += ch.burn
 		p := prov(inst.Provider)
 		p.Instances++
-		p.ByPhase[phase]++
+		p.ByStatus[status]++
 		p.BurnUSDPerHour += ch.burn
 		p.Unpriced += ch.unpriced
 		p.Untracked += ch.untracked
@@ -423,7 +423,7 @@ func instance(c *nebulav1alpha1.NodeClaim) Instance {
 		CapacityType: string(c.Spec.CapacityType),
 		Accelerator:  c.Spec.Accelerator,
 		Pool:         c.Spec.PoolRef,
-		Phase:        status(c),
+		Status:       status(c),
 		InstanceID:   c.Status.InstanceID,
 		CostTracked:  costTracked(c.Spec.Provider),
 		Created:      c.CreationTimestamp.Time,

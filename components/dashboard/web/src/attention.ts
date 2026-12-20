@@ -60,12 +60,12 @@ export function attention(s: Snapshot, now: number): Issue[] {
     out.push({ key: "waiting", group: "blocked", tone: worst.sec > WAIT_CRIT_SEC ? "critical" : "warning",
       title: `${plural(ages.length, "Pod")} waiting over ${WAIT_WARN_SEC / 60}m`,
       fix: "", command: `kubectl describe pod -n ${worst.w.namespace} ${worst.w.name}`,
-      link: "/instances?phase=Waiting" });
+      link: "/instances?status=Waiting" });
   }
 
   // Only claims that bill right now (a Provisioning claim holds no instance yet), and only on a
   // provider that prices at all: a catalog row cannot price a kubernetes-provider pod.
-  const unpriced = s.instances.filter((i) => (i.phase === "Allocated" || i.phase === "Terminating") && i.costTracked && i.priceUSDPerHour === null);
+  const unpriced = s.instances.filter((i) => (i.status === "Allocated" || i.status === "Terminating") && i.costTracked && i.priceUSDPerHour === null);
   if (unpriced.length > 0) {
     const shapes = [...new Set(unpriced.map((i) => `${i.accelerator || "CPU"} on ${i.provider}${i.region ? " " + i.region : ""}`))];
     const files = [...new Set(unpriced.map((i) => `pkg/provider/catalog/data/${i.provider}.csv`))];
