@@ -325,7 +325,9 @@ It also moves `spec.nodeSelector`, except the keys that select a virtual node, i
 the `nebula.inftyai.com/node-selector` annotation: the placeholder binds to a
 virtual node, which carries no real node's labels, and the kubernetes provider
 schedules the real pod by it. The annotation is Nebula's; a Pod that sets it is
-refused.
+refused. So is a selector key from Nebula's domain other than
+`nebula.inftyai.com/provider`, which no node carries, and a selector edit while
+the Pod is gated, as only creation sets the selector aside.
 
 The toleration must be present before native scheduling starts, while the
 provider value is not known yet. That is why it is a key-only toleration from the

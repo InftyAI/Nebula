@@ -58,6 +58,9 @@ func TestSetAsideNodeSelector(t *testing.T) {
 			keep:     map[string]string{"type": "virtual-kubelet"},
 			moved:    map[string]string{"kubernetes.io/arch": "amd64"},
 		},
+		"other Nebula keys are refused": {
+			selector: map[string]string{nebulav1alpha1.AcceleratorTypeLabel: "H100"}, wantErr: nebulav1alpha1.ProviderLabel,
+		},
 		"bad key":   {selector: map[string]string{"bad key": "v"}, wantErr: "key"},
 		"bad value": {selector: map[string]string{"k": "no spaces"}, wantErr: "k="},
 	} {

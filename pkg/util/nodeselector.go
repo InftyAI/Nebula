@@ -39,7 +39,7 @@ const (
 // NamesVirtualNode reports whether a nodeSelector pair selects Nebula's virtual nodes rather
 // than a real node: the placeholder binds by it, and a real pod with it would never schedule.
 func NamesVirtualNode(key, value string) bool {
-	return strings.HasPrefix(key, nebulav1alpha1.GroupVersion.Group+"/") || key == virtualNodeRole ||
+	return key == nebulav1alpha1.ProviderLabel || key == virtualNodeRole ||
 		(key == nebulav1alpha1.ManagedByLabel && value == nebulav1alpha1.ManagedByValue) ||
 		(key == virtualNodeTypeLabel && value == virtualNodeTypeValue)
 }
@@ -55,6 +55,12 @@ func SetAsideNodeSelector(pod *corev1.Pod) error {
 		return nil
 	}
 	for k, v := range moved {
+		// No node carries these, the virtual one included, so the Pod would never schedule.
+		if strings.HasPrefix(k, nebulav1alpha1.GroupVersion.Group+"/") {
+			return fmt.Errorf("spec.nodeSelector: key %q: of Nebula's labels only %s selects a node; "+
+				"choose providers and regions with the %s and %s annotations", k,
+				nebulav1alpha1.ProviderLabel, nebulav1alpha1.ProvidersAnnotation, nebulav1alpha1.RegionsAnnotation)
+		}
 		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
 			return fmt.Errorf("spec.nodeSelector: key %q: %s", k, strings.Join(errs, "; "))
 		}
