@@ -179,6 +179,16 @@ func (v *PodCustomValidator) ValidateUpdate(_ context.Context, oldPod, newPod *c
 		return nil, fmt.Errorf("annotation %s is written by Nebula at creation: recreate the Pod "+
 			"with the spec.nodeSelector it needs", nebulav1alpha1.NodeSelectorAnnotation)
 	}
+	// The API allows adding selector keys while gated, but only CREATE sets them aside: a new key
+	// would hold the placeholder Pending forever, and one already set aside loses to the annotation.
+	if optedIn(oldPod) && hasNebulaGate(oldPod) {
+		for k, v := range newPod.Spec.NodeSelector {
+			if old, ok := oldPod.Spec.NodeSelector[k]; (!ok || old != v) && !util.NamesVirtualNode(k, v) {
+				return nil, fmt.Errorf("spec.nodeSelector %s=%s: Nebula reads the nodeSelector at creation: "+
+					"recreate the Pod with the nodeSelector it needs", k, v)
+			}
+		}
+	}
 	if optedIn(oldPod) {
 		// Teardown keys on this label: the reap that deletes a timed-out placed Pod, and so
 		// terminates its instance, skips a Pod without it (see reapTerminalPod).

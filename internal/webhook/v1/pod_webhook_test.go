@@ -422,6 +422,41 @@ func TestValidateUpdate_FreezesPlacementAnnotationsOncePlaced(t *testing.T) {
 	}
 }
 
+// Only CREATE sets the nodeSelector aside, so a gated Pod takes no new real-node keys; placement's
+// provider key, which selects the virtual node, still goes on as it releases the gate.
+func TestValidateUpdate_RefusesNodeSelectorEditsWhileGated(t *testing.T) {
+	optedIn := map[string]string{nebulav1alpha1.EnabledLabel: "true"}
+	pod := func(selector map[string]string, gates ...string) *corev1.Pod {
+		p := podWith(optedIn, "", gates...)
+		p.Spec.NodeSelector = selector
+		return p
+	}
+	gate := nebulav1alpha1.ProviderSelectionGate
+	provider := map[string]string{nebulav1alpha1.ProviderLabel: "kubernetes"}
+	cases := []struct {
+		name     string
+		old, new *corev1.Pod
+		wantErr  bool
+	}{
+		{"real-node key added", pod(nil, gate), pod(map[string]string{"example.com/class": "a"}, gate), true},
+		{"real-node key changed", pod(map[string]string{"k": "a"}, gate), pod(map[string]string{"k": "b"}, gate), true},
+		{"Nebula key added", pod(nil, gate), pod(map[string]string{nebulav1alpha1.AcceleratorTypeLabel: "H100"}, gate), true},
+		{"placement's provider key", pod(nil, gate), pod(provider), false},
+		{"unchanged key", pod(map[string]string{"k": "a"}, gate), pod(map[string]string{"k": "a"}, gate), false},
+		{"key added once released, which the API refuses anyway", pod(provider),
+			pod(map[string]string{nebulav1alpha1.ProviderLabel: "kubernetes", "k": "a"}), false},
+	}
+	v := &PodCustomValidator{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := v.ValidateUpdate(context.Background(), tc.old, tc.new)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateUpdate err = %v, want error %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestValidateUpdate_JudgesLabelTransitions(t *testing.T) {
 	optedIn := map[string]string{nebulav1alpha1.EnabledLabel: "true"}
 	sidecarPod := func(labels map[string]string) *corev1.Pod {
