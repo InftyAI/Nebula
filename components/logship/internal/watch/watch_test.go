@@ -323,6 +323,28 @@ func TestAReplacedInstanceIsForgotten(t *testing.T) {
 	})
 }
 
+// A claim deleted under a live Pod takes its instance down with it, so the instance stops shipping.
+func TestADeletedClaimIsForgotten(t *testing.T) {
+	pod := sandboxPod("exp-1-sandbox-0")
+	c := runWatcher(t, []*corev1.Pod{pod}, []*nebulav1alpha1.NodeClaim{claimFor(pod, "sb-1")})
+	c.rec.waitFor(t, "the instance", func() bool { return slices.Contains(c.rec.ensured, "sb-1") })
+
+	if err := c.claims.Resource(nodeClaims).Delete(c.ctx, claimFor(pod, "").Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.rec.waitFor(t, "the claim's delete to forget it", func() bool {
+		return len(c.rec.forgot) == 1 && c.rec.forgot[0] == modalRef("sb-1")
+	})
+	// Nothing is left for the Pod's own delete to stop.
+	c.deletePod(pod)
+	time.Sleep(200 * time.Millisecond)
+	c.rec.mu.Lock()
+	defer c.rec.mu.Unlock()
+	if len(c.rec.forgot) != 1 {
+		t.Errorf("forgot %v, want sb-1 once", c.rec.forgot)
+	}
+}
+
 // A claim event after its Pod's delete starts nothing: nothing would ever stop it.
 func TestAClaimEventAfterThePodsDeleteStartsNothing(t *testing.T) {
 	pod := sandboxPod("exp-1-sandbox-0")

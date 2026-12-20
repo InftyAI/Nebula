@@ -153,6 +153,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 	if _, err := claimInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(obj any) { w.syncClaim(obj) },
 		UpdateFunc: func(_, obj any) { w.syncClaim(obj) },
+		DeleteFunc: w.forgetClaim,
 	}); err != nil {
 		return fmt.Errorf("add nodeclaim handler: %w", err)
 	}
@@ -231,6 +232,24 @@ func (w *Watcher) forget(obj any) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if started := w.drop(podKey(pod)); started.ID != "" {
+		w.Fleet.Forget(started)
+	}
+}
+
+// forgetClaim stops the instance a deleted claim named. Its finalizer terminates that instance, and a
+// Pod that outlives the claim (a bare one is kept) would otherwise keep it tracked; a recreated claim's
+// add starts shipping again.
+func (w *Watcher) forgetClaim(obj any) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	claim, ok := toClaim(obj)
+	if !ok {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if started := w.drop(claim.Spec.PodRef.Namespace + "/" + claim.Spec.PodRef.Name); started.ID != "" {
 		w.Fleet.Forget(started)
 	}
 }
